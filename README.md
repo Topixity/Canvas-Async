@@ -1,3 +1,12 @@
+> [!NOTE]
+> This is the Topixity fork of [Canvas](https://github.com/CraftCanvasMC/Canvas), made for our own servers. Please don't report issues of this fork to Canvas.
+>
+> **What it adds**
+> - `Server#createWorldAsync(WorldCreator)`: creates or loads a world while the server is running. The files are read and the level is constructed on another thread, the global region only registers the world and calls the events. The returned future completes on the global region.
+> - Unloading a world (`Server#unloadWorldAsync`) waits for its regions, saves and closes the files on another thread. A failure in there no longer stops the server, `save = false` is respected, `WorldUnloadEvent` is called, and players who are teleporting into the world are brought back.
+>
+> The changes are in the *Async world creation and unloading* feature patches and in `io.canvasmc.canvas.threadedregions.world`.
+
 ![title](./canvas_title.png)
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)  

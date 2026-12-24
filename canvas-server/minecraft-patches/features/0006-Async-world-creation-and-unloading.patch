@@ -1,0 +1,1312 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:58:33 +0100
+Subject: [PATCH] Async world creation and unloading
+
+Splits the creation of a level into the part that only reads files and constructs the level, which is done on another
+thread, and the part that registers it on the global region. Unloading a world does not take down the server anymore if
+something fails, respects the save flag, calls WorldUnloadEvent and brings back players who are teleporting into it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
+index e9dc38d934ede23f17e18893ee207d9fbbd26449..513341df07f3ca85f0ca180512d3abbe0978716f 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
+@@ -1259,12 +1259,14 @@ public final class MoonriseRegionFileIO {
+             boolean failedWrite = false;
+ 
+             if (inProgressWrite.throwable != null) {
++                this.world.canvas$saveFailures.incrementAndGet(); // Canvas - async world unloading
+                 LOGGER.error("Serialization task for chunk data failed: " + this.toString(), inProgressWrite.throwable);
+             } else {
+                 try {
+                     writeData = this.regionDataController.startWrite(this.chunkX, this.chunkZ, inProgressWrite.value);
+                 } catch (final Throwable thr) {
+                     failedWrite = thr instanceof IOException;
++                    this.world.canvas$saveFailures.incrementAndGet(); // Canvas - async world unloading
+                     LOGGER.error("Failed to write chunk data for task: " + this.toString(), thr);
+                 }
+             }
+@@ -1319,6 +1321,7 @@ public final class MoonriseRegionFileIO {
+                 // Paper end - flush regionfiles on save
+             } catch (final Throwable thr) {
+                 failedWrite = thr instanceof IOException;
++                this.world.canvas$saveFailures.incrementAndGet(); // Canvas - async world unloading
+                 LOGGER.error("Failed to write chunk data for task: " + this.toString(), thr);
+             }
+ 
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+index 24badb52b90a0251c7bd05078dcc2eadbbe7b7d2..9fb845bcc8e4b930cbd708abc74fab1edef88f7c 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+@@ -257,12 +257,27 @@ public final class ChunkHolderManager {
+         this.close(save, halt, first, last, checkRegions, true);
+     }
+ 
++    // Canvas start - async world unloading
++    // nothing may be using the files anymore once an unloaded world is reported as such, so unlike for the server shutdown
++    // it does not matter how long it takes
++    private boolean canvas$halt(final java.util.function.BooleanSupplier halt) {
++        while (!halt.getAsBoolean()) {
++            if (!(Thread.currentThread() instanceof io.canvasmc.canvas.threadedregions.world.WorldShutdownThread) || io.papermc.paper.threadedregions.RegionShutdownThread.isShuttingDown()) {
++                this.world.canvas$saveFailures.incrementAndGet();
++                return false;
++            }
++            LOGGER.warn("Still waiting for '" + WorldUtil.getWorldName(this.world) + "' to finish its tasks");
++        }
++        return true;
++    }
++    // Canvas end - async world unloading
++
+     public void close(final boolean save, final boolean halt, final boolean first, final boolean last, final boolean checkRegions, final boolean flush) {
+     // Folia & Canvas end - region threading
+         TickThread.ensureTickThread("Closing world off-main");
+         if (first && halt) { // Folia - region threading
+             LOGGER.info("Waiting 60s for chunk system to halt for world '" + WorldUtil.getWorldName(this.world) + "'");
+-            if (!this.taskScheduler.halt(true, TimeUnit.SECONDS.toNanos(60L))) {
++            if (!canvas$halt(() -> this.taskScheduler.halt(true, TimeUnit.SECONDS.toNanos(60L)))) { // Canvas - async world unloading
+                 LOGGER.warn("Failed to halt generation/loading tasks for world '" + WorldUtil.getWorldName(this.world) + "'");
+             } else {
+                 LOGGER.info("Halted chunk system for world '" + WorldUtil.getWorldName(this.world) + "'");
+@@ -278,7 +293,7 @@ public final class ChunkHolderManager {
+ 
+         if (halt) {
+             LOGGER.info("Waiting 60s for chunk I/O to halt for world '" + WorldUtil.getWorldName(this.world) + "'");
+-            if (!this.taskScheduler.haltIO(true, TimeUnit.SECONDS.toNanos(60L))) {
++            if (!canvas$halt(() -> this.taskScheduler.haltIO(true, TimeUnit.SECONDS.toNanos(60L)))) { // Canvas - async world unloading
+                 LOGGER.warn("Failed to halt I/O tasks for world '" + WorldUtil.getWorldName(this.world) + "'");
+             } else {
+                 LOGGER.info("Halted I/O scheduler for world '" + WorldUtil.getWorldName(this.world) + "'");
+@@ -290,6 +305,7 @@ public final class ChunkHolderManager {
+             try {
+                 MoonriseRegionFileIO.getControllerFor(this.world, type).getCache().close();
+             } catch (final IOException ex) {
++                this.world.canvas$saveFailures.incrementAndGet(); // Canvas - async world unloading
+                 LOGGER.error("Failed to close '" + type.name() + "' regionfile cache for world '" + WorldUtil.getWorldName(this.world) + "'", ex);
+             }
+         }
+@@ -441,6 +457,7 @@ public final class ChunkHolderManager {
+                     }
+                 }
+             } catch (final Throwable thr) {
++                this.world.canvas$saveFailures.incrementAndGet(); // Canvas - async world unloading
+                 LOGGER.error("Failed to save chunk (" + holder.chunkX + "," + holder.chunkZ + ") in world '" + WorldUtil.getWorldName(this.world) + "'", thr);
+             }
+             if (flush && (saved - lastFlush) > (flushInterval / 2)) {
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+index 5a8436e75ff778a050da16e062cd3859213e1e5d..d2d5dd3848231d9d943aaea5afb27f6c51666fd3 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+@@ -1737,6 +1737,7 @@ public final class NewChunkHolder {
+                 try {
+                     data = chunkData.write();
+                 } catch (final Throwable thr) {
++                    NewChunkHolder.this.world.canvas$saveFailures.incrementAndGet(); // Canvas - async world unloading
+                     LOGGER.error("Failed to save chunk data (" + NewChunkHolder.this.chunkX + "," + NewChunkHolder.this.chunkZ + ") in world '" + WorldUtil.getWorldName(NewChunkHolder.this.world) + "'", thr);
+ 
+                     completable.completeExceptionally(thr);
+@@ -1763,6 +1764,7 @@ public final class NewChunkHolder {
+                 chunkSave[0] = completable;
+             }
+         } catch (final Throwable thr) {
++            this.world.canvas$saveFailures.incrementAndGet(); // Canvas - async world unloading
+             LOGGER.error("Failed to save chunk data (" + this.chunkX + "," + this.chunkZ + ") in world '" + WorldUtil.getWorldName(this.world) + "'", thr);
+         }
+ 
+@@ -1819,6 +1821,7 @@ public final class NewChunkHolder {
+                 entitySave[0] = Completable.completed(save);
+             }
+         } catch (final Throwable thr) {
++            this.world.canvas$saveFailures.incrementAndGet(); // Canvas - async world unloading
+             LOGGER.error("Failed to save entity data (" + this.chunkX + "," + this.chunkZ + ") in world '" + WorldUtil.getWorldName(this.world) + "'", thr);
+         }
+ 
+@@ -1840,6 +1843,7 @@ public final class NewChunkHolder {
+                 poiSave[0] = Completable.completed(save);
+             }
+         } catch (final Throwable thr) {
++            this.world.canvas$saveFailures.incrementAndGet(); // Canvas - async world unloading
+             LOGGER.error("Failed to save poi data (" + this.chunkX + "," + this.chunkZ + ") in world '" + WorldUtil.getWorldName(this.world) + "'", thr);
+         }
+ 
+diff --git a/io/canvasmc/canvas/threadedregions/world/WorldShutdownThread.java b/io/canvasmc/canvas/threadedregions/world/WorldShutdownThread.java
+index 832cca4b2ab486955cba98cd4ffd5b91c5fe3394..63c2811953bd088e17a813a10518967088f640ba 100644
+--- a/io/canvasmc/canvas/threadedregions/world/WorldShutdownThread.java
++++ b/io/canvasmc/canvas/threadedregions/world/WorldShutdownThread.java
+@@ -1,239 +1,346 @@
+ package io.canvasmc.canvas.threadedregions.world;
+ 
+-import com.google.common.base.Preconditions;
+ import com.mojang.logging.LogUtils;
+ import io.canvasmc.canvas.threadedregions.world.entities.EntityRegionTransferState;
+-import io.canvasmc.canvas.util.ServerLocation;
+ import io.canvasmc.canvas.util.Util;
+ import io.papermc.paper.threadedregions.RegionShutdownThread;
+-import io.papermc.paper.threadedregions.RegionizedServer;
+ import io.papermc.paper.threadedregions.ThreadedRegionizer;
+ import io.papermc.paper.threadedregions.TickRegions;
++import java.util.ArrayList;
+ import java.util.List;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicInteger;
+ import java.util.concurrent.locks.LockSupport;
+-import java.util.function.Supplier;
++import net.minecraft.core.BlockPos;
+ import net.minecraft.network.chat.Component;
+ import net.minecraft.server.MinecraftServer;
+ import net.minecraft.server.level.ServerLevel;
+ import net.minecraft.server.level.ServerPlayer;
++import net.minecraft.world.entity.Entity;
++import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl;
++import net.minecraft.world.level.storage.LevelData;
++import net.minecraft.world.phys.Vec3;
++import org.bukkit.event.entity.EntityRemoveEvent;
+ import org.bukkit.event.player.PlayerKickEvent;
++import org.bukkit.event.player.PlayerTeleportEvent;
++import org.jspecify.annotations.Nullable;
+ import org.slf4j.Logger;
+ 
++/**
++ * Closes a single world, see {@link AsyncWorldUnloader}. A failure in here must not take down the server: whatever
++ * happens, the thread goes on to release everything the world holds.
++ */
+ public class WorldShutdownThread extends RegionShutdownThread {
+ 
+     private static final Logger LOGGER = LogUtils.getClassLogger();
+ 
++    private static final int STATE_WAITING = 0;
++    private static final int STATE_CLOSING = 1;
++    private static final int STATE_ABORTED = 2;
++
++    private static final long REGION_WARN_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(10L);
++    private static final long PLAYER_WAIT_NANOS = TimeUnit.SECONDS.toNanos(10L);
++
++    final AsyncWorldUnloader.Request request;
+     private final String debugName;
+     private final ServerLevel level;
+-    private final Supplier<List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>>> theWaiter;
++    private final AtomicInteger state = new AtomicInteger(STATE_WAITING);
+ 
+-    public WorldShutdownThread(
+-        final ServerLevel level,
+-        final Supplier<List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>>> theWaiter
+-    ) {
+-        final String worldName = Util.getLevelName(level);
++    WorldShutdownThread(final AsyncWorldUnloader.Request request) {
++        final String worldName = Util.getLevelName(request.level);
+ 
+         super(worldName + " shutdown thread", false);
+-        this.setUncaughtExceptionHandler((_, thrown) -> {
+-
+-            // we have to schedule to the global tick for this, since this
+-            // is a WORLD shutdown thread, not the server shutdown thread,
+-            // and as such it will cause shutdown of the server to occur
+-            // on this thread if not scheduled, so we schedule to the global
+-            // tick to ensure shutdown is executed on the proper thread
+-
+-            LOGGER.error("Error shutting down world {}, alerting global tick to shutdown", worldName, thrown);
+-            RegionizedServer.getInstance().addTask(MinecraftServer.getServer()::stopServer);
+-        });
++        this.setPriority(Thread.NORM_PRIORITY - 1); // the regions of other worlds go first
++        this.setDaemon(true); // the server shutdown waits for this thread itself
+ 
++        this.request = request;
+         this.debugName = worldName;
+-        this.level = level;
+-        this.theWaiter = theWaiter;
++        this.level = request.level;
+     }
+ 
+     private String getWorldName() {
+         return debugName;
+     }
+ 
++    boolean hasFailures() {
++        return this.failures.get() > 0 || this.level.canvas$saveFailures.get() > 0 || this.level.getChunkSource().getDataStorage().canvas$saveFailures.get() > 0;
++    }
++
++    void addFailure() {
++        this.failures.incrementAndGet();
++    }
++
++    /**
++     * Stops this thread as long as it did not touch the world yet.
++     *
++     * @return whether the world was left as is
++     */
++    boolean abort() {
++        return this.state.compareAndSet(STATE_WAITING, STATE_ABORTED);
++    }
++
++    private void stage(final String name, final Runnable run) {
++        try {
++            run.run();
++        } catch (final Throwable thrown) {
++            LOGGER.error("Failed to {} for {}, continuing to unload it", name, getWorldName(), thrown);
++            this.addFailure();
++        }
++    }
++
+     @Override
+     public void run() {
+         LOGGER.info("Awaiting termination of {} regions", getWorldName());
+         final List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>>
+-            regions = theWaiter.get();
++            regions = this.awaitRegions();
++        if (regions == null) {
++            LOGGER.info("Server is shutting down, leaving {} to it", getWorldName());
++            return;
++        }
++
+         LOGGER.info("Beginning shutdown of {}", getWorldName());
++        try {
++            this.close(regions);
++        } catch (final Throwable thrown) {
++            LOGGER.error("Failed to unload {}", getWorldName(), thrown);
++            this.addFailure();
++        } finally {
++            this.request.level.canvas$unloadTicket.getOrThrow(); // note: *never* pop the unload ticket, EVER.
++            AsyncWorldUnloader.getInstance().finished(this);
++        }
++    }
+ 
+-        // we have to do the following in the following order:
++    /**
++     * Waits until no region of the world is ticking anymore.
++     *
++     * @return the regions, or {@code null} if the thread was aborted
++     */
++    private @Nullable List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> awaitRegions() {
++        final List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>>
++            regions = new ArrayList<>();
++        long nextWarning = System.nanoTime() + REGION_WARN_INTERVAL_NANOS;
++
++        while (this.state.get() == STATE_WAITING) {
++            LockSupport.parkNanos("waiting on next pass", 1_000_000);
++            regions.clear();
++            this.level.regioniser.computeForAllRegions(regions::add);
++
++            // check for alive regions, if we have one, continue waiting
++            ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> alive = null;
++            for (final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region : regions) {
++                // we check if the region has been marked non schedulable, or if the region is completely dead
++                // as to avoid issues with regions being killed by the regionizer, and not our ticket
++                // the order matters: it can't start to tick anymore after it was marked
++                if ((!region.getData().getRegionSchedulingHandle().isMarkedAsNonSchedulable() && !(region.hasNoAliveSections() && region.isDead())) || region.isTicking()) {
++                    alive = region;
++                    break;
++                }
++            }
+ 
+-        // - halt world chunk system
++            if (alive == null) {
++                return this.state.compareAndSet(STATE_WAITING, STATE_CLOSING) ? regions : null;
++            }
++            if (System.nanoTime() - nextWarning >= 0L) {
++                nextWarning = System.nanoTime() + REGION_WARN_INTERVAL_NANOS;
++                LOGGER.warn("Still waiting for {} to stop ticking, last alive region: {}", getWorldName(), alive);
++            }
++        }
++        return null;
++    }
++
++    private void close(final List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> regions) {
++        // we have to do the following in the following order:
+ 
+         // we do teleports and save players swapped from shutdown thread
+         // because we have to complete all teleport requests first
+ 
++        // - send back players on their way into the world
++        // - halt world chunk system
+         // - finish pending teleports
+         // - process players
+-
+         // - save chunks
++        // - unload entities
+         // - save level data
+         // - close saved data storage
+-        // - remove world from maps
+-        // - complete ticket callback
+ 
+-        // halting the chunk system comes before pending teleports in
+-        // the region shutdown thread, so we mimic that here
++        this.stage("return transferring players", this::returnTransferringPlayers);
+ 
+         LOGGER.info("Halting chunk system for {}", getWorldName());
++        this.stage("halt the chunk system", () -> this.level.moonrise$getChunkTaskScheduler().halt(false, 0L));
++        haltChunkSystem(this.level);
+ 
+-        try {
+-            this.level.moonrise$getChunkTaskScheduler().halt(false, 0L);
+-            haltChunkSystem(this.level);
+-        } catch (final Throwable thrown) {
+-            LOGGER.error("Failed to halt chunk system for {}", getWorldName(), thrown);
+-            throw thrown;
+-        }
+-
+-        boolean processedAnyTeleports = false;
+-
+-        for (final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region : regions) {
+-            processedAnyTeleports |= finishTeleportations(region, this.level);
++        if (this.request.save) {
++            boolean processedAnyTeleports = false;
++            for (final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region : regions) {
++                processedAnyTeleports |= finishTeleportations(region, this.level);
++            }
++            if (processedAnyTeleports) {
++                LOGGER.info("Finished pending teleports in {}", getWorldName());
++            }
+         }
+ 
+-        if (processedAnyTeleports) {
+-            LOGGER.info("Finished pending teleports in {}", getWorldName());
++        for (final ServerPlayer player : List.copyOf(this.level.players())) {
++            this.stage("move out " + player.getScoreboardName(), () -> this.evacuate(player));
+         }
+ 
+-        // cover a race condition with portaling and teleporting
+-        // that way we don't get players stuck in limbo ever
++        // we don't need to do inventory closing, there should be no players here
++        // so we skip to saving the regions in the world
+ 
+-        // first we check world-local players, then all players
++        if (this.request.save && !regions.isEmpty()) {
++            for (int i = 0; i < regions.size(); i++) {
++                saveRegionChunks(regions.get(i), (i + 1) == regions.size());
++            }
++            LOGGER.info("Saved chunks in {}", getWorldName());
++        } else {
++            finishChunkSystemShutdown(this.level);
++        }
+ 
+-        int fixedPlayers = 0;
++        for (final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region : regions) {
++            this.stage("unload entities", () -> {
++                this.shuttingDown = region;
++                try {
++                    for (final Entity entity : this.level.getCurrentWorldData().getLocalEntitiesCopy()) {
++                        if (!(entity instanceof ServerPlayer) && !entity.isRemoved()) {
++                            ca.spottedleaf.moonrise.common.PlatformHooks.get().unloadEntity(entity);
++                        }
++                    }
++                } finally {
++                    this.shuttingDown = null;
++                }
++            });
++        }
+ 
+-        for (final ServerPlayer worldPlayer : this.level.players()) {
+-            final EntityRegionTransferState transferState = worldPlayer.getRegionTransferState();
++        // now we save level data and force pearl data save
+ 
+-            // inc fixed players, we are fixing any players that are in this list
+-            fixedPlayers += 1;
++        if (this.request.save) {
++            saveLevelData(this.level);
++            this.stage("close the saved data storage", () -> this.level.getChunkSource().getDataStorage().close());
++            LOGGER.info("Saved {} level data", getWorldName());
++        } else {
++            this.stage("close the saved data storage", () -> this.level.getChunkSource().getDataStorage().canvas$closeWithoutSaving());
++        }
+ 
+-            if (transferState == null) {
+-                LOGGER.warn("Player doesn't contain transfer state, kicking");
+-                worldPlayer.connection.disconnect(Component.literal("Destination world is unloading"), PlayerKickEvent.Cause.UNKNOWN);
+-                continue;
+-            }
++        this.stage("release ender pearls", this::releasePearls);
++        this.stage("release the damage history of players", this::releaseDamageHistory);
++    }
+ 
+-            // the teleport origin methods should never have null return values
+-            teleportPlayer(worldPlayer, transferState.getOrigin());
++    // a pearl can't find its owner to deregister if they are in another world, the player would keep the level in memory
++    private void releasePearls() {
++        for (final ServerPlayer player : MinecraftServer.getServer().getPlayerList().getPlayers()) {
++            player.getEnderPearls().removeIf((final ThrownEnderpearl pearl) -> pearl.level() == this.level);
+         }
++    }
+ 
++    // the players fought in here before they left
++    private void releaseDamageHistory() {
++        final ServerLevel level = this.level;
+         for (final ServerPlayer player : MinecraftServer.getServer().getPlayerList().getPlayers()) {
+-            final EntityRegionTransferState transferState = player.getRegionTransferState();
++            player.getBukkitEntity().taskScheduler.schedule((final Entity entity) -> ((ServerPlayer) entity).canvas$forgetLevel(level), null, 1L);
++        }
++    }
+ 
+-            // if they don't have a transfer state, we don't care
+-            if (transferState == null) {
++    // the regions of the pearls are gone, so the player can't do it when they disconnect
++    private void removePearls(final ServerPlayer player) {
++        for (final ThrownEnderpearl pearl : List.copyOf(player.getEnderPearls())) {
++            if (pearl.level() != this.level || pearl.isRemoved()) {
+                 continue;
+             }
++            this.shuttingDown = this.level.regioniser.getRegionAtUnsynchronised(pearl.chunkPosition().x(), pearl.chunkPosition().z());
++            if (this.request.save && !this.level.paperConfig().misc.legacyEnderPearlBehavior) {
++                MinecraftServer.getServer().pearls.addPearl(player.getUUID(), pearl);
++            }
++            pearl.setRemoved(Entity.RemovalReason.UNLOADED_WITH_PLAYER, EntityRemoveEvent.Cause.PLAYER_QUIT);
++            player.deregisterEnderPearl(pearl);
++        }
++    }
+ 
+-            final ServerLocation teleportingFrom = transferState.getOrigin();
+-            final ServerLevel teleportingToDimension = transferState.getDestinationDimension();
++    // the unload does not begin as long as a player is in the world or on the way into it. this covers those who passed
++    // the last check of the teleport right before the ticket was propagated, so that we don't get players stuck in limbo
++    private void returnTransferringPlayers() {
++        int returned = 0;
+ 
+-            if (teleportingToDimension == this.level) {
+-                // someone is trying to teleport here... no
++        // these will never be placed now that the regions stopped
++        for (final ServerLevel.PendingTeleport pendingTeleport : this.level.canvas$takePendingPlayerTeleports()) {
++            placeBack(pendingTeleport);
++            ++returned;
++        }
+ 
+-                if (player.isRemoved()) {
+-                    teleportPlayer(player, teleportingFrom);
++        // everyone else is brought back by the region they come from as soon as it notices the ticket, wait for it
++        final long deadline = System.nanoTime() + PLAYER_WAIT_NANOS;
++        for (;;) {
++            ServerPlayer waitingFor = null;
++            for (final ServerPlayer player : MinecraftServer.getServer().getPlayerList().getPlayers()) {
++                final EntityRegionTransferState transferState = player.getRegionTransferState();
++                if (transferState == null || transferState.getDestinationDimension() != this.level || player.hasDisconnected()) {
++                    continue;
+                 }
+-                else {
+-
+-                    // if the player isn't removed yet, they are still processing
+-                    // the initial teleport/portal, so we should delay this a bit
+-
+-                    // we HAVE to block and then execute here, since this thread owns
+-                    // the entity once it's removed
+ 
+-                    LOGGER.info("Player \"{}\" not removed yet but trying to teleport to unloading world, blocking waiting for removal", player.getScoreboardName());
+-
+-                    while (!transferState.hasFinishedInitialRemoval()) {
+-                        // park 1ms on each iteration waiting for removal
+-                        LockSupport.parkNanos("waiting for removal", 1_000_000);
+-                    }
+-
+-                    teleportPlayer(player, teleportingFrom);
++                // portals hold the player in the origin world while they look for an exit, which is never found now
++                final ServerLevel.PendingTeleport held = transferState.getOrigin().level().canvas$takePendingTeleport(player);
++                if (held != null) {
++                    placeBack(held);
++                    ++returned;
++                } else {
++                    waitingFor = player;
+                 }
++            }
+ 
+-                fixedPlayers += 1;
++            if (waitingFor == null) {
++                break;
++            }
++            if (RegionShutdownThread.isShuttingDown() || System.nanoTime() - deadline >= 0L) {
++                LOGGER.warn("Player {} is still on the way into {}, unloading it regardless", waitingFor.getScoreboardName(), getWorldName());
++                this.addFailure();
++                break;
+             }
++            LockSupport.parkNanos("waiting for transferring players", 1_000_000);
+         }
+ 
+-        if (fixedPlayers > 0) {
+-            LOGGER.info("Fixed {} players for unload", fixedPlayers);
++        if (returned > 0) {
++            LOGGER.info("Returned {} players on their way into {}", returned, getWorldName());
+         }
++    }
+ 
+-        // we don't need to do inventory closing, there should be no players here
+-        // so we skip to saving the regions in the world
++    private static void placeBack(final ServerLevel.PendingTeleport pendingTeleport) {
++        final Entity.EntityTreeNode passengerTree = pendingTeleport.rootVehicle();
++        passengerTree.root.canvas$placeBackAsync(
++            passengerTree, pendingTeleport.teleportFlags() | Entity.TELEPORT_FLAG_LOAD_CHUNK, pendingTeleport.respawning(), pendingTeleport.teleportComplete()
++        );
++    }
+ 
++    // only possible if the player was placed right before the regions stopped, or if the creation of the world failed
++    private void evacuate(final ServerPlayer player) {
++        this.shuttingDown = this.level.regioniser.getRegionAtUnsynchronised(player.chunkPosition().x(), player.chunkPosition().z());
+         try {
+-            for (int i = 0; i < regions.size(); i++) {
+-                final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>
+-                    region = regions.get(i);
+-                saveRegionChunks(region, (i + 1) == regions.size());
++            final ServerLevel overworld = MinecraftServer.getServer().overworld();
++            final LevelData.RespawnData spawn = overworld.getLevelData().getRespawnData();
++            final BlockPos pos = spawn.pos();
++            final boolean moved = player.teleportAsync(
++                overworld, Vec3.atBottomCenterOf(pos), spawn.yaw(), spawn.pitch(), Vec3.ZERO,
++                PlayerTeleportEvent.TeleportCause.UNKNOWN, Entity.TELEPORT_FLAG_LOAD_CHUNK | Entity.TELEPORT_FLAG_UNMOUNT, null,
++                false // do not call events for this, too unsafe
++            );
++            if (moved) {
++                LOGGER.info("Moved {} out of {}", player.getScoreboardName(), getWorldName());
++                return;
+             }
+ 
+-            if (regions.isEmpty()) {
+-                finishChunkSystemShutdown(this.level);
++            // dead or sleeping. no region is left to process the disconnect, so we have to
++            LOGGER.warn("Unable to move {} out of {}, kicking", player.getScoreboardName(), getWorldName());
++            final var region = this.shuttingDown;
++            this.stage("remove the ender pearls of " + player.getScoreboardName(), () -> this.removePearls(player));
++            this.shuttingDown = region;
++            player.connection.disconnect(Component.literal("Your world was unloaded"), PlayerKickEvent.Cause.UNKNOWN);
++            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2L);
++            while (player.connection.connection.isConnected() && System.nanoTime() - deadline < 0L) {
++                LockSupport.parkNanos("waiting for disconnect", 1_000_000);
+             }
+-        } catch (final Throwable thrown) {
+-            LOGGER.error("Failed to save chunks in {}", getWorldName(), thrown);
+-            throw thrown;
+-        } finally {
+-            LOGGER.info("Saved chunks in {}", getWorldName());
+-        }
+-
+-        for (final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region : regions) {
+-            try {
+-                this.shuttingDown = region;
+-                for (final net.minecraft.world.entity.Entity entity : this.level.getCurrentWorldData().getLocalEntitiesCopy()) {
+-                    if (!(entity instanceof ServerPlayer) && !entity.isRemoved()) {
+-                        ca.spottedleaf.moonrise.common.PlatformHooks.get().unloadEntity(entity);
+-                    }
+-                }
+-            } catch (final Throwable thrown) {
+-                LOGGER.error("Failed to unload entities in {}", getWorldName(), thrown);
+-            } finally {
+-                this.shuttingDown = null;
++            if (player.connection.connection.isConnected()) {
++                player.connection.connection.disconnect(Component.literal("Your world was unloaded"));
+             }
++            player.connection.connection.handleDisconnection();
++        } finally {
++            this.shuttingDown = null;
+         }
+-
+-        // now we save level data and force pearl data save
+-
+-        saveLevelData(this.level);
+-        this.level.getChunkSource().getDataStorage().close();
+-
+-        LOGGER.info("Saved {} level data", getWorldName());
+-
+-        // run on the global tick so parallel unloads can't race on the world list
+-        RegionizedServer.getInstance().addTask(() -> {
+-            RegionizedServer.getInstance().worlds.remove(this.level);
+-            MinecraftServer.getServer().removeLevel(this.level);
+-            MinecraftServer.getServer().server.worlds.remove(this.level.getWorld().getName().toLowerCase(java.util.Locale.ROOT));
+-
+-            LOGGER.info("Completed {} unload", getWorldName());
+-
+-            this.level.canvas$unloadTicket.getOrThrow().callback().accept(io.canvasmc.canvas.WorldUnloadResult.SUCCESS);
+-        });
+-    }
+-
+-    private static void teleportPlayer(final ServerPlayer entityPlayer, final ServerLocation target) {
+-        Preconditions.checkNotNull(target.pos(), "Target position not defined");
+-        entityPlayer.teleportAsync(
+-            target.level(),
+-            target.pos(),
+-            // note: yaw and pitch CAN be null in the ServerLocation instance, this is ok, this is handled
+-            //       by the teleportAsync function
+-            target.yaw(), target.pitch(),
+-            null, // don't care about velocity
+-            org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.UNKNOWN,
+-            net.minecraft.world.entity.Entity.TELEPORT_FLAG_LOAD_CHUNK,
+-            null, // we don't need a callback
+-            false // do not call events for this, too unsafe
+-        );
+     }
+ }
+diff --git a/io/papermc/paper/threadedregions/RegionShutdownThread.java b/io/papermc/paper/threadedregions/RegionShutdownThread.java
+index d171749fd0f07c04bbe61e0a464fc2b654800ca4..9b7b0c83857496f51b236137b2263ca17ad380d9 100644
+--- a/io/papermc/paper/threadedregions/RegionShutdownThread.java
++++ b/io/papermc/paper/threadedregions/RegionShutdownThread.java
+@@ -44,6 +44,7 @@ public class RegionShutdownThread extends TickThread {
+     public final ServerShutdownHandler shutdownHandler;
+ 
+     public ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> shuttingDown;
++    protected final java.util.concurrent.atomic.AtomicInteger failures = new java.util.concurrent.atomic.AtomicInteger(); // Canvas - async world unloading
+ 
+     public RegionShutdownThread(final String name, final boolean createHandler) {
+         super(name);
+@@ -85,6 +86,7 @@ public class RegionShutdownThread extends TickThread {
+             world.saveLevelData(true);
+         } catch (final Throwable thrown) {
+             LOGGER.error("Failed to save level data for {}", world.getWorld().getName(), thrown);
++            this.failures.incrementAndGet(); // Canvas - async world unloading
+         }
+     }
+ 
+@@ -117,6 +119,7 @@ public class RegionShutdownThread extends TickThread {
+             }
+         } catch (final Throwable thrown) {
+             LOGGER.error("Failed to complete pending teleports", thrown);
++            this.failures.incrementAndGet(); // Canvas - async world unloading
+         } finally {
+             this.shuttingDown = null;
+         }
+@@ -133,6 +136,7 @@ public class RegionShutdownThread extends TickThread {
+             region.regioniser.world.moonrise$getChunkTaskScheduler().chunkHolderManager.close(true, true, false, last, false);
+         } catch (final Throwable thrown) {
+             LOGGER.error("Failed to save chunks for region around chunk {} in world '{}'", center, region.regioniser.world.getWorld().getName(), thrown);
++            this.failures.incrementAndGet(); // Canvas - async world unloading
+         } finally {
+             this.shuttingDown = null;
+         }
+@@ -143,6 +147,7 @@ public class RegionShutdownThread extends TickThread {
+             world.moonrise$getChunkTaskScheduler().chunkHolderManager.close(false, true, true, false, false);
+         } catch (final Throwable thrown) {
+             LOGGER.error("Failed to halt chunk system for world '{}'", world.getWorld().getName(), thrown);
++            this.failures.incrementAndGet(); // Canvas - async world unloading
+         }
+     }
+ 
+@@ -155,6 +160,7 @@ public class RegionShutdownThread extends TickThread {
+             world.moonrise$getChunkTaskScheduler().chunkHolderManager.close(false, true, false, true, false);
+         } catch (final Throwable thrown) {
+             LOGGER.error("Failed to finish chunk system shutdown for world '{}'", world.getWorld().getName(), thrown);
++            this.failures.incrementAndGet(); // Canvas - async world unloading
+         }
+     }
+ 
+@@ -305,6 +311,12 @@ public class RegionShutdownThread extends TickThread {
+             TickRegions.getScheduler().dumpAliveThreadTraces("Did not shut down in time");
+         }
+ 
++        // Canvas start - async world creation & unloading
++        // no world may appear or disappear from here on
++        io.canvasmc.canvas.threadedregions.world.AsyncWorldCreator.getInstance().shutdown();
++        io.canvasmc.canvas.threadedregions.world.AsyncWorldUnloader.getInstance().shutdown();
++        // Canvas end - async world creation & unloading
++
+         MinecraftServer.getServer().stopServer(); // stop part 1: most logic, kicking players, plugins, etc
+         // Canvas start - region threading
+         // this.playerList.removeAll(this.isRestarting); // Paper
+diff --git a/io/papermc/paper/threadedregions/RegionizedServer.java b/io/papermc/paper/threadedregions/RegionizedServer.java
+index f8ab6d56859d5605f6e15a8d12d737cce8fc2cae..6474d965429883da5911a96a8e6679217dadafea 100644
+--- a/io/papermc/paper/threadedregions/RegionizedServer.java
++++ b/io/papermc/paper/threadedregions/RegionizedServer.java
+@@ -273,6 +273,9 @@ public final class RegionizedServer {
+         // scheduler
+         ((FoliaGlobalRegionScheduler)Bukkit.getGlobalRegionScheduler()).tick();
+ 
++        // worlds being created
++        io.canvasmc.canvas.threadedregions.world.AsyncWorldCreator.getInstance().tick(); // Canvas - async world creation
++
+         // clock tick
+         this.tickClocks();
+ 
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index b2ed2ad36718fa31244a63e294247508340a3683..ea201ed935c4a7f5155f7beae2320912c6838252 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -745,13 +745,22 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 loading.data()
+             );
+         }
++        this.server.addWorld(serverLevel.getWorld()); // Canvas - async world creation - moved from the ServerLevel constructor
+         this.addLevel(serverLevel);
+         this.initWorld(serverLevel, null);
+     }
++    // Canvas start - async world creation
+     public void initWorld(ServerLevel overworld, org.bukkit.@Nullable WorldCreator worldCreator) {
++        if (this.canvas$initWorld(overworld, worldCreator)) {
++            this.canvas$searchInitialSpawn(overworld);
++        }
++        this.canvas$finishInitWorld(overworld);
++    }
++
++    // returns whether the spawn has to be searched, which might generate chunks
++    public boolean canvas$initWorld(ServerLevel overworld, org.bukkit.@Nullable WorldCreator worldCreator) {
+         final net.minecraft.world.level.storage.ServerLevelData levelData = overworld.serverLevelData;
+-        final WorldOptions worldOptions = overworld.worldGenSettings.options();
+-        final boolean isDebug = this.worldData.isDebugWorld();
++        // Canvas end - async world creation
+         if (overworld.generator != null) {
+             overworld.getWorld().getPopulators().addAll(overworld.generator.getDefaultPopulators(overworld.getWorld()));
+         }
+@@ -769,32 +778,80 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                         Objects.requireNonNullElse(worldCreator.forcedSpawnYaw(), LevelData.RespawnData.DEFAULT.yaw()),
+                         Objects.requireNonNullElse(worldCreator.forcedSpawnPitch(), LevelData.RespawnData.DEFAULT.pitch())
+                     ));
++                // Canvas start - async world creation
+                 } else {
+-                    setInitialSpawn(overworld, levelData, worldOptions.generateBonusChest(), isDebug, overworld.levelLoadListener); // Paper - per world level load listener
++                    return this.worldData.isDebugWorld() || !setGeneratorSpawn(overworld, levelData);
+                 }
+                 // Paper end - Allow direct setting spawn location
+-                levelData.setInitialized(true);
+-                if (isDebug) {
+-                    this.setupDebugLevel(this.worldData, overworld); // Paper - per-level GameRules
+-                }
+             } catch (Throwable t) {
+-                CrashReport report = CrashReport.forThrowable(t, "Exception initializing level");
++                throw this.canvas$initWorldFailure(overworld, t);
++            }
++        }
++        return false;
++    }
+ 
+-                try {
+-                    overworld.fillReportDetails(report);
+-                } catch (Throwable var19) {
+-                }
++    // note: runs off the global tick for worlds created asynchronously
++    public void canvas$searchInitialSpawn(final ServerLevel overworld) {
++        try {
++            setInitialSpawn(overworld, overworld.serverLevelData, overworld.worldGenSettings.options().generateBonusChest(), this.worldData.isDebugWorld(), overworld.levelLoadListener); // Paper - per world level load listener
++        } catch (final Throwable t) {
++            throw this.canvas$initWorldFailure(overworld, t);
++        }
++    }
+ 
+-                throw new ReportedException(report);
+-            }
++    private ReportedException canvas$initWorldFailure(final ServerLevel overworld, final Throwable t) {
++        CrashReport report = CrashReport.forThrowable(t, "Exception initializing level");
++
++        try {
++            overworld.fillReportDetails(report);
++        } catch (Throwable ignored) {
++        }
++
++        return new ReportedException(report);
++    }
+ 
++    public void canvas$finishInitWorld(final ServerLevel overworld) {
++        final net.minecraft.world.level.storage.ServerLevelData levelData = overworld.serverLevelData;
++        if (!levelData.isInitialized()) {
+             levelData.setInitialized(true);
++            if (this.worldData.isDebugWorld()) {
++                this.setupDebugLevel(this.worldData, overworld); // Paper - per-level GameRules
++            }
+         }
++        // Canvas end - async world creation
+ 
+         GlobalPos focusPos = this.selectLevelLoadFocusPos();
+         overworld.levelLoadListener.updateFocus(focusPos.dimension(), ChunkPos.containing(focusPos.pos())); // Paper - per world load listener
+     }
+ 
++    // Canvas start - async world creation - split off setInitialSpawn, calls into plugins
++    private static boolean setGeneratorSpawn(final ServerLevel level, final ServerLevelData levelData) {
++        // CraftBukkit start
++        if (level.generator != null) {
++            java.util.Random rand = new java.util.Random(level.getSeed());
++            org.bukkit.Location spawn = level.generator.getFixedSpawnLocation(level.getWorld(), rand);
++
++            if (spawn != null && spawn.getWorld() != null) {
++                if (spawn.getWorld() != level.getWorld()) {
++                    throw new IllegalStateException("Cannot set spawn point for " + levelData.getLevelName() + " to be in another world (" + spawn.getWorld().key().asString() + ")");
++                } else {
++                    levelData.setSpawn(
++                        LevelData.RespawnData.of(
++                            level.dimension(),
++                            org.bukkit.craftbukkit.util.CraftLocation.toBlockPos(spawn),
++                            spawn.getYaw(),
++                            spawn.getPitch()
++                        )
++                    );
++                    return true;
++                }
++            }
++        }
++        // CraftBukkit end
++        return false;
++    }
++    // Canvas end - async world creation
++
+     private static void setInitialSpawn(
+         final ServerLevel level,
+         final ServerLevelData levelData,
+@@ -808,28 +865,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             levelData.setSpawn(LevelData.RespawnData.of(level.dimension(), BlockPos.ZERO.above(80), 0.0F, 0.0F));
+         } else {
+             ServerChunkCache chunkSource = level.getChunkSource();
+-            // CraftBukkit start
+-            if (level.generator != null) {
+-                java.util.Random rand = new java.util.Random(level.getSeed());
+-                org.bukkit.Location spawn = level.generator.getFixedSpawnLocation(level.getWorld(), rand);
+-
+-                if (spawn != null && spawn.getWorld() != null) {
+-                    if (spawn.getWorld() != level.getWorld()) {
+-                        throw new IllegalStateException("Cannot set spawn point for " + levelData.getLevelName() + " to be in another world (" + spawn.getWorld().key().asString() + ")");
+-                    } else {
+-                        levelData.setSpawn(
+-                            LevelData.RespawnData.of(
+-                                level.dimension(),
+-                                org.bukkit.craftbukkit.util.CraftLocation.toBlockPos(spawn),
+-                                spawn.getYaw(),
+-                                spawn.getPitch()
+-                            )
+-                        );
+-                        return;
+-                    }
+-                }
+-            }
+-            // CraftBukkit end
++            // Canvas - async world creation - moved to setGeneratorSpawn
+             ChunkPos spawnChunk = chunkSource.getGenerator().getOrigin(chunkSource.randomState());
+             levelLoadListener.start(LevelLoadListener.Stage.PREPARE_GLOBAL_SPAWN, 0);
+             levelLoadListener.updateFocus(level.dimension(), spawnChunk);
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 16925b2ed90090bba23cd375595af6747ebfb0a7..70e3992a8b31096ad1b1af3f59ae0bb67aa74de6 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -707,7 +707,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         this.poiDataController = new ca.spottedleaf.moonrise.patches.chunk_system.io.datacontroller.PoiDataController((ServerLevel)(Object)this, this.chunkTaskScheduler);
+         this.chunkDataController = new ca.spottedleaf.moonrise.patches.chunk_system.io.datacontroller.ChunkDataController((ServerLevel)(Object)this, this.chunkTaskScheduler);
+         // Paper end - rewrite chunk system
+-        this.getCraftServer().addWorld(this.getWorld()); // CraftBukkit
++        // Canvas - async world creation - moved to CraftServer#canvas$registerLevel, the level might be constructed off the global tick
+         this.updateTickData(); // Folia - region threading - make sure it is initialised before ticked
+         // Canvas start - per world distance
+         int viewDistance = this.serverLevelData.canvas$distanceConfig.viewDistanceOrDefault();
+@@ -762,12 +762,35 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         canvas$executeUnderWorldStageLock(() -> canvas$joiningPlayers.add(key));
+     }
+ 
++    // Canvas start - async world unloading
++    /**
++     * Keeps the level from being unloaded until {@link #canvas$decrementJoiningPlayers(String)} is called with the same key
++     *
++     * @return {@code false} if the level is being unloaded already
++     */
++    public boolean canvas$tryIncrementJoiningPlayers(final String key) {
++        canvas$obtainWorldStageLock();
++        try {
++            if (this.canvas$unloadTicket.isPresent()) {
++                return false;
++            }
++            canvas$joiningPlayers.add(key);
++            return true;
++        } finally {
++            canvas$releaseWorldStageLock();
++        }
++    }
++
++    // incremented by anything that fails to save a part of this level
++    public final java.util.concurrent.atomic.AtomicInteger canvas$saveFailures = new java.util.concurrent.atomic.AtomicInteger();
++    // Canvas end - async world unloading
++
+     public void canvas$decrementJoiningPlayers(final String key) {
+         canvas$executeUnderWorldStageLock(() -> canvas$joiningPlayers.remove(key));
+     }
+     // Canvas end - region threading
+ 
+-    public record PendingTeleport(Entity.EntityTreeNode rootVehicle, Vec3 to) {}
++    public record PendingTeleport(Entity.EntityTreeNode rootVehicle, Vec3 to, long teleportFlags, boolean respawning, java.util.function.@Nullable Consumer<Entity> teleportComplete) {} // Canvas - async world unloading - what is needed to place it elsewhere
+     private final it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<PendingTeleport> pendingTeleports = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>();
+ 
+     // Canvas start - region threading
+@@ -797,6 +820,34 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         }
+     }
+ 
++    // Canvas start - async world unloading
++    public List<PendingTeleport> canvas$takePendingPlayerTeleports() {
++        return this.canvas$takePendingTeleports(entity -> entity instanceof ServerPlayer);
++    }
++
++    public @Nullable PendingTeleport canvas$takePendingTeleport(final Entity entity) {
++        final List<PendingTeleport> ret = this.canvas$takePendingTeleports(other -> other == entity);
++        return ret.isEmpty() ? null : ret.getFirst();
++    }
++
++    private List<PendingTeleport> canvas$takePendingTeleports(final Predicate<Entity> anyEntity) {
++        final List<PendingTeleport> ret = new ArrayList<>();
++        synchronized (this.pendingTeleports) {
++            for (final java.util.Iterator<PendingTeleport> iterator = this.pendingTeleports.iterator(); iterator.hasNext(); ) {
++                final PendingTeleport pendingTeleport = iterator.next();
++                for (final Entity.EntityTreeNode node : pendingTeleport.rootVehicle().getFullTree()) {
++                    if (anyEntity.test(node.root)) {
++                        ret.add(pendingTeleport);
++                        iterator.remove();
++                        break;
++                    }
++                }
++            }
++        }
++        return ret;
++    }
++    // Canvas end - async world unloading
++
+     public List<PendingTeleport> removeAllRegionTeleports() {
+         final List<PendingTeleport> ret = new ArrayList<>();
+ 
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index f863eb75e67705e220bc84de3e54065d990613f0..c6f67e45629b7fc363b3e35996bb64c9a3f42c8e 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -846,7 +846,8 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+ 
+     public void savePearls(boolean removePearl) {
+         // shutdown should manually go through pearls
+-        if (ca.spottedleaf.moonrise.common.util.TickThread.isShutdownThread()) {
++        // Canvas - async world unloading - other worlds are still ticking if just one is closed, and it did remove its own pearls
++        if (ca.spottedleaf.moonrise.common.util.TickThread.isShutdownThread() && !(Thread.currentThread() instanceof io.canvasmc.canvas.threadedregions.world.WorldShutdownThread)) {
+             throw new IllegalStateException("Cannot save pearls through shutdown thread here");
+         }
+ 
+@@ -1956,11 +1957,33 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+                 // event changed the location, load async and then call finalizer
+                 // use all the events location for this, they may have changed the world
+                 final ServerLevel respawnAt = ((org.bukkit.craftbukkit.CraftWorld) eventRespawnLocation.getWorld()).getHandle();
++                // Canvas start - async world unloading
++                // nothing ticks this player until they are placed, so the world must stay loaded for as long
++                final String joinKey = this.canvas$respawnJoinKey() + " elsewhere"; // the world of the bed may be the same, and is released earlier
++                if (!respawnAt.canvas$tryIncrementJoiningPlayers(joinKey)) {
++                    LOGGER.warn("The respawn world {} set by an event for {} is unloading, defaulting to overworld", respawnAt.dimension(), this.getScoreboardName());
++                    final ca.spottedleaf.concurrentutil.completable.CallbackCompletable<org.bukkit.Location> fallback = new ca.spottedleaf.concurrentutil.completable.CallbackCompletable<>();
++                    fallback.addWaiter((final org.bukkit.Location location, final Throwable _) -> {
++                        spawnLocAtomic.set(location);
++                        finalize.run();
++                    });
++                    fudgeSpawnLocation(this.server.overworld(), fallback);
++                    return;
++                }
++                // Canvas end - async world unloading
+ 
+                 // load chunks, give 1 chunk of radius to avoid syncloading stuff
+                 respawnAt.canvas$loadOrRunAtChunksAsync(
+                     new BlockPos(eventRespawnLocation.getBlockX(), eventRespawnLocation.getBlockY(), eventRespawnLocation.getBlockZ()),
+-                    16, ca.spottedleaf.concurrentutil.util.Priority.HIGHER, finalize
++                    16, ca.spottedleaf.concurrentutil.util.Priority.HIGHER, () -> { // Canvas - async world unloading
++                        // Canvas start - async world unloading
++                        try {
++                            finalize.run();
++                        } finally {
++                            respawnAt.canvas$decrementJoiningPlayers(joinKey);
++                        }
++                    }
++                    // Canvas end - async world unloading
+                 );
+             } else {
+                 // event didn't modify location, run finalizer
+@@ -2023,6 +2046,13 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+         }
+     }
+ 
++    // Canvas start - async world unloading
++    // not just the name, as that is released if another connection with the same name disconnects while logging in
++    private String canvas$respawnJoinKey() {
++        return this.getScoreboardName() + " (respawning)";
++    }
++    // Canvas end - async world unloading
++
+     private static class RespawnArgs {
+         boolean missingRespawnBlock = false;
+         boolean isBedSpawn = false;
+@@ -2043,7 +2073,8 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+         final ServerLevel overworld = this.server.overworld();
+     // Canvas end - region threading
+         // find and modify respawn block state
+-        if (respawnWorld == null || respawnConfig == null || respawnWorld.canvas$unloadTicket.isPresent()) { // Canvas - region threading
++        final String joinKey = this.canvas$respawnJoinKey(); // Canvas - async world unloading
++        if (respawnWorld == null || respawnConfig == null || !respawnWorld.canvas$tryIncrementJoiningPlayers(joinKey)) { // Canvas - region threading // Canvas - async world unloading
+             // default to regular spawn
+             fudgeSpawnLocation(overworld, spawnPosComplete);; // Canvas - region threading
+         } else {
+@@ -2053,6 +2084,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+             respawnWorld.moonrise$loadChunksAsync(respawnConfig.respawnData.pos(), radiusBlocks,
+                 ca.spottedleaf.concurrentutil.util.Priority.HIGHER,
+                 (_) -> {
++                    try { // Canvas - async world unloading
+                     ServerPlayer.RespawnPosAngle spawnPos = ServerPlayer.findRespawnAndUseSpawnBlock(
+                         respawnWorld, respawnConfig, !alive
+                     ).orElse(null);
+@@ -2083,6 +2115,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+                         io.papermc.paper.util.MCUtil.toLocation(respawnWorld, spawnPos.position(), spawnPos.yaw(), 0.0f)
+                     );
+                     return;
++                    } finally { respawnWorld.canvas$decrementJoiningPlayers(joinKey); } // Canvas - async world unloading
+                 }
+             );
+         }
+diff --git a/net/minecraft/server/network/config/PrepareSpawnTask.java b/net/minecraft/server/network/config/PrepareSpawnTask.java
+index 88c4d0225bdf1b69785568af237844461ace6d87..1f3106fa8e51f2df8fb518ed670f36a7b83936cd 100644
+--- a/net/minecraft/server/network/config/PrepareSpawnTask.java
++++ b/net/minecraft/server/network/config/PrepareSpawnTask.java
+@@ -283,9 +283,29 @@ public class PrepareSpawnTask implements ConfigurationTask {
+                     }
+                     org.bukkit.Location location = this.eventFuture.join();
+                     spawnPosition = io.papermc.paper.util.MCUtil.toVec3(location);
+-                    this.spawnLevel = ((org.bukkit.craftbukkit.CraftWorld) location.getWorld()).getHandle();
++                    // Canvas start - async world unloading
++                    // the joining player keeps the world from being unloaded, so that has to move along
++                    final ServerLevel newSpawnLevel = ((org.bukkit.craftbukkit.CraftWorld) location.getWorld()).getHandle();
++                    final ServerLevel oldSpawnLevel = this.spawnLevel;
++                    final String name = PrepareSpawnTask.this.nameAndId.name();
++                    if (newSpawnLevel == oldSpawnLevel) {
++                        this.spawnAngle = new Vec2(location.getYaw(), location.getPitch());
++                    } else if (newSpawnLevel.canvas$tryIncrementJoiningPlayers(name)) {
++                        this.spawnLevel = newSpawnLevel;
++                        this.spawnAngle = new Vec2(location.getYaw(), location.getPitch());
++                        oldSpawnLevel.canvas$decrementJoiningPlayers(name);
++                    } else {
++                        LOGGER.warn("The world {} set by AsyncPlayerSpawnLocationEvent for {} is unloading, defaulting to overworld", newSpawnLevel.dimension(), name);
++                        final ServerLevel overworld = PrepareSpawnTask.this.server.overworld();
++                        final LevelData.RespawnData respawnData = overworld.getLevelData().getRespawnData();
++                        overworld.canvas$incrementJoiningPlayers(name);
++                        oldSpawnLevel.canvas$decrementJoiningPlayers(name);
++                        this.spawnLevel = overworld;
++                        spawnPosition = Vec3.atBottomCenterOf(respawnData.pos());
++                        this.spawnAngle = new Vec2(respawnData.yaw(), respawnData.pitch());
++                    }
+                     this.spawnPosition = CompletableFuture.completedFuture(spawnPosition);
+-                    this.spawnAngle = new Vec2(location.getYaw(), location.getPitch());
++                    // Canvas end - async world unloading
+                 }
+                 // Paper end - PlayerSpawnLocationEvent
+                 ChunkPos spawnChunk = ChunkPos.containing(BlockPos.containing(spawnPosition));
+diff --git a/net/minecraft/world/damagesource/DamageSource.java b/net/minecraft/world/damagesource/DamageSource.java
+index 0fabf774bfeadafc9bce7196666412d80055643b..db668c4c1ee679cb7c3740755da02f2967576d1c 100644
+--- a/net/minecraft/world/damagesource/DamageSource.java
++++ b/net/minecraft/world/damagesource/DamageSource.java
+@@ -36,6 +36,16 @@ public class DamageSource {
+         return this.knownCause;
+     }
+ 
++    // Canvas start - async world unloading
++    public boolean canvas$isFrom(final net.minecraft.world.level.Level level) {
++        return (this.directEntity != null && this.directEntity.level() == level)
++            || (this.causingEntity != null && this.causingEntity.level() == level)
++            || (this.eventEntityDamager != null && this.eventEntityDamager.level() == level)
++            || (this.eventBlockDamager != null && this.eventBlockDamager.getWorld() == level.getWorld())
++            || (this.fromBlockSnapshot != null && this.fromBlockSnapshot.isPlaced() && this.fromBlockSnapshot.getWorld() == level.getWorld());
++    }
++    // Canvas end - async world unloading
++
+     @Nullable
+     public Entity eventEntityDamager() {
+         return this.eventEntityDamager;
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index f6a6653b70fe3bbc80d19275eb88add4174f0eff..4385feb6758ad64b0675d846b56daef8af552a29 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -4571,7 +4571,7 @@ public abstract class Entity
+             teleportHoldId
+         );
+ 
+-        final ServerLevel.PendingTeleport pendingTeleport = new ServerLevel.PendingTeleport(passengerTree, pos);
++        final ServerLevel.PendingTeleport pendingTeleport = new ServerLevel.PendingTeleport(passengerTree, pos, teleportFlags, respawning, teleportComplete); // Canvas - async world unloading
+         destination.pushPendingTeleport(pendingTeleport);
+ 
+         final Runnable scheduleEntityJoin = () -> {
+@@ -4634,6 +4634,23 @@ public abstract class Entity
+ 
+             // destination world is unloading, we need to abort this,
+             // the shutdown thread will clean up for us
++            // Canvas start - async world unloading
++            // except for players, they go back to where they came from
++
++            destination.moonrise$getChunkTaskScheduler().chunkHolderManager.removeTicketAtLevel(
++                TicketType.TELEPORT_HOLD_TICKET, posChunk,
++                ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkHolderManager.MAX_TICKET_LEVEL,
++                teleportHoldId
++            );
++            for (final EntityTreeNode node : passengerTree.getFullTree()) {
++                if (node.root instanceof ServerPlayer) {
++                    if (destination.removePendingTeleport(pendingTeleport)) {
++                        this.canvas$placeBackAsync(passengerTree, teleportFlags, respawning, teleportComplete);
++                    } // else: the shutdown thread was faster
++                    break;
++                }
++            }
++            // Canvas end - async world unloading
+ 
+             return;
+         }
+@@ -4667,6 +4684,62 @@ public abstract class Entity
+         this.placeInAsync(originWorld, destination, teleportFlags, passengerTree, teleportComplete, false);
+     }
+ 
++    // Canvas start - async world unloading
++    // places a passenger tree that was on its way into an unloading world back to where it came from,
++    // or at the overworld spawn when we don't know where that is or it is unloading too
++    public final void canvas$placeBackAsync(
++        final EntityTreeNode passengerTree,
++        final long teleportFlags,
++        final boolean respawning,
++        final java.util.function.@Nullable Consumer<Entity> teleportComplete
++    ) {
++        io.canvasmc.canvas.util.ServerLocation returnTo = null;
++
++        for (final EntityTreeNode node : passengerTree.getFullTree()) {
++            final io.canvasmc.canvas.threadedregions.world.entities.EntityRegionTransferState transferState = node.root.getRegionTransferState();
++            if (transferState != null) {
++                if (returnTo == null) {
++                    returnTo = transferState.getOrigin();
++                }
++                node.root.clearRegionTransferState();
++            }
++        }
++
++        if (returnTo == null || returnTo.level().canvas$unloadTicket.isPresent()) {
++            final ServerLevel overworld = net.minecraft.server.MinecraftServer.getServer().overworld();
++            final net.minecraft.world.level.storage.LevelData.RespawnData respawnData = overworld.getLevelData().getRespawnData();
++            returnTo = new io.canvasmc.canvas.util.ServerLocation(overworld, Vec3.atBottomCenterOf(respawnData.pos()), respawnData.yaw(), respawnData.pitch());
++        }
++
++        final List<ServerPlayer> players = new java.util.ArrayList<>();
++
++        for (final EntityTreeNode node : passengerTree.getFullTree()) {
++            if (node.root instanceof ServerPlayer player) {
++                player.setServerLevel(returnTo.level());
++                player.transform(returnTo.pos(), returnTo.yaw(), returnTo.pitch(), Vec3.ZERO);
++                if (!respawning) {
++                    // the client may already be loading the destination world, the rest
++                    // of the refresh needs the world's region so it waits for placement
++                    player.sendRespawnClientbound(false);
++                    players.add(player);
++                }
++            } else {
++                node.root = node.root.transformForAsyncTeleport(returnTo.level(), returnTo.pos(), returnTo.yaw(), returnTo.pitch(), Vec3.ZERO);
++            }
++        }
++
++        passengerTree.root.placeInAsync(returnTo.level(), returnTo.level(), teleportFlags | TELEPORT_FLAG_LOAD_CHUNK, passengerTree, (final Entity placed) -> {
++            for (final ServerPlayer player : players) {
++                player.refresh(false);
++            }
++
++            if (teleportComplete != null) {
++                teleportComplete.accept(placed);
++            }
++        }, respawning);
++    }
++    // Canvas end - async world unloading
++
+     protected boolean canTeleportAsync() {
+         return !this.hasNullCallback() && !this.isRemoved() && this.isAlive() && (!(this instanceof net.minecraft.world.entity.LivingEntity livingEntity) || !livingEntity.isSleeping());
+     }
+@@ -4971,7 +5044,18 @@ public abstract class Entity
+             isSameRegion = isIsSameRegion(destination, pos, teleportFlags);
+ 
+             // if plugin did something funky, kill
+-            canvas$ensureCanTeleportAsync(destination, pos, teleportFlags);
++            // Canvas start - async world unloading
++            try {
++                canvas$ensureCanTeleportAsync(destination, pos, teleportFlags);
++            } catch (final TeleportValidationException thrown) {
++                // the state left behind would refuse every later teleport
++                clearRegionTransferState();
++                if (destination.canvas$unloadTicket.isPresent()) {
++                    return AsyncTeleportResult.FAILURE; // not caused by the plugin
++                }
++                throw thrown;
++            }
++            // Canvas end - async world unloading
+         }
+ 
+         // verify and set the transfer state
+@@ -5513,6 +5597,11 @@ public abstract class Entity
+             destination = ((org.bukkit.craftbukkit.CraftWorld) portalAsyncEvent.getTo()).getHandle();
+ 
+             // if a plugin did a stupid, kill
++            // Canvas start - async world unloading
++            if (destination.canvas$unloadTicket.isPresent()) {
++                return false; // not caused by the plugin
++            }
++            // Canvas end - async world unloading
+             canvas$ensureCanPortalAsync(destination, takePassengers);
+         }
+ 
+@@ -5588,7 +5677,7 @@ public abstract class Entity
+             teleportHoldId
+         );
+ 
+-        final ServerLevel.PendingTeleport beforeFindDestination = new ServerLevel.PendingTeleport(passengerTree, initialPosition);
++        final ServerLevel.PendingTeleport beforeFindDestination = new ServerLevel.PendingTeleport(passengerTree, initialPosition, 0L, false, teleportComplete); // Canvas - async world unloading
+         originWorld.pushPendingTeleport(beforeFindDestination);
+ 
+         final ca.spottedleaf.concurrentutil.completable.CallbackCompletable<TeleportTransition>
+diff --git a/net/minecraft/world/entity/EntityReference.java b/net/minecraft/world/entity/EntityReference.java
+index 5b8cdc2704cc0d2a19f944368be4ecdac930498e..f928578d5c4ebff631c333e029dfbd0c5e0b3fae 100644
+--- a/net/minecraft/world/entity/EntityReference.java
++++ b/net/minecraft/world/entity/EntityReference.java
+@@ -85,6 +85,12 @@ public final class EntityReference<StoredEntityType extends Entity> { // Folia -
+         return entity != null && clazz.isAssignableFrom(entity.getClass()) ? clazz.cast(entity) : null;
+     }
+ 
++    // Canvas start - async world unloading
++    public boolean canvas$isFrom(final Level level) {
++        return this.entity.right().map(stored -> stored.getHandleRaw().level() == level).orElse(false);
++    }
++    // Canvas end - async world unloading
++
+     public boolean matches(final StoredEntityType entity) {
+         return this.getUUID().equals(entity.getUUID());
+     }
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index 54938ed3d9a5ccf958b3bdbfd2c88cdd1be30755..9a5f29abdfdaded6d544a91dfd4005abff600f7d 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -277,6 +277,27 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     private BlockPos lastPos;
+     private Optional<BlockPos> lastClimbablePos = Optional.empty();
+     protected @Nullable DamageSource lastDamageSource; // Paper - Backport MC-311924 fix
++    // Canvas start - async world unloading
++    /**
++     * Drops what this entity remembers of an unloaded level, as that would keep it in memory until the next fight
++     */
++    public void canvas$forgetLevel(final Level level) {
++        if (this.lastDamageSource != null && this.lastDamageSource.canvas$isFrom(level)) {
++            this.lastDamageSource = null;
++        }
++        this.getCombatTracker().entries.removeIf(entry -> entry.source().canvas$isFrom(level));
++        if (this.lastHurtMob != null && this.lastHurtMob.level() == level) {
++            this.lastHurtMob = null;
++        }
++        if (this.lastHurtByMob != null && this.lastHurtByMob.canvas$isFrom(level)) {
++            this.lastHurtByMob = null;
++        }
++        if (this.lastHurtByPlayer != null && this.lastHurtByPlayer.canvas$isFrom(level)) {
++            this.lastHurtByPlayer = null;
++        }
++        this.getBukkitEntity().canvas$forgetLevel(level);
++    }
++    // Canvas end - async world unloading
+     private long lastDamageStamp = Long.MIN_VALUE; // Folia - region threading
+     protected int autoSpinAttackTicks;
+     protected float autoSpinAttackDmg;
+diff --git a/net/minecraft/world/level/storage/SavedDataStorage.java b/net/minecraft/world/level/storage/SavedDataStorage.java
+index 64e0df19c01f4bec585647d50c0ea72ac87158a9..e506a53003df3d5b5957c702c776ee3cdc693e29 100644
+--- a/net/minecraft/world/level/storage/SavedDataStorage.java
++++ b/net/minecraft/world/level/storage/SavedDataStorage.java
+@@ -292,6 +292,7 @@ public class SavedDataStorage implements AutoCloseable {
+             FileUtil.createDirectoriesSafe(path.getParent());
+             NbtIo.writeCompressed(tag, path);
+         } catch (IOException e) {
++            this.canvas$saveFailures.incrementAndGet(); // Canvas - async world unloading
+             LOGGER.error("Could not save data to {}", path.getFileName(), e);
+         }
+     }
+@@ -306,6 +307,16 @@ public class SavedDataStorage implements AutoCloseable {
+         this.scheduleSave().join();
+     }
+ 
++    // Canvas start - async world unloading
++    public final java.util.concurrent.atomic.AtomicInteger canvas$saveFailures = new java.util.concurrent.atomic.AtomicInteger();
++
++    public void canvas$closeWithoutSaving() {
++        // nothing may touch the files once the world is unloaded
++        this.pendingWriteFuture.join();
++        this.closed = true;
++    }
++    // Canvas end - async world unloading
++
+     @Override
+     public void close() {
+         if (this.closed) {

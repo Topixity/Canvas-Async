@@ -1,12 +1,14 @@
 package io.canvasmc.canvas.configuration;
 
 import com.mojang.logging.LogUtils;
+import io.canvasmc.canvas.util.ConfigLock;
 import java.io.FileNotFoundException;
 import java.io.FileReader;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.io.StringReader;
 import java.io.StringWriter;
+import java.io.UncheckedIOException;
 import java.io.Writer;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -125,7 +127,21 @@ public class ConfigurationProvider {
         );
     }
 
+    // note: the parser is shared, and worlds are created on another thread than the one reloads run on
+
     public static <C extends Part> void buildSolidConfiguration(
+        final Path absolutePath,
+        final Supplier<C> defaultSupplier,
+        final int wrapLimit,
+        final Resolver<C> resolver,
+        final String... header
+    ) {
+        try (final ConfigLock.Held _ = ConfigLock.acquire()) {
+            buildSolidConfiguration0(absolutePath, defaultSupplier, wrapLimit, resolver, header);
+        }
+    }
+
+    private static <C extends Part> void buildSolidConfiguration0(
         final Path absolutePath,
         final Supplier<C> defaultSupplier,
         final int wrapLimit,
@@ -179,7 +195,7 @@ public class ConfigurationProvider {
             // parse pretty perfectly now too, with no extra or missing keys
 
             //noinspection unchecked
-            C userMade = (C) YAML.loadAs(new FileReader(absolutePath.toFile()), defaultObj.getClass());
+            C userMade = (C) loadFromFile(absolutePath, defaultObj.getClass());
 
             // finished load, call resolver and return
             resolver.onFinishLoad(userMade);
@@ -189,6 +205,18 @@ public class ConfigurationProvider {
     }
 
     public static <C extends Part> void buildPatchableConfiguration(
+        final Path patchAbsolute,
+        final Path baseAbsolute,
+        final Supplier<C> defaultSupplier,
+        final Resolver<C> resolver,
+        final String... header
+    ) {
+        try (final ConfigLock.Held _ = ConfigLock.acquire()) {
+            buildPatchableConfiguration0(patchAbsolute, baseAbsolute, defaultSupplier, resolver, header);
+        }
+    }
+
+    private static <C extends Part> void buildPatchableConfiguration0(
         final Path patchAbsolute,
         final Path baseAbsolute,
         final Supplier<C> defaultSupplier,
@@ -207,7 +235,7 @@ public class ConfigurationProvider {
         final C base;
         try {
             //noinspection unchecked
-            base = (C) YAML.loadAs(new FileReader(baseAbsolute.toFile()), defaultSupplier.get().getClass());
+            base = (C) loadFromFile(baseAbsolute, defaultSupplier.get().getClass());
         } catch (final FileNotFoundException fnfe) {
             throw new IllegalStateException("Base config disappeared between existence check and load", fnfe);
         }
@@ -333,7 +361,23 @@ public class ConfigurationProvider {
      */
     @Nullable
     static Node composeFromFile(final Path absolutePath) throws FileNotFoundException {
-        return YAML.compose(new FileReader(absolutePath.toFile()));
+        try (final FileReader reader = new FileReader(absolutePath.toFile())) {
+            return YAML.compose(reader);
+        } catch (final FileNotFoundException notFound) {
+            throw notFound;
+        } catch (final IOException exception) {
+            throw new UncheckedIOException(exception);
+        }
+    }
+
+    private static Object loadFromFile(final Path absolutePath, final Class<?> type) throws FileNotFoundException {
+        try (final FileReader reader = new FileReader(absolutePath.toFile())) {
+            return YAML.loadAs(reader, type);
+        } catch (final FileNotFoundException notFound) {
+            throw notFound;
+        } catch (final IOException exception) {
+            throw new UncheckedIOException(exception);
+        }
     }
 
     private static <C extends Part> void floodFill(
