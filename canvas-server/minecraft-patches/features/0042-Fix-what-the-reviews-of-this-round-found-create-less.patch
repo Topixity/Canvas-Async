@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Topixity <Topixity@users.noreply.github.com>
-Date: Sat, 26 Dec 2026 22:53:57 +0100
+Date: Sat, 26 Dec 2026 23:56:40 +0100
 Subject: [PATCH] Fix what the reviews of this round found, create less garbage
 
 Everything that came after the changes above were put together.
@@ -54,6 +54,7 @@ Everything that came after the changes above were put together.
 - Give unused native memory back during the whole run
 - Order the copies of a region header independently of the clock
 - Do not lose chunks to damaged data or a moment without memory
+- End the process if the server cannot start
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 
@@ -1891,6 +1892,18 @@ index 4f9ab530030f0d010b8d70065c0ec22dc75603b6..07199ea68756146e137d432d73805d21
              return new SynchedEntityData(this.entity, this.itemsById);
          }
      }
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 0df590de9c1d81c65e4126edbf52c4269d51c923..8d0ad600b58e2753a65e374c0e78cf1011ca5371 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1421,6 +1421,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             }
+ 
+             this.onServerCrash(report);
++            org.spigotmc.WatchdogThread.doStop(); // Canvas - end the process if the server could not start, its thread is the only one that keeps it alive
+         } if (false) { // Canvas - region threading
+             try {
+                 this.stopped = true;
 diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
 index 1ae12771a6c762c695215c6ff972838b10fceb04..98658e3effaa8a61c27dcaefb77c11c89d78cfdb 100644
 --- a/net/minecraft/server/level/ServerPlayer.java

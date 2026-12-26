@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Topixity <Topixity@users.noreply.github.com>
-Date: Sat, 26 Dec 2026 22:53:56 +0100
+Date: Sat, 26 Dec 2026 23:56:40 +0100
 Subject: [PATCH] Keep chunk data which is not in use packed in memory
 
 About two thirds of the block data and three quarters of the light data of loaded chunks go away. A single block can be read without unpacking. The switch is
