@@ -949,10 +949,37 @@ index 16925b2ed90090bba23cd375595af6747ebfb0a7..70e3992a8b31096ad1b1af3f59ae0bb6
          final List<PendingTeleport> ret = new ArrayList<>();
  
 diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
-index f863eb75e67705e220bc84de3e54065d990613f0..c6f67e45629b7fc363b3e35996bb64c9a3f42c8e 100644
+index f863eb75e67705e220bc84de3e54065d990613f0..0717c18b34e23e0abf6e55022efb43dba6b8b106 100644
 --- a/net/minecraft/server/level/ServerPlayer.java
 +++ b/net/minecraft/server/level/ServerPlayer.java
-@@ -846,7 +846,8 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -277,6 +277,26 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     private @Nullable BlockPos raidOmenPosition;
+     private Vec3 lastKnownClientMovement = Vec3.ZERO;
+     private Input lastClientInput = Input.EMPTY;
++    // Canvas start - async world unloading
++    @Override
++    public void canvas$forgetLevel(final Level level) {
++        super.canvas$forgetLevel(level);
++        // whatever blew the player up last is remembered until the next explosion
++        final Entity cause = this.currentExplosionCause;
++        if (cause != null && (cause.level() == level || (cause instanceof net.minecraft.world.entity.Mob mob && mob.getTarget() != null && mob.getTarget().level() == level))) {
++            this.currentExplosionCause = null;
++            this.currentExplosionImpactPos = null;
++        }
++        // a player who left the server in there can't be untracked by its region anymore
++        this.canvas$activeWaypoints.object2ObjectEntrySet().removeIf(entry -> {
++            if (entry.getKey() instanceof Entity entity && entity.isRemoved() && entity.level() == level) {
++                entry.getValue().disconnect();
++                return true;
++            }
++            return false;
++        });
++    }
++    // Canvas end - async world unloading
+     // Canvas start - region threading
+     public final it.unimi.dsi.fastutil.objects.Object2ObjectMap<net.minecraft.world.waypoints.WaypointTransmitter, net.minecraft.world.waypoints.WaypointTransmitter.Connection>
+         canvas$activeWaypoints = new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<>();
+@@ -846,7 +866,8 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
  
      public void savePearls(boolean removePearl) {
          // shutdown should manually go through pearls
@@ -962,7 +989,7 @@ index f863eb75e67705e220bc84de3e54065d990613f0..c6f67e45629b7fc363b3e35996bb64c9
              throw new IllegalStateException("Cannot save pearls through shutdown thread here");
          }
  
-@@ -1956,11 +1957,33 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -1956,11 +1977,33 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
                  // event changed the location, load async and then call finalizer
                  // use all the events location for this, they may have changed the world
                  final ServerLevel respawnAt = ((org.bukkit.craftbukkit.CraftWorld) eventRespawnLocation.getWorld()).getHandle();
@@ -997,7 +1024,7 @@ index f863eb75e67705e220bc84de3e54065d990613f0..c6f67e45629b7fc363b3e35996bb64c9
                  );
              } else {
                  // event didn't modify location, run finalizer
-@@ -2023,6 +2046,13 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -2023,6 +2066,13 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
          }
      }
  
@@ -1011,7 +1038,7 @@ index f863eb75e67705e220bc84de3e54065d990613f0..c6f67e45629b7fc363b3e35996bb64c9
      private static class RespawnArgs {
          boolean missingRespawnBlock = false;
          boolean isBedSpawn = false;
-@@ -2043,7 +2073,8 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -2043,7 +2093,8 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
          final ServerLevel overworld = this.server.overworld();
      // Canvas end - region threading
          // find and modify respawn block state
@@ -1021,7 +1048,7 @@ index f863eb75e67705e220bc84de3e54065d990613f0..c6f67e45629b7fc363b3e35996bb64c9
              // default to regular spawn
              fudgeSpawnLocation(overworld, spawnPosComplete);; // Canvas - region threading
          } else {
-@@ -2053,6 +2084,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -2053,6 +2104,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
              respawnWorld.moonrise$loadChunksAsync(respawnConfig.respawnData.pos(), radiusBlocks,
                  ca.spottedleaf.concurrentutil.util.Priority.HIGHER,
                  (_) -> {
@@ -1029,7 +1056,7 @@ index f863eb75e67705e220bc84de3e54065d990613f0..c6f67e45629b7fc363b3e35996bb64c9
                      ServerPlayer.RespawnPosAngle spawnPos = ServerPlayer.findRespawnAndUseSpawnBlock(
                          respawnWorld, respawnConfig, !alive
                      ).orElse(null);
-@@ -2083,6 +2115,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -2083,6 +2135,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
                          io.papermc.paper.util.MCUtil.toLocation(respawnWorld, spawnPos.position(), spawnPos.yaw(), 0.0f)
                      );
                      return;
