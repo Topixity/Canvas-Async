@@ -6,6 +6,24 @@
 > - Unloading a world (`Server#unloadWorldAsync`) waits for its regions, saves and closes the files on another thread. A failure in there no longer stops the server, `save = false` is respected, `WorldUnloadEvent` is called, and players who are teleporting into the world are brought back.
 >
 > The changes are in the *Async world creation and unloading* feature patches and in `io.canvasmc.canvas.threadedregions.world`.
+>
+> **Branch `optimized-26.3`**
+>
+> The same server with the same API, but with less memory and CPU use. Measured against the parent of the branch, with bots and without plugins:
+>
+> | | before | after |
+> |---|---|---|
+> | smallest sensible heap, 300 scattered players, ZGC | 8 GB | 4 GB |
+> | smallest heap, 300 scattered players, G1 | 6 GB | 3 GB |
+> | CPU, 200 players in one place | 2.2 cores | 1.4 cores |
+> | CPU, 300 scattered players | 5.7 cores | 4.7 cores |
+> | loading 92,450 chunks from the disk | 47 s | 18 s |
+>
+> It also fixes more than 30 bugs, among them lost and duplicated items, lost player and chunk data, and crashes of the whole server. Each commit describes what it changes.
+>
+> Recommended: Java 25 with `-XX:+UseCompactObjectHeaders`, and `threaded-regions.grid-exponent: 3` in `paper-global.yml` when the players are spread over many places. With ZGC, `-XX:ZUncommitDelay=60 -XX:ZCollectionInterval=60` gives memory back to the system when it is not used: four minutes after 100 players had left, the process used 2.0 GB instead of 6.3 GB.
+>
+> These parts can be switched off one by one if something looks wrong: `-Dcanvas.trimNativeHeap=false` (returns free native memory to the system), `-Dio.netty.noUnsafe=true` (fast network buffers), `-Dcanvas.packetCompressionCacheMb=0` (compresses a packet for many players only once), `taskCoalesceMillis: 0` in the Canvas config (runs tasks together that arrive shortly after each other).
 
 ![title](./canvas_title.png)
 
