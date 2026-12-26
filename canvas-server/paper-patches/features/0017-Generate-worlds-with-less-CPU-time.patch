@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:53:57 +0100
+Subject: [PATCH] Generate worlds with less CPU time
+
+The result is the same, block by block.
+
+- Build the terrain of new chunks in a byte buffer and skip clear density cells
+- Select the nearest aquifers without unpredictable branches
+- Spread sculk veins and glow lichen without streams
+- Search the biomes of a column together
+- Place ores faster
+- Look up biomes of features without zooming where there is only one biome
+- Test every block of an ore only once, keep the biome cells of the snow fix
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/main/java/io/papermc/paper/world/worldgen/OptionallyFlatBedrockCondition.java b/src/main/java/io/papermc/paper/world/worldgen/OptionallyFlatBedrockCondition.java
+index 889d7a1a9b16c4d1552d24973123e468780f6263..fe664d009362b1a6e8b716de787011aaf90150c4 100644
+--- a/src/main/java/io/papermc/paper/world/worldgen/OptionallyFlatBedrockCondition.java
++++ b/src/main/java/io/papermc/paper/world/worldgen/OptionallyFlatBedrockCondition.java
+@@ -68,6 +68,18 @@ public record OptionallyFlatBedrockCondition(Identifier randomName, VerticalAnch
+                 final double probability = Mth.map(blockY, trueAtAndBelowY, falseAtAndAboveY, 1.0, 0.0);
+                 return randomFactory.canvas$nextFloatAt(this.context.blockX(), blockY, this.context.blockZ()) < probability; // Canvas - do not allocate a random source for a single value
+             }
++
++            // Canvas start - skip rows in which no material rule applies
++            @Override
++            public void canvas$getRows(final net.minecraft.world.level.levelgen.material.ColumnRows rows) {
++                rows.restrict(Integer.MIN_VALUE, Math.max(trueAtAndBelowY, falseAtAndAboveY - 1), Integer.MIN_VALUE, trueAtAndBelowY);
++            }
++
++            @Override
++            public boolean canvas$dependsOnlyOnPosition() {
++                return true;
++            }
++            // Canvas end - skip rows in which no material rule applies
+         };
+     }
+ }
