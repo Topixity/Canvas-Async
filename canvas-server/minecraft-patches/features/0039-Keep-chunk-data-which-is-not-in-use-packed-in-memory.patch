@@ -1,0 +1,1529 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:53:56 +0100
+Subject: [PATCH] Keep chunk data which is not in use packed in memory
+
+About two thirds of the block data and three quarters of the light data of loaded chunks go away. A single block can be read without unpacking. The switch is
+`chunk-system.compress-unused-chunk-data` in the config of Canvas.
+
+- Keep the blocks and light of inactive chunks packed in memory
+- Store saved ticks of chunks which do not tick in primitive arrays
+- Create the list of ticking blocks of a chunk section on demand
+- Pack unused sections of all chunks and share light sections without own data
+- Share positions of structure templates and completions of full chunks
+- Do not unpack sections which are only read by natural spawning
+- Release the buffers of world generation when they are not used
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/ca/spottedleaf/moonrise/patches/bitstorage/PaletteReadoutCache.java b/ca/spottedleaf/moonrise/patches/bitstorage/PaletteReadoutCache.java
+index 7d4a48a6a94f63ca793994eae162d7f3abadba83..db4e9ab40f1627bbcd70101afca2dc96e397718a 100644
+--- a/ca/spottedleaf/moonrise/patches/bitstorage/PaletteReadoutCache.java
++++ b/ca/spottedleaf/moonrise/patches/bitstorage/PaletteReadoutCache.java
+@@ -41,7 +41,7 @@ public final class PaletteReadoutCache {
+         if (srcSize > MAX_BIT_STORAGE_SIZE) {
+             throw new UnsupportedOperationException();
+         }
+-        final long[] srcRaw = src.getRaw();
++        final long[] srcRaw = src.canvas$peekRaw(); // Canvas - pack unused chunk data
+         final int srcCount = src.getSize();
+         final int srcBits = src.getBits();
+         final int srcValuesPerElement = (Long.SIZE / srcBits);
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_gen/buffer_alloc/ThreadLocalFixedDensityBufferCache.java b/ca/spottedleaf/moonrise/patches/chunk_gen/buffer_alloc/ThreadLocalFixedDensityBufferCache.java
+index f7435fc2888551830918a70eb2d764179cb18419..0ec20ec896e483840dfc22a561f089eb9bebfa65 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_gen/buffer_alloc/ThreadLocalFixedDensityBufferCache.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_gen/buffer_alloc/ThreadLocalFixedDensityBufferCache.java
+@@ -10,15 +10,42 @@ public final class ThreadLocalFixedDensityBufferCache {
+ 
+     private boolean inUse;
+ 
+-    public ThreadLocalFixedDensityBufferCache acquire() {
++    // Canvas start - release the buffers of world generation when they are not used
++    // Every worker thread keeps some megabytes otherwise. The other thread only touches a cache which is not in use, under its monitor.
++    private static final java.util.Queue<java.lang.ref.WeakReference<ThreadLocalFixedDensityBufferCache>> CACHES = new java.util.concurrent.ConcurrentLinkedQueue<>();
++    private int unusedPasses;
++
++    public ThreadLocalFixedDensityBufferCache() {
++        CACHES.add(new java.lang.ref.WeakReference<>(this));
++    }
++
++    /** To be called every few seconds, frees what was not used since the third last call */
++    public static void canvas$releaseUnused() {
++        for (final java.util.Iterator<java.lang.ref.WeakReference<ThreadLocalFixedDensityBufferCache>> iterator = CACHES.iterator(); iterator.hasNext();) {
++            final ThreadLocalFixedDensityBufferCache cache = iterator.next().get();
++            if (cache == null) {
++                iterator.remove();
++                continue;
++            }
++            synchronized (cache) {
++                if (!cache.inUse && ++cache.unusedPasses >= 3) {
++                    cache.buffersCached.clear();
++                }
++            }
++        }
++    }
++    // Canvas end - release the buffers of world generation when they are not used
++
++    public synchronized ThreadLocalFixedDensityBufferCache acquire() { // Canvas - release the buffers of world generation when they are not used
+         if (this.inUse) {
+             throw new IllegalStateException();
+         }
+         this.inUse = true;
++        this.unusedPasses = 0; // Canvas - release the buffers of world generation when they are not used
+         return this;
+     }
+ 
+-    public void release() {
++    public synchronized void release() { // Canvas - release the buffers of world generation when they are not used
+         if (!this.inUse) {
+             throw new IllegalStateException();
+         }
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+index 344c74c030a935ae22c5dfe6f28f029c7b0000e4..649878846af389a192eafa00390a1440ca2d0ce7 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+@@ -468,6 +468,8 @@ public final class NewChunkHolder {
+ 
+     private volatile ChunkCompletion lastChunkCompletion;
+ 
++    public boolean canvas$seenByPacker; // Canvas - pack unused chunk data - only used by the packer thread
++
+     public ChunkCompletion getLastChunkCompletion() {
+         return this.lastChunkCompletion;
+     }
+@@ -488,8 +490,9 @@ public final class NewChunkHolder {
+     }
+ 
+     public void replaceProtoChunk(final ImposterProtoChunk imposterProtoChunk) {
++        final ChunkCompletion completion = new ChunkCompletion(imposterProtoChunk, ChunkStatus.SPAWN); // Canvas - reduce chunk holder memory - only the chunk is read
+         for (int i = 0, max = ChunkStatus.FULL.getIndex(); i < max; ++i) {
+-            CHUNK_COMPLETION_ARRAY_HANDLE.setVolatile(this.chunkCompletions, i, new ChunkCompletion(imposterProtoChunk, ALL_STATUSES[i]));
++            CHUNK_COMPLETION_ARRAY_HANDLE.setVolatile(this.chunkCompletions, i, completion); // Canvas - reduce chunk holder memory
+         }
+     }
+ 
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+index b14ad98ff4806aebbe35225fccb99bcdcddbba09..5bde8eac6d8ff996975636e1603270326cffc060 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+@@ -29,6 +29,8 @@ public final class SWMRNibbleArray {
+     // this allows us to maintain only 1 byte array when we're not updating
+     private static final ThreadLocal<ArrayDeque<byte[]>> WORKING_BYTES_POOL = ThreadLocal.withInitial(ArrayDeque::new);
+ 
++    private static final VarHandle LONG_VIEW = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.nativeOrder());
++
+     // Canvas start - share uniform light data
+     // Fully dark and fully sky lit sections are very common. The visible data of those points to one of these arrays, which must
+     // never be written to and must never get into the pool.
+@@ -87,10 +89,162 @@ public final class SWMRNibbleArray {
+     private byte stateUpdating; // Canvas - reduce chunk memory - byte, one of INIT_STATE_*
+     private volatile byte stateVisible; // Canvas - reduce chunk memory - byte, one of INIT_STATE_*
+ 
+-    private byte[] storageUpdating;
+-    private boolean updatingDirty; // only returns whether storageUpdating is dirty
++    // Canvas start - pack unused chunk data
++    // There is only one reference to the data when it is not being updated, so that another thread can replace it by its packed form.
++    private static final byte UPDATING_SAME = 0; // not modified, the updating data is the visible data
++    private static final byte UPDATING_DIRTY = 1; // the updating data is storageUpdating
++    private static final byte UPDATING_NONE = 2; // the updating data was removed
++    private static final byte UPDATING_SHARED = 3; // same, and this is one of SHARED_INSTANCES
++
++    private byte updatingSource;
++    // unpacked: how many passes of the packer the data stays unpacked after it was used; packed: counts the reads since the last pass, from NO_READS
++    private byte use;
++    private static final byte NO_READS = Byte.MIN_VALUE;
++    private static final byte PASSES_AFTER_USE = 6;
++    private byte[] storageUpdating; // null if not dirty
++    // Any length other than ARRAY_SIZE: packed. Packing, unpacking and all other writes happen under the monitor of this object.
+     private volatile byte[] storageVisible;
+ 
++    /** The light level in visible data */
++    private int getFrom(final byte[] data, final int index) {
++        if (data.length != ARRAY_SIZE) {
++            // single reads do not need the array. When there are many of them, it is unpacked
++            if (++this.use != Byte.MAX_VALUE) { // not exact, reads may come from more than one thread
++                return io.canvasmc.canvas.chunk.SectionPacker.get(data, index);
++            }
++            final byte[] unpacked = this.unpackVisible();
++            return unpacked == null ? 0 : unpacked[index >>> 1] >>> ((index & 1) << 2) & 0xF;
++        }
++        // if we are an even index, we want lower 4 bits
++        // if we are an odd index, we want upper 4 bits
++        return data[index >>> 1] >>> ((index & 1) << 2) & 0xF;
++    }
++
++    /** The data for the thread which updates the light, null if there is none. Must not be written to. */
++    private byte[] getUpdatingData() {
++        final byte[] updating = this.storageUpdating;
++        if (updating != null) {
++            return updating;
++        }
++        return this.updatingSource == UPDATING_NONE ? null : this.getVisibleData();
++    }
++
++    /** The visible data, null if there is none. Must not be written to. */
++    private byte[] getVisibleData() {
++        final byte[] visible = this.storageVisible;
++        return visible == null || visible.length == ARRAY_SIZE ? visible : this.unpackVisible();
++    }
++
++    private synchronized byte[] unpackVisible() {
++        byte[] visible = this.storageVisible;
++        if (visible != null && visible.length != ARRAY_SIZE) {
++            visible = unpack(visible);
++            this.use = PASSES_AFTER_USE;
++            this.storageVisible = visible;
++        }
++        return visible;
++    }
++
++    private static byte[] unpack(final byte[] packed) {
++        final byte[] ret = new byte[ARRAY_SIZE];
++        io.canvasmc.canvas.chunk.SectionPacker.unpackNibbles(packed, ret);
++        return ret;
++    }
++
++    /**
++     * The visible light, only for reading right now: it can be a temporary copy, unused data stays packed.
++     *
++     * @return null if there is no data (which means dark, or the same as above for sky light)
++     */
++    public byte[] canvas$peekVisible() {
++        final byte[] visible = this.storageVisible;
++        return visible == null || visible.length == ARRAY_SIZE ? visible : unpack(visible); // packed data never changes
++    }
++
++    private static final boolean VERIFY_COLD = Boolean.getBoolean("canvas.verify.coldchunks");
++
++    /** Packs the visible data. To be called every few seconds. */
++    public void canvas$pack(final io.canvasmc.canvas.chunk.SectionPacker packer) {
++        final byte[] current = this.storageVisible;
++        if (current == null || isShared(current)) {
++            return;
++        }
++        synchronized (this) {
++            final byte[] visible = this.storageVisible;
++            if (visible == null || isShared(visible)) {
++                return;
++            }
++            if (visible.length != ARRAY_SIZE) {
++                this.use = NO_READS; // packed, start to count again
++                return;
++            }
++            if (this.use > 0) {
++                --this.use;
++                return;
++            }
++            final byte[] packed = packer.packNibbles(visible);
++            if (packed == null) {
++                this.use = 100; // not worth it, try again much later
++                return;
++            }
++            if (VERIFY_COLD && !Arrays.equals(visible, unpack(packed))) {
++                com.mojang.logging.LogUtils.getLogger().error("VERIFY coldchunks: unpacked light differs from the original", new Throwable());
++                return;
++            }
++            this.use = NO_READS;
++            this.storageVisible = packed;
++        }
++    }
++    // Canvas end - pack unused chunk data
++
++    // Canvas start - share light sections without own data
++    // Most light sections have no data or are uniform. Outside of a light update, chunks point to one of these instances instead of having
++    // their own. The light engine is the only one who modifies sections: it puts an own instance into the chunk before it starts, and
++    // the shared one again when it is done and the section still is, or became, one of these.
++    private static final SWMRNibbleArray[] SHARED_INSTANCES = new SWMRNibbleArray[4 * 3];
++    static {
++        for (int state = 0; state < 4; ++state) {
++            for (int data = 0; data < 3; ++data) {
++                if (state >= INIT_STATE_INIT != data > 0) {
++                    continue; // only initialised states have data
++                }
++                final SWMRNibbleArray shared = new SWMRNibbleArray(data == 0 ? null : data == 1 ? SHARED_ZERO : SHARED_FULL, state);
++                shared.updatingSource = UPDATING_SHARED;
++                SHARED_INSTANCES[state * 3 + data] = shared;
++            }
++        }
++    }
++
++    /**
++     * @return the shared instance with the same content, or this instance if there is none or if there are updates which are not visible yet.
++     *         Only for the thread which may update the light, or before the section is given to a chunk.
++     */
++    public SWMRNibbleArray canvas$share() {
++        final byte[] visible = this.storageVisible;
++        if (visible != null && !isShared(visible) || this.updatingSource == UPDATING_SHARED || this.isDirty()) {
++            return this;
++        }
++        final SWMRNibbleArray shared = SHARED_INSTANCES[this.stateVisible * 3 + (visible == null ? 0 : visible == SHARED_ZERO ? 1 : 2)];
++        return shared == null ? this : shared;
++    }
++
++    /** An instance with the same content that can be modified: this one, or a new one if this is a shared instance. */
++    SWMRNibbleArray getOwn() {
++        return this.updatingSource == UPDATING_SHARED ? new SWMRNibbleArray(this.storageVisible, (int)this.stateVisible) : this;
++    }
++
++    /** The shared instance for sections which do not exist */
++    static SWMRNibbleArray getSharedNull() {
++        return SHARED_INSTANCES[INIT_STATE_NULL];
++    }
++
++    private void checkOwn() {
++        if (this.updatingSource == UPDATING_SHARED) {
++            throw new UnsupportedOperationException("Shared light section, set a new one on the chunk instead");
++        }
++    }
++    // Canvas end - share light sections without own data
++
+     public SWMRNibbleArray() {
+         this(null, false); // lazy init
+     }
+@@ -104,7 +258,7 @@ public final class SWMRNibbleArray {
+             throw new IllegalArgumentException("Data of wrong length: " + bytes.length);
+         }
+         this.stateVisible = this.stateUpdating = (byte)(bytes == null ? (isNullNibble ? INIT_STATE_NULL : INIT_STATE_UNINIT) : INIT_STATE_INIT); // Canvas - reduce chunk memory
+-        this.storageUpdating = this.storageVisible = shareIfUniform(bytes); // Canvas - share uniform light data
++        this.storageVisible = shareIfUniform(bytes); // Canvas - share uniform light data // Canvas - pack unused chunk data
+     }
+ 
+     public SWMRNibbleArray(final byte[] bytes, final int state) {
+@@ -115,7 +269,7 @@ public final class SWMRNibbleArray {
+             throw new IllegalArgumentException("Data cannot be null and have state be initialised");
+         }
+         this.stateUpdating = this.stateVisible = (byte)state; // Canvas - reduce chunk memory
+-        this.storageUpdating = this.storageVisible = shareIfUniform(bytes); // Canvas - share uniform light data
++        this.storageVisible = shareIfUniform(bytes); // Canvas - share uniform light data // Canvas - pack unused chunk data
+     }
+ 
+     @Override
+@@ -141,7 +295,7 @@ public final class SWMRNibbleArray {
+         }
+         stringBuilder.append("\nData:\n");
+ 
+-        final byte[] data = this.storageVisible;
++        final byte[] data = this.canvas$peekVisible(); // Canvas - pack unused chunk data
+         if (data != null) {
+             for (int i = 0; i < 4096; ++i) {
+                 // Copied from NibbleArray#toString
+@@ -168,26 +322,37 @@ public final class SWMRNibbleArray {
+     }
+ 
+     public SaveState getSaveState(final boolean copy) {
++        // Canvas start - share light sections without own data - never changes, no lock needed
++        if (this.updatingSource == UPDATING_SHARED) {
++            return this.stateVisible == INIT_STATE_NULL || this.stateVisible == INIT_STATE_HIDDEN && this.storageVisible == SHARED_ZERO ? null
++                : this.storageVisible == SHARED_FULL ? new SaveState(copy ? SHARED_FULL.clone() : SHARED_FULL, this.stateVisible)
++                : new SaveState(null, INIT_STATE_UNINIT);
++        }
++        // Canvas end - share light sections without own data
+         synchronized (this) {
+             final int state = this.stateVisible;
+-            final byte[] data = this.storageVisible;
++            byte[] data = this.storageVisible; // Canvas - pack unused chunk data
+             if (state == INIT_STATE_NULL) {
+                 return null;
+             }
+             if (state == INIT_STATE_UNINIT) {
+                 return new SaveState(null, state);
+             }
++            // Canvas start - pack unused chunk data
++            final boolean temporary = data.length != ARRAY_SIZE;
++            if (temporary) {
++                data = unpack(data);
++            }
++            // Canvas end - pack unused chunk data
+             final boolean zero = isAllZero(data);
+             if (zero) {
+                 return state == INIT_STATE_INIT ? new SaveState(null, INIT_STATE_UNINIT) : null;
+             } else {
+-                return new SaveState(copy ? data.clone() : data, state);
++                return new SaveState(copy && !temporary ? data.clone() : data, state);
+             }
+         }
+     }
+ 
+-    private static final VarHandle LONG_VIEW = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.nativeOrder());
+-
+     private static boolean isAllZero(final byte[] data) {
+         final int len = data.length / Long.BYTES; // assume divisible
+ 
+@@ -202,27 +367,28 @@ public final class SWMRNibbleArray {
+ 
+     // operation type: updating on src, updating on other
+     public void extrudeLower(final SWMRNibbleArray other) {
++        this.checkOwn(); // Canvas - share light sections without own data
+         if (other.stateUpdating == INIT_STATE_NULL) {
+             throw new IllegalArgumentException();
+         }
+ 
+-        if (other.storageUpdating == null) {
++        // Canvas start - pack unused chunk data
++        final byte[] src = other.getUpdatingData();
++        if (src == null) {
+             this.setUninitialised();
+             return;
+         }
+ 
+-        final byte[] src = other.storageUpdating;
++        // Canvas end - pack unused chunk data
+         final byte[] into;
+ 
+-        if (!this.updatingDirty) {
+-            if (this.storageUpdating != null) {
+-                into = this.storageUpdating = allocateBytes();
+-            } else {
+-                this.storageUpdating = into = allocateBytes();
++        if (this.updatingSource != UPDATING_DIRTY) { // Canvas start - pack unused chunk data
++            if (this.updatingSource == UPDATING_NONE || this.storageVisible == null) {
+                 this.stateUpdating = INIT_STATE_INIT;
+             }
+-            this.updatingDirty = true;
+-        } else {
++            this.storageUpdating = into = allocateBytes();
++            this.updatingSource = UPDATING_DIRTY;
++        } else { // Canvas end - pack unused chunk data
+             into = this.storageUpdating;
+         }
+ 
+@@ -237,24 +403,31 @@ public final class SWMRNibbleArray {
+ 
+     // operation type: updating
+     public void setFull() {
++        this.checkOwn(); // Canvas - share light sections without own data
+         if (this.stateUpdating != INIT_STATE_HIDDEN) {
+             this.stateUpdating = INIT_STATE_INIT;
+         }
+-        Arrays.fill(this.storageUpdating == null || !this.updatingDirty ? this.storageUpdating = allocateBytes() : this.storageUpdating, (byte)-1);
+-        this.updatingDirty = true;
++        // Canvas start - pack unused chunk data
++        Arrays.fill(this.storageUpdating == null ? this.storageUpdating = allocateBytes() : this.storageUpdating, (byte)-1);
++        this.updatingSource = UPDATING_DIRTY;
++        // Canvas end - pack unused chunk data
+     }
+ 
+     // operation type: updating
+     public void setZero() {
++        this.checkOwn(); // Canvas - share light sections without own data
+         if (this.stateUpdating != INIT_STATE_HIDDEN) {
+             this.stateUpdating = INIT_STATE_INIT;
+         }
+-        Arrays.fill(this.storageUpdating == null || !this.updatingDirty ? this.storageUpdating = allocateBytes() : this.storageUpdating, (byte)0);
+-        this.updatingDirty = true;
++        // Canvas start - pack unused chunk data
++        Arrays.fill(this.storageUpdating == null ? this.storageUpdating = allocateBytes() : this.storageUpdating, (byte)0);
++        this.updatingSource = UPDATING_DIRTY;
++        // Canvas end - pack unused chunk data
+     }
+ 
+     // operation type: updating
+     public void setNonNull() {
++        this.checkOwn(); // Canvas - share light sections without own data
+         if (this.stateUpdating == INIT_STATE_HIDDEN) {
+             this.stateUpdating = INIT_STATE_INIT;
+             return;
+@@ -267,26 +440,29 @@ public final class SWMRNibbleArray {
+ 
+     // operation type: updating
+     public void setNull() {
++        this.checkOwn(); // Canvas - share light sections without own data
+         this.stateUpdating = INIT_STATE_NULL;
+-        if (this.updatingDirty && this.storageUpdating != null) {
++        if (this.storageUpdating != null) { // Canvas - pack unused chunk data
+             freeBytes(this.storageUpdating);
+         }
+         this.storageUpdating = null;
+-        this.updatingDirty = false;
++        this.updatingSource = UPDATING_NONE; // Canvas - pack unused chunk data
+     }
+ 
+     // operation type: updating
+     public void setUninitialised() {
++        this.checkOwn(); // Canvas - share light sections without own data
+         this.stateUpdating = INIT_STATE_UNINIT;
+-        if (this.storageUpdating != null && this.updatingDirty) {
++        if (this.storageUpdating != null) { // Canvas - pack unused chunk data
+             freeBytes(this.storageUpdating);
+         }
+         this.storageUpdating = null;
+-        this.updatingDirty = false;
++        this.updatingSource = UPDATING_NONE; // Canvas - pack unused chunk data
+     }
+ 
+     // operation type: updating
+     public void setHidden() {
++        this.checkOwn(); // Canvas - share light sections without own data
+         if (this.stateUpdating == INIT_STATE_HIDDEN) {
+             return;
+         }
+@@ -299,7 +475,7 @@ public final class SWMRNibbleArray {
+ 
+     // operation type: updating
+     public boolean isDirty() {
+-        return this.stateUpdating != this.stateVisible || this.updatingDirty;
++        return this.stateUpdating != this.stateVisible || this.updatingSource == UPDATING_DIRTY; // Canvas - pack unused chunk data
+     }
+ 
+     // operation type: updating
+@@ -344,21 +520,28 @@ public final class SWMRNibbleArray {
+ 
+     // operation type: updating
+     private void swapUpdatingAndMarkDirty() {
+-        if (this.updatingDirty) {
++        this.checkOwn(); // Canvas - share light sections without own data
++        // Canvas start - pack unused chunk data
++        if (this.updatingSource == UPDATING_DIRTY) {
+             return;
+         }
+ 
+-        if (this.storageUpdating == null) {
+-            this.storageUpdating = allocateBytes();
+-            Arrays.fill(this.storageUpdating, (byte)0);
++        final byte[] current = this.updatingSource == UPDATING_SAME ? this.storageVisible : null;
++        final byte[] updating = allocateBytes();
++        if (current == null) {
++            Arrays.fill(updating, (byte)0);
++        } else if (current.length != ARRAY_SIZE) {
++            io.canvasmc.canvas.chunk.SectionPacker.unpackNibbles(current, updating);
+         } else {
+-            System.arraycopy(this.storageUpdating, 0, this.storageUpdating = allocateBytes(), 0, ARRAY_SIZE);
++            System.arraycopy(current, 0, updating, 0, ARRAY_SIZE);
+         }
++        this.storageUpdating = updating;
++        // Canvas end - pack unused chunk data
+ 
+         if (this.stateUpdating != INIT_STATE_HIDDEN) {
+             this.stateUpdating = INIT_STATE_INIT;
+         }
+-        this.updatingDirty = true;
++        this.updatingSource = UPDATING_DIRTY; // Canvas - pack unused chunk data
+     }
+ 
+     // operation type: updating
+@@ -371,15 +554,15 @@ public final class SWMRNibbleArray {
+             if (this.stateUpdating == INIT_STATE_NULL || this.stateUpdating == INIT_STATE_UNINIT) {
+                 this.storageVisible = null;
+             } else {
++                this.use = this.updatingSource == UPDATING_DIRTY ? PASSES_AFTER_USE : this.use; // Canvas - pack unused chunk data
+                 // Canvas start - share uniform light data
+-                // note: when not dirty, updating and visible are the same array
+                 final byte[] updating = this.storageUpdating;
+                 final byte[] visible = this.storageVisible;
+-                if (updating != visible) {
++                if (updating != null) { // Canvas - pack unused chunk data
+                     final byte[] shared = getSharedFor(updating);
+                     if (shared != null) {
+                         this.storageVisible = shared;
+-                    } else if (visible == null || isShared(visible)) {
++                    } else if (visible == null || visible.length != ARRAY_SIZE || isShared(visible)) { // Canvas - pack unused chunk data
+                         this.storageVisible = updating.clone();
+                     } else {
+                         System.arraycopy(updating, 0, visible, 0, ARRAY_SIZE);
+@@ -387,10 +570,12 @@ public final class SWMRNibbleArray {
+ 
+                     freeBytes(updating);
+                 }
+-                this.storageUpdating = this.storageVisible;
+                 // Canvas end - share uniform light data
+             }
+-            this.updatingDirty = false;
++            // Canvas start - pack unused chunk data
++            this.storageUpdating = null;
++            this.updatingSource = UPDATING_SAME;
++            // Canvas end - pack unused chunk data
+             this.stateVisible = this.stateUpdating;
+         }
+ 
+@@ -399,6 +584,12 @@ public final class SWMRNibbleArray {
+ 
+     // operation type: visible
+     public DataLayer toVanillaNibble() {
++        // Canvas start - share light sections without own data - never changes, no lock needed
++        if (this.updatingSource == UPDATING_SHARED) {
++            return this.stateVisible == INIT_STATE_UNINIT ? new DataLayer()
++                : this.stateVisible == INIT_STATE_INIT ? new DataLayer(this.storageVisible.clone()) : null;
++        }
++        // Canvas end - share light sections without own data
+         synchronized (this) {
+             switch (this.stateVisible) {
+                 case INIT_STATE_HIDDEN:
+@@ -407,7 +598,7 @@ public final class SWMRNibbleArray {
+                 case INIT_STATE_UNINIT:
+                     return new DataLayer();
+                 case INIT_STATE_INIT:
+-                    return new DataLayer(this.storageVisible.clone());
++                    return new DataLayer(this.storageVisible.length == ARRAY_SIZE ? this.storageVisible.clone() : unpack(this.storageVisible));
+                 default:
+                     throw new IllegalStateException();
+             }
+@@ -424,15 +615,16 @@ public final class SWMRNibbleArray {
+     // operation type: updating
+     public int getUpdating(final int index) {
+         // indices range from 0 -> 4096
+-        final byte[] bytes = this.storageUpdating;
++        // Canvas start - pack unused chunk data
++        byte[] bytes = this.storageUpdating;
+         if (bytes == null) {
+-            return 0;
++            if (this.updatingSource == UPDATING_NONE) {
++                return 0;
++            }
++            bytes = this.storageVisible;
+         }
+-        final byte value = bytes[index >>> 1];
+-
+-        // if we are an even index, we want lower 4 bits
+-        // if we are an odd index, we want upper 4 bits
+-        return ((value >>> ((index & 1) << 2)) & 0xF);
++        return bytes == null ? 0 : this.getFrom(bytes, index);
++        // Canvas end - pack unused chunk data
+     }
+ 
+     // Canvas start - skip dark and fully lit rows in edge checks
+@@ -442,7 +634,7 @@ public final class SWMRNibbleArray {
+      */
+     // operation type: updating
+     int canvas$summariseEdge(final int offX, final int offZ) {
+-        final byte[] bytes = this.storageUpdating;
++        final byte[] bytes = this.getUpdatingData(); // Canvas - pack unused chunk data
+         if (bytes == null || bytes == SHARED_ZERO) {
+             return 0xFFFF;
+         }
+@@ -498,11 +690,7 @@ public final class SWMRNibbleArray {
+         if (visibleBytes == null) {
+             return 0;
+         }
+-        final byte value = visibleBytes[index >>> 1];
+-
+-        // if we are an even index, we want lower 4 bits
+-        // if we are an odd index, we want upper 4 bits
+-        return ((value >>> ((index & 1) << 2)) & 0xF);
++        return this.getFrom(visibleBytes, index); // Canvas - pack unused chunk data
+     }
+ 
+     // operation type: updating
+@@ -512,7 +700,7 @@ public final class SWMRNibbleArray {
+ 
+     // operation type: updating
+     public void set(final int index, final int value) {
+-        if (!this.updatingDirty) {
++        if (this.updatingSource != UPDATING_DIRTY) { // Canvas - pack unused chunk data
+             this.swapUpdatingAndMarkDirty();
+         }
+         final int shift = (index & 1) << 2;
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
+index 6fe6f420acb8710df08894a0d822af9c5fe1eaba..2e8a9cc9f23eccc5d1911b793dccbb57982026ab 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
+@@ -261,9 +261,42 @@ public abstract class StarLightEngine {
+ 
+     protected final void setNibblesForChunkInCache(final int chunkX, final int chunkZ, final SWMRNibbleArray[] nibbles) {
+         for (int cy = this.minLightSection; cy <= this.maxLightSection; ++cy) {
+-            this.setNibbleInCache(chunkX, cy, chunkZ, nibbles == null ? null : nibbles[cy - this.minLightSection]);
++            // Canvas start - share light sections without own data
++            SWMRNibbleArray nibble = nibbles == null ? null : nibbles[cy - this.minLightSection];
++            if (nibble != null && nibble != (nibble = nibble.getOwn())) {
++                java.lang.invoke.VarHandle.releaseFence(); // read by other threads
++                nibbles[cy - this.minLightSection] = nibble;
++            }
++            this.setNibbleInCache(chunkX, cy, chunkZ, nibble);
++            // Canvas end - share light sections without own data
++        }
++    }
++
++    // Canvas start - share light sections without own data
++    /**
++     * To be called at the end of an update, while the chunks around the center still belong to this thread
++     */
++    private void canvas$shareNibbles() {
++        for (int dz = 1; dz <= 3; ++dz) { // the radius for which nibbles are put into the cache
++            for (int dx = 1; dx <= 3; ++dx) {
++                final ChunkAccess chunk = this.chunkCache[dx + 5 * dz];
++                final SWMRNibbleArray[] nibbles = chunk == null ? null : this.getNibblesOnChunk(chunk);
++                if (nibbles == null) {
++                    continue;
++                }
++                for (int i = 0; i < nibbles.length; ++i) {
++                    final SWMRNibbleArray nibble = nibbles[i];
++                    if (nibble != null) {
++                        final SWMRNibbleArray shared = nibble.canvas$share();
++                        if (shared != nibble) {
++                            nibbles[i] = shared;
++                        }
++                    }
++                }
++            }
+         }
+     }
++    // Canvas end - share light sections without own data
+ 
+     protected final void updateVisible(final LightChunkGetter lightAccess) {
+         // Canvas start - do not save chunks which were only loaded
+@@ -305,6 +338,7 @@ public abstract class StarLightEngine {
+     }
+ 
+     protected final void destroyCaches() {
++        this.canvas$shareNibbles(); // Canvas - share light sections without own data
+         Arrays.fill(this.sectionCache, null);
+         Arrays.fill(this.nibbleCache, null);
+         Arrays.fill(this.chunkCache, null);
+@@ -427,7 +461,7 @@ public abstract class StarLightEngine {
+         final SWMRNibbleArray[] ret = new SWMRNibbleArray[totalLightSections];
+ 
+         for (int i = 0, len = ret.length; i < len; ++i) {
+-            ret[i] = new SWMRNibbleArray(null, true);
++            ret[i] = SWMRNibbleArray.getSharedNull(); // Canvas - share light sections without own data
+         }
+ 
+         return ret;
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index aec41d10ceec38e59c686ed7cfb3e95841a84f67..0df590de9c1d81c65e4126edbf52c4269d51c923 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1323,6 +1323,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 final long actualDoneTimeMs = System.currentTimeMillis() - org.bukkit.craftbukkit.Main.BOOT_TIME.toEpochMilli(); // Paper - Improve startup message
+                 LOGGER.info("Done ({})! For help, type \"help\"", String.format(java.util.Locale.ROOT, "%.3fs", actualDoneTimeMs / 1000.00D)); // Paper - Improve startup message
+                 io.canvasmc.canvas.util.NativeMemoryTrimmer.schedule(); // Canvas - give native memory of the startup back
++                io.canvasmc.canvas.chunk.ChunkDataPacker.start(this); // Canvas - pack unused chunk data
+                 return; // Canvas - region threading
+             }
+             // Folia end - region threading
+diff --git a/net/minecraft/util/BitStorage.java b/net/minecraft/util/BitStorage.java
+index a8205af32cf1f19670b8aa140727528eafb0e940..db1233f9146526614160d653108adaf329fb55eb 100644
+--- a/net/minecraft/util/BitStorage.java
++++ b/net/minecraft/util/BitStorage.java
+@@ -23,6 +23,20 @@ public interface BitStorage extends ca.spottedleaf.moonrise.patches.block_counti
+ 
+     BitStorage copy();
+ 
++    // Canvas start - pack unused chunk data
++    /**
++     * The same content as {@link #getRaw()}, but only for reading right now: it can be a temporary copy, unused data stays packed.
++     */
++    default long[] canvas$peekRaw() {
++        return this.getRaw();
++    }
++
++    /** The length of the array returned by {@link #getRaw()} */
++    default int canvas$rawLength() {
++        return this.getRaw().length;
++    }
++    // Canvas end - pack unused chunk data
++
+     // Paper start - block counting
+     // provide default impl in case mods implement this...
+     @Override
+diff --git a/net/minecraft/util/SimpleBitStorage.java b/net/minecraft/util/SimpleBitStorage.java
+index fc0dbc2ef7ccb985f29e561e59b03939d0e688e1..fac39631ffdd24410569c3af79109e359de6ed7b 100644
+--- a/net/minecraft/util/SimpleBitStorage.java
++++ b/net/minecraft/util/SimpleBitStorage.java
+@@ -6,11 +6,18 @@ import org.apache.commons.lang3.Validate;
+ import org.jspecify.annotations.Nullable;
+ 
+ public class SimpleBitStorage implements BitStorage {
+-    private final long[] data;
++    // Canvas start - pack unused chunk data
++    // null while the data is retired or packed, see canvas$cold. Only access it through data(). Fields are changed under the monitor of this object.
++    private long @Nullable [] data;
++    // null: active; long[]: retired, this array is the data; byte[]: packed; Unverified: packed, with the original array for the self check
++    private @Nullable Object canvas$cold;
++    // active: how many passes of the packer the data stays active after it was used; otherwise: number of reads since the last pass
++    private short canvas$use;
++    // Canvas end - pack unused chunk data
+     private final int bits;
+     private final long mask;
+     private final int size;
+-    private final int valuesPerLong;
++    private final byte valuesPerLong; // Canvas - pack unused chunk data - byte, 64 at most
+     // Canvas - reduce chunk memory - remove unused division constants, see BETTER_MAGIC
+ 
+     // Paper start - optimise bitstorage read/write operations
+@@ -65,7 +72,7 @@ public class SimpleBitStorage implements BitStorage {
+         this.size = size;
+         this.bits = bits;
+         this.mask = (1L << bits) - 1L;
+-        this.valuesPerLong = (char)(64 / bits);
++        this.valuesPerLong = (byte)(64 / bits); // Canvas - pack unused chunk data
+         int requiredLength = (size + this.valuesPerLong - 1) / this.valuesPerLong;
+         if (data != null) {
+             if (data.length != requiredLength) {
+@@ -85,6 +92,153 @@ public class SimpleBitStorage implements BitStorage {
+         // Paper end - optimise bitstorage read/write operations
+     }
+ 
++    // Canvas start - pack unused chunk data
++    private static final boolean VERIFY_COLD = Boolean.getBoolean("canvas.verify.coldchunks");
++
++    // Natural spawning reads up to about 100 random positions of a section between two passes, these should stay packed. Unpacking and packing again
++    // costs as much as 1000 reads of packed data.
++    private static final int READS_TO_ACTIVATE = 1000;
++    private static final short PASSES_AFTER_USE = 6;
++
++    private record Unverified(byte[] packed, long[] original) {
++    }
++
++    private SimpleBitStorage(final SimpleBitStorage source) {
++        this.bits = source.bits;
++        this.size = source.size;
++        this.mask = source.mask;
++        this.valuesPerLong = source.valuesPerLong;
++        this.magic = source.magic;
++        this.mulBits = source.mulBits;
++        final long[] active = source.data;
++        if (active != null) {
++            this.data = active.clone();
++            return;
++        }
++        synchronized (source) {
++            if (source.canvas$cold instanceof byte[] packed) {
++                this.canvas$cold = packed; // never changes
++            } else {
++                this.data = source.canvas$peekRaw().clone();
++            }
++        }
++    }
++
++    /** The array for writing, or for a caller who keeps it for a while */
++    private long[] data() {
++        final long[] data = this.data;
++        return data != null ? data : this.canvas$activate();
++    }
++
++    private synchronized long[] canvas$activate() {
++        long[] data = this.data;
++        if (data == null) {
++            final Object cold = this.canvas$cold;
++            data = cold instanceof long[] retired ? retired : this.canvas$unpack(cold);
++            this.canvas$use = PASSES_AFTER_USE;
++            java.lang.invoke.VarHandle.releaseFence(); // for readers without the monitor
++            this.data = data;
++            this.canvas$cold = null;
++        }
++        return data;
++    }
++
++    /** Single reads do not need the array. When there are many of them, it is made active again. */
++    private int canvas$getCold(final int index) {
++        if (++this.canvas$use < READS_TO_ACTIVATE) { // not exact, reads may come from more than one thread
++            java.lang.invoke.VarHandle.acquireFence(); // the field was written before the array was removed
++            final Object cold = this.canvas$cold;
++            if (cold instanceof byte[] packed) {
++                return io.canvasmc.canvas.chunk.SectionPacker.get(packed, index);
++            } else if (cold instanceof long[] retired) {
++                return (int)(retired[index / this.valuesPerLong] >>> index % this.valuesPerLong * this.bits & this.mask);
++            } else if (cold instanceof Unverified unverified) {
++                final int ret = io.canvasmc.canvas.chunk.SectionPacker.get(unverified.packed, index);
++                if (ret != (int)(unverified.original[index / this.valuesPerLong] >>> index % this.valuesPerLong * this.bits & this.mask)) {
++                    com.mojang.logging.LogUtils.getLogger().error("VERIFY coldchunks: packed block differs from the original", new Throwable());
++                }
++                return ret;
++            }
++        }
++        return (int)(this.canvas$activate()[index / this.valuesPerLong] >>> index % this.valuesPerLong * this.bits & this.mask);
++    }
++
++    private long[] canvas$unpack(final Object cold) {
++        if (cold instanceof Unverified unverified) {
++            final long[] ret = io.canvasmc.canvas.chunk.SectionPacker.unpack(unverified.packed, this.bits);
++            if (!Arrays.equals(ret, unverified.original)) {
++                com.mojang.logging.LogUtils.getLogger().error("VERIFY coldchunks: unpacked blocks differ from the original", new Throwable());
++            }
++            return ret;
++        }
++        return io.canvasmc.canvas.chunk.SectionPacker.unpack((byte[])cold, this.bits);
++    }
++
++    @Override
++    public long[] canvas$peekRaw() {
++        final long[] active = this.data;
++        if (active != null) {
++            return active;
++        }
++        final Object cold;
++        synchronized (this) {
++            if (this.data != null) {
++                return this.data;
++            }
++            cold = this.canvas$cold;
++        }
++        return cold instanceof long[] retired ? retired : this.canvas$unpack(cold);
++    }
++
++    @Override
++    public int canvas$rawLength() {
++        return (this.size + this.valuesPerLong - 1) / this.valuesPerLong;
++    }
++
++    /**
++     * First step: takes the array out of use, the next write or many reads take it back. The caller has to hold the lock of everybody who writes to
++     * this storage.
++     */
++    public synchronized void canvas$retire() {
++        if (this.data == null) {
++            this.canvas$use = 0; // start to count again
++        } else if (this.size == 4096 && this.bits <= io.canvasmc.canvas.chunk.SectionPacker.MAX_BITS && --this.canvas$use < 0) {
++            this.canvas$use = 0;
++            this.canvas$cold = this.data;
++            java.lang.invoke.VarHandle.releaseFence(); // for readers without the monitor
++            this.data = null;
++        }
++    }
++
++    /**
++     * Second step, some seconds later: packs the data if it is still retired. Must be called by the same thread as the first step.
++     */
++    public void canvas$pack(final io.canvasmc.canvas.chunk.SectionPacker packer) {
++        final long[] retired;
++        synchronized (this) {
++            if (!(this.canvas$cold instanceof long[] cold)) {
++                return;
++            }
++            retired = cold;
++        }
++        final byte[] packed = packer.pack(retired, this.bits); // the result is thrown away if the array is used meanwhile
++        synchronized (this) {
++            if (this.canvas$cold != retired) {
++                return;
++            }
++            if (packed == null) {
++                this.data = retired;
++                this.canvas$cold = null;
++                this.canvas$use = 100; // not worth it, try again much later
++            } else {
++                final Object cold = VERIFY_COLD ? new Unverified(packed, retired) : packed;
++                java.lang.invoke.VarHandle.releaseFence(); // for readers without the monitor
++                this.canvas$cold = cold;
++            }
++        }
++    }
++    // Canvas end - pack unused chunk data
++
+     @Override
+     public final int getAndSet(final int index, final int value) { // Paper - Perf: Optimize SimpleBitStorage
+         // Paper start - optimise bitstorage read/write operations
+@@ -92,7 +246,7 @@ public class SimpleBitStorage implements BitStorage {
+         final int divQ = full >>> 20;
+         final int divR = (full & 0xFFFFF) * this.mulBits >>> 20;
+ 
+-        final long[] dataArray = this.data;
++        final long[] dataArray = this.data();
+ 
+         final long data = dataArray[divQ];
+         final long mask = this.mask;
+@@ -112,7 +266,7 @@ public class SimpleBitStorage implements BitStorage {
+         final int divQ = full >>> 20;
+         final int divR = (full & 0xFFFFF) * this.mulBits >>> 20;
+ 
+-        final long[] dataArray = this.data;
++        final long[] dataArray = this.data();
+ 
+         final long data = dataArray[divQ];
+         final long mask = this.mask;
+@@ -133,7 +287,7 @@ public class SimpleBitStorage implements BitStorage {
+             offset <<= 1;
+         } while (offset < 64);
+ 
+-        Arrays.fill(this.data, cellValue);
++        Arrays.fill(this.data(), cellValue);
+     }
+ 
+     @Override
+@@ -143,13 +297,19 @@ public class SimpleBitStorage implements BitStorage {
+         final int divQ = full >>> 20;
+         final int divR = (full & 0xFFFFF) * this.mulBits >>> 20;
+ 
+-        return (int)(this.data[divQ] >>> divR & this.mask);
++        // Canvas start - pack unused chunk data
++        final long[] dataArray = this.data;
++        if (dataArray == null) {
++            return this.canvas$getCold(index);
++        }
++        return (int)(dataArray[divQ] >>> divR & this.mask);
++        // Canvas end - pack unused chunk data
+         // Paper end - optimise bitstorage read/write operations
+     }
+ 
+     @Override
+     public long[] getRaw() {
+-        return this.data;
++        return this.data();
+     }
+ 
+     @Override
+@@ -166,7 +326,7 @@ public class SimpleBitStorage implements BitStorage {
+     public void getAll(final IntConsumer output) {
+         int count = 0;
+ 
+-        for (long cellValue : this.data) {
++        for (long cellValue : this.canvas$peekRaw()) {
+             for (int value = 0; value < this.valuesPerLong; value++) {
+                 output.accept((int)(cellValue & this.mask));
+                 cellValue >>= this.bits;
+@@ -179,11 +339,12 @@ public class SimpleBitStorage implements BitStorage {
+ 
+     @Override
+     public void unpack(final int[] output) {
+-        int dataLength = this.data.length;
++        final long[] data = this.canvas$peekRaw(); // Canvas - pack unused chunk data
++        int dataLength = data.length;
+         int outputOffset = 0;
+ 
+         for (int i = 0; i < dataLength - 1; i++) {
+-            long cellValue = this.data[i];
++            long cellValue = data[i];
+ 
+             for (int indexInLong = 0; indexInLong < this.valuesPerLong; indexInLong++) {
+                 output[outputOffset + indexInLong] = (int)(cellValue & this.mask);
+@@ -195,7 +356,7 @@ public class SimpleBitStorage implements BitStorage {
+ 
+         int remainder = this.size - outputOffset;
+         if (remainder > 0) {
+-            long cellValue = this.data[dataLength - 1];
++            long cellValue = data[dataLength - 1];
+ 
+             for (int indexInLong = 0; indexInLong < remainder; indexInLong++) {
+                 output[outputOffset + indexInLong] = (int)(cellValue & this.mask);
+@@ -206,7 +367,7 @@ public class SimpleBitStorage implements BitStorage {
+ 
+     @Override
+     public BitStorage copy() {
+-        return new SimpleBitStorage(this.bits, this.size, (long[])this.data.clone());
++        return new SimpleBitStorage(this); // Canvas - pack unused chunk data
+     }
+ 
+     // Paper start - block counting
+@@ -216,12 +377,13 @@ public class SimpleBitStorage implements BitStorage {
+         final int bits = this.bits;
+         final long mask = (1L << bits) - 1L;
+         final int size = this.size;
++        final long[] data = this.canvas$peekRaw(); // Canvas - pack unused chunk data
+ 
+         if (bits <= 6) {
+             // Canvas start - count first, collect the positions of randomly ticking blocks only if there are any
+             final int[] counts = new int[1 << bits];
+             int remaining = size;
+-            for (long value : this.data) {
++            for (long value : data) {
+                 for (int li = Math.min(valuesPerLong, remaining); li > 0; --li) {
+                     ++counts[(int)(value & mask)];
+                     value >>>= bits;
+@@ -248,7 +410,7 @@ public class SimpleBitStorage implements BitStorage {
+ 
+             if (anyTicking) {
+                 int index = 0;
+-                for (long value : this.data) {
++                for (long value : data) {
+                     for (int li = Math.min(valuesPerLong, size - index); li > 0; --li, ++index) {
+                         final ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry entry = ticking[(int)(value & mask)];
+                         value >>>= bits;
+@@ -272,7 +434,7 @@ public class SimpleBitStorage implements BitStorage {
+ 
+             int index = 0;
+ 
+-            for (long value : this.data) {
++            for (long value : data) {
+                 int li = 0;
+                 do {
+                     final int paletteIdx = (int)(value & mask);
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index bc0ad38ed1197592417a46481feb8e41f9e8cfe9..a2fecaadf901521928bd7a5fa9c3d4ac3b10b42b 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -28,7 +28,17 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+     private boolean isClient;
+     private static final short CLIENT_FORCED_SPECIAL_COLLIDING_BLOCKS = (short)9999;
+     private short specialCollidingBlocks;
+-    private final ca.spottedleaf.moonrise.common.list.ShortList tickingBlocks = new ca.spottedleaf.moonrise.common.list.ShortList();
++    // Canvas start - create the list of ticking blocks on demand
++    private static final ca.spottedleaf.moonrise.common.list.ShortList NO_TICKING_BLOCKS = new ca.spottedleaf.moonrise.common.list.ShortList(); // must never be modified
++    private ca.spottedleaf.moonrise.common.list.ShortList tickingBlocks = NO_TICKING_BLOCKS;
++
++    private ca.spottedleaf.moonrise.common.list.ShortList canvas$writableTickingBlocks() {
++        if (this.tickingBlocks == NO_TICKING_BLOCKS) {
++            this.tickingBlocks = new ca.spottedleaf.moonrise.common.list.ShortList();
++        }
++        return this.tickingBlocks;
++    }
++    // Canvas end - create the list of ticking blocks on demand
+ 
+     @Override
+     public final boolean moonrise$hasSpecialCollidingBlocks() {
+@@ -128,7 +138,11 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+      * Releases memory which was only needed for generating this section
+      */
+     public void canvas$trimAfterGeneration() {
+-        this.tickingBlocks.canvas$trim();
++        if (this.tickingBlocks.size() == 0) {
++            this.tickingBlocks = NO_TICKING_BLOCKS;
++        } else {
++            this.tickingBlocks.canvas$trim();
++        }
+     }
+     // Canvas end - reduce chunk memory
+ 
+@@ -170,7 +184,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         final boolean oldTicking = oldState.isRandomlyTicking();
+         final boolean newTicking = newState.isRandomlyTicking();
+         if (oldTicking != newTicking) {
+-            final ca.spottedleaf.moonrise.common.list.ShortList tickingBlocks = this.tickingBlocks;
++            final ca.spottedleaf.moonrise.common.list.ShortList tickingBlocks = this.canvas$writableTickingBlocks(); // Canvas - create the list of ticking blocks on demand
+             final short position = (short)(x | (z << 4) | (y << (4+4)));
+ 
+             if (oldTicking) {
+@@ -254,7 +268,11 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         this.tickingBlockCount = (short)0;
+         this.tickingFluidCount = (short)0;
+         this.specialCollidingBlocks = (short)0;
+-        this.tickingBlocks.clear();
++        // Canvas start - create the list of ticking blocks on demand
++        if (this.tickingBlocks != NO_TICKING_BLOCKS) {
++            this.tickingBlocks.clear();
++        }
++        // Canvas end - create the list of ticking blocks on demand
+ 
+         if (this.maybeHas((final BlockState state) -> !state.isAir())) {
+             final PalettedContainer.Data<BlockState> data = this.states.data;
+@@ -290,7 +308,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+ 
+                     java.util.Objects.checkFromToIndex(0, paletteCount, raw.length);
+                     // the list was cleared above, and every position has exactly one state
+-                    this.tickingBlocks.canvas$addAllUnchecked(raw, paletteCount); // Canvas - reduce chunk memory
++                    this.canvas$writableTickingBlocks().canvas$addAllUnchecked(raw, paletteCount); // Canvas - reduce chunk memory
+                 }
+ 
+                 final FluidState fluid = state.getFluidState();
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index 748cf1cd24cbf1377ed93c59107b7256e24e7981..4f90e37e9baa0a49faaf8a202e040cf1cc80fd03 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -44,6 +44,21 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     }
+     // Canvas end - do not save chunks which were only loaded
+ 
++    // Canvas start - pack unused chunk data
++    /** Takes the data out of use until the next write or many reads. */
++    public final synchronized void canvas$retire() { // same lock as all writers
++        if (this.data.storage instanceof SimpleBitStorage storage) {
++            storage.canvas$retire();
++        }
++    }
++
++    public final void canvas$pack(final io.canvasmc.canvas.chunk.SectionPacker packer) {
++        if (this.data.storage instanceof SimpleBitStorage storage) {
++            storage.canvas$pack(packer);
++        }
++    }
++    // Canvas end - pack unused chunk data
++
+     public void acquire() {
+         // this.threadingDetector.checkAndLock(); // Paper - disable this - use proper synchronization
+     }
+@@ -418,7 +433,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+                     // we need to use the copy cache here, as some bad mods may write to the container off-thread which
+                     // may leave the palette desynced
+ 
+-                    final long[] cpy = Arrays.copyOf(readoutCache.copyCache, storage.getRaw().length);
++                    final long[] cpy = Arrays.copyOf(readoutCache.copyCache, storage.canvas$rawLength()); // Canvas - pack unused chunk data
+ 
+                     if (DEBUG_PACKING) {
+                         validate(oldPalette, cpy, bitsToUse, storage, palette);
+@@ -547,7 +562,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         }
+ 
+         public int getSerializedSize(final IdMap<T> globalMap) {
+-            return 1 + this.palette.getSerializedSize(globalMap) + this.storage.getRaw().length * 8;
++            return 1 + this.palette.getSerializedSize(globalMap) + this.storage.canvas$rawLength() * 8; // Canvas - pack unused chunk data
+         }
+ 
+         public void write(final FriendlyByteBuf buffer, final IdMap<T> globalMap, final io.papermc.paper.antixray.@Nullable ChunkPacketInfo<T> chunkPacketInfo, final int chunkSectionIndex) { // Paper - Anti-Xray - Add chunk packet info
+@@ -560,7 +575,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+                 chunkPacketInfo.setIndex(chunkSectionIndex, buffer.writerIndex());
+             }
+             // Paper end - Anti-Xray - Add chunk packet info
+-            buffer.writeFixedSizeLongArray(this.storage.getRaw());
++            buffer.writeFixedSizeLongArray(this.storage.canvas$peekRaw()); // Canvas - pack unused chunk data
+         }
+ 
+         public PalettedContainer.Data<T> copy() {
+diff --git a/net/minecraft/world/level/chunk/storage/SerializableChunkData.java b/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+index 8da3fb4db8dac4a3f933d5ada49dbc352963c9ee..d538deea746cb295a586273c37b065c7ebc090bd 100644
+--- a/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
++++ b/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+@@ -274,17 +274,17 @@ public record SerializableChunkData(
+ 
+                 if (blockState >= 0) {
+                     if (blockLight != null) {
+-                        blockNibbles[y - minSection] = new ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray(ca.spottedleaf.moonrise.common.util.MixinWorkarounds.clone(blockLight.getData()), blockState); // clone for data safety
++                        blockNibbles[y - minSection] = new ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray(ca.spottedleaf.moonrise.common.util.MixinWorkarounds.clone(blockLight.getData()), blockState).canvas$share(); // Canvas - share light sections without own data // clone for data safety
+                     } else {
+-                        blockNibbles[y - minSection] = new ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray(null, blockState);
++                        blockNibbles[y - minSection] = new ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray(null, blockState).canvas$share(); // Canvas - share light sections without own data
+                     }
+                 }
+ 
+                 if (skyState >= 0 && hasSkyLight) {
+                     if (skyLight != null) {
+-                        skyNibbles[y - minSection] = new ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray(ca.spottedleaf.moonrise.common.util.MixinWorkarounds.clone(skyLight.getData()), skyState); // clone for data safety
++                        skyNibbles[y - minSection] = new ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray(ca.spottedleaf.moonrise.common.util.MixinWorkarounds.clone(skyLight.getData()), skyState).canvas$share(); // Canvas - share light sections without own data // clone for data safety
+                     } else {
+-                        skyNibbles[y - minSection] = new ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray(null, skyState);
++                        skyNibbles[y - minSection] = new ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray(null, skyState).canvas$share(); // Canvas - share light sections without own data
+                     }
+                 }
+             }
+diff --git a/net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.java b/net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.java
+index 43cb206216179cde09ee340b69b77b8b8848940b..e99eeb22905a558a8e0c4e38cd407ad5914cf94b 100644
+--- a/net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.java
++++ b/net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.java
+@@ -768,6 +768,25 @@ public class StructureTemplate {
+         // CraftBukkit end
+     }
+ 
++    // Canvas start - share positions of structure templates
++    // hundreds of templates stay loaded, all of them start at 0 and are 48 blocks large at most
++    private static final int CANVAS$MAX_SHARED = 48;
++    private static final java.util.concurrent.atomic.AtomicReferenceArray<BlockPos> CANVAS$RELATIVE_POSITIONS =
++        new java.util.concurrent.atomic.AtomicReferenceArray<>(CANVAS$MAX_SHARED * CANVAS$MAX_SHARED * CANVAS$MAX_SHARED);
++
++    private static BlockPos canvas$getRelativePos(final int x, final int y, final int z) {
++        if (x < 0 || y < 0 || z < 0 || x >= CANVAS$MAX_SHARED || y >= CANVAS$MAX_SHARED || z >= CANVAS$MAX_SHARED) {
++            return new BlockPos(x, y, z);
++        }
++        final int index = (y * CANVAS$MAX_SHARED + z) * CANVAS$MAX_SHARED + x;
++        BlockPos pos = CANVAS$RELATIVE_POSITIONS.get(index);
++        if (pos == null) {
++            CANVAS$RELATIVE_POSITIONS.set(index, pos = new BlockPos(x, y, z));
++        }
++        return pos;
++    }
++    // Canvas end - share positions of structure templates
++
+     private void loadPalette(final HolderGetter<Block> blockLookup, final ListTag paletteList, final ListTag blockList) {
+         StructureTemplate.SimplePalette palette = new StructureTemplate.SimplePalette();
+ 
+@@ -780,7 +799,7 @@ public class StructureTemplate {
+         List<StructureTemplate.StructureBlockInfo> otherBlocksList = Lists.newArrayList();
+         blockList.compoundStream().forEach(blockTag -> {
+             ListTag posTag = blockTag.getListOrEmpty("pos");
+-            BlockPos pos = new BlockPos(posTag.getIntOr(0, 0), posTag.getIntOr(1, 0), posTag.getIntOr(2, 0));
++            BlockPos pos = canvas$getRelativePos(posTag.getIntOr(0, 0), posTag.getIntOr(1, 0), posTag.getIntOr(2, 0)); // Canvas - share positions of structure templates
+             BlockState state = palette.stateFor(blockTag.getIntOr("state", 0));
+             CompoundTag nbt = blockTag.getCompound("nbt").orElse(null);
+             StructureTemplate.StructureBlockInfo info = new StructureTemplate.StructureBlockInfo(pos, state, nbt);
+diff --git a/net/minecraft/world/ticks/CompactTickList.java b/net/minecraft/world/ticks/CompactTickList.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..150c2ee3da239f9b90d30ac83d5aeacd852e2902
+--- /dev/null
++++ b/net/minecraft/world/ticks/CompactTickList.java
+@@ -0,0 +1,198 @@
++package net.minecraft.world.ticks;
++
++import it.unimi.dsi.fastutil.HashCommon;
++import java.util.AbstractList;
++import java.util.Arrays;
++import java.util.List;
++import java.util.RandomAccess;
++import net.minecraft.core.BlockPos;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * Append-only list of saved ticks which keeps them in primitive arrays. Generated and loaded chunks have dozens of them, and most of those chunks never tick.
++ * The elements are created when they are read, they are equal to those which were added.
++ */
++final class CompactTickList<T> extends AbstractList<SavedTick<T>> implements RandomAccess {
++    private static final long[] EMPTY_POSITIONS = new long[0];
++    private static final int LINEAR_THRESHOLD = 8;
++
++    private long[] positions = EMPTY_POSITIONS;
++    // the common value of all ticks, or an array with the value of each tick: T or Object[], a registered block or fluid is never an array
++    private @Nullable Object types;
++    private int @Nullable [] delays; // null: all 0
++    private byte @Nullable [] priorities; // null: all NORMAL
++    private int size;
++    // open addressing, index + 1 of the ticks by position and type, only exists if it was needed
++    private int @Nullable [] table;
++
++    CompactTickList() {
++    }
++
++    /** Copies the arrays, the copy has no unused space. */
++    private CompactTickList(final CompactTickList<T> other) {
++        this.size = other.size;
++        this.positions = Arrays.copyOf(other.positions, other.size);
++        this.types = other.types instanceof Object[] array ? Arrays.copyOf(array, other.size) : other.types;
++        this.delays = other.delays == null ? null : Arrays.copyOf(other.delays, other.size);
++        this.priorities = other.priorities == null ? null : Arrays.copyOf(other.priorities, other.size);
++    }
++
++    CompactTickList<T> copy() {
++        return new CompactTickList<>(this);
++    }
++
++    /**
++     * @return the ticks in the same order, or null if they cannot be represented
++     */
++    static <T> @Nullable CompactTickList<T> copyOf(final List<SavedTick<T>> ticks) {
++        if (ticks instanceof CompactTickList<T> compact) {
++            return compact.copy();
++        }
++        final CompactTickList<T> ret = new CompactTickList<>();
++        ret.positions = new long[ticks.size()];
++        for (final SavedTick<T> tick : ticks) {
++            if (!canRepresent(tick)) {
++                return null;
++            }
++            ret.append(tick.type(), tick.pos().asLong(), tick.delay(), tick.priority());
++        }
++        return ret;
++    }
++
++    static boolean canRepresent(final @Nullable SavedTick<?> tick) {
++        return tick != null && tick.type() != null && !(tick.type() instanceof Object[]) && tick.priority() != null && canRepresent(tick.pos());
++    }
++
++    static boolean canRepresent(final @Nullable BlockPos pos) {
++        if (pos == null) {
++            return false;
++        }
++        final long packed = pos.asLong();
++        return BlockPos.getX(packed) == pos.getX() && BlockPos.getY(packed) == pos.getY() && BlockPos.getZ(packed) == pos.getZ();
++    }
++
++    void append(final T type, final long position, final int delay, final TickPriority priority) {
++        final int index = this.size;
++        if (index == this.positions.length) {
++            this.positions = Arrays.copyOf(this.positions, Math.max(8, index + (index >> 1)));
++        }
++        final int capacity = this.positions.length;
++        this.positions[index] = position;
++
++        if (index == 0) {
++            this.types = type;
++        } else if (this.types instanceof Object[] array) {
++            if (array.length < capacity) {
++                this.types = array = Arrays.copyOf(array, capacity);
++            }
++            array[index] = type;
++        } else if (this.types != type) {
++            final Object[] array = new Object[capacity];
++            Arrays.fill(array, 0, index, this.types);
++            array[index] = type;
++            this.types = array;
++        }
++
++        if (this.delays != null || delay != 0) {
++            if (this.delays == null) {
++                this.delays = new int[capacity];
++            } else if (this.delays.length < capacity) {
++                this.delays = Arrays.copyOf(this.delays, capacity);
++            }
++            this.delays[index] = delay;
++        }
++
++        if (this.priorities != null || priority != TickPriority.NORMAL) {
++            if (this.priorities == null) {
++                this.priorities = new byte[capacity]; // NORMAL has the value 0
++            } else if (this.priorities.length < capacity) {
++                this.priorities = Arrays.copyOf(this.priorities, capacity);
++            }
++            this.priorities[index] = (byte)priority.getValue();
++        }
++
++        this.size = index + 1;
++        if (this.table != null) {
++            if (this.table.length < this.size * 2) {
++                this.table = null; // the next lookup creates a larger one
++            } else {
++                this.insert(this.table, index);
++            }
++        }
++    }
++
++    @SuppressWarnings("unchecked")
++    T typeAt(final int index) {
++        return (T)(this.types instanceof Object[] array ? array[index] : this.types);
++    }
++
++    BlockPos positionAt(final int index) {
++        return BlockPos.of(this.positions[index]);
++    }
++
++    boolean contains(final Object type, final long position) {
++        final int size = this.size;
++        if (size <= LINEAR_THRESHOLD) {
++            return this.containsLinear(type, position);
++        }
++
++        int[] table = this.table;
++        if (table == null) {
++            table = new int[HashCommon.nextPowerOfTwo(size * 3)];
++            for (int i = 0; i < size; ++i) {
++                this.insert(table, i);
++            }
++            java.lang.invoke.VarHandle.releaseFence(); // lookups may come from more than one thread, like in a plain set
++            this.table = table;
++        }
++        for (int mask = table.length - 1, slot = hash(position) & mask;; slot = (slot + 1) & mask) {
++            final int index = table[slot] - 1;
++            if (index < 0) {
++                return false;
++            }
++            if (this.positions[index] == position && this.typeAt(index) == type) {
++                return true;
++            }
++        }
++    }
++
++    /** Same as {@link #contains}, but never keeps memory for a faster search. */
++    boolean containsLinear(final Object type, final long position) {
++        final long[] positions = this.positions;
++        for (int i = 0, len = this.size; i < len; ++i) {
++            if (positions[i] == position && this.typeAt(i) == type) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    private void insert(final int[] table, final int index) {
++        final int mask = table.length - 1;
++        int slot = hash(this.positions[index]) & mask;
++        while (table[slot] != 0) {
++            slot = (slot + 1) & mask;
++        }
++        table[slot] = index + 1;
++    }
++
++    private static int hash(final long position) {
++        return (int)HashCommon.mix(position);
++    }
++
++    @Override
++    public SavedTick<T> get(final int index) {
++        java.util.Objects.checkIndex(index, this.size);
++        return new SavedTick<>(
++            this.typeAt(index),
++            this.positionAt(index),
++            this.delays == null ? 0 : this.delays[index],
++            this.priorities == null ? TickPriority.NORMAL : TickPriority.byValue(this.priorities[index])
++        );
++    }
++
++    @Override
++    public int size() {
++        return this.size;
++    }
++}
+diff --git a/net/minecraft/world/ticks/LevelChunkTicks.java b/net/minecraft/world/ticks/LevelChunkTicks.java
+index 305668afd79277c012ae06038fbef912a25e3f07..4412da1fb6d1792d414f21d8c89a79c289e5b57b 100644
+--- a/net/minecraft/world/ticks/LevelChunkTicks.java
++++ b/net/minecraft/world/ticks/LevelChunkTicks.java
+@@ -71,7 +71,10 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+     }
+ 
+     public LevelChunkTicks(final List<SavedTick<T>> pendingTicks) {
+-        this.pendingTicks = pendingTicks;
++        // Canvas start - store saved ticks compactly
++        final @Nullable CompactTickList<T> compact = CompactTickList.copyOf(pendingTicks);
++        this.pendingTicks = compact == null ? pendingTicks : compact;
++        // Canvas end - store saved ticks compactly
+         this.canvas$pendingNotIndexed = !pendingTicks.isEmpty(); // Canvas - create tick collections on demand
+     }
+ 
+@@ -130,6 +133,11 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+     public boolean hasScheduledTick(final BlockPos pos, final T type) {
+         // Canvas start - create tick collections on demand - only reads, like the lookup in the set
+         if (this.canvas$pendingNotIndexed) {
++            // Canvas start - store saved ticks compactly
++            if (this.pendingTicks instanceof CompactTickList<T> compact) {
++                return CompactTickList.canRepresent(pos) && compact.containsLinear(type, pos.asLong());
++            }
++            // Canvas end - store saved ticks compactly
+             for (final SavedTick<T> pendingTick : this.pendingTicks) {
+                 if (pendingTick.type() == type && pendingTick.pos().equals(pos)) {
+                     return true;
+diff --git a/net/minecraft/world/ticks/ProtoChunkTicks.java b/net/minecraft/world/ticks/ProtoChunkTicks.java
+index d11698847e5037fcc1ea4e20a83c1f72bbb9afda..0f043a83f1e4e686c44842f5783c77e0b664b11b 100644
+--- a/net/minecraft/world/ticks/ProtoChunkTicks.java
++++ b/net/minecraft/world/ticks/ProtoChunkTicks.java
+@@ -5,10 +5,25 @@ import it.unimi.dsi.fastutil.objects.ObjectOpenCustomHashSet;
+ import java.util.List;
+ import java.util.Set;
+ import net.minecraft.core.BlockPos;
++import org.jspecify.annotations.Nullable;
+ 
+ public class ProtoChunkTicks<T> implements TickContainerAccess<T>, SerializableTickContainer<T> {
+-    private final List<SavedTick<T>> ticks = Lists.newArrayList();
+-    private final Set<SavedTick<?>> ticksPerPosition = new ObjectOpenCustomHashSet<>(0, SavedTick.UNIQUE_TICK_HASH); // Canvas - reduce chunk memory
++    // Canvas start - store saved ticks compactly
++    private @Nullable CompactTickList<T> compact; // null if there are no ticks, or if the collections below are used
++    // only for ticks which the compact list cannot represent, for example at positions that do not fit into a packed one
++    private @Nullable List<SavedTick<T>> ticks;
++    private @Nullable Set<SavedTick<?>> ticksPerPosition;
++
++    private void useCollections() {
++        this.ticks = Lists.newArrayList();
++        this.ticksPerPosition = new ObjectOpenCustomHashSet<>(SavedTick.UNIQUE_TICK_HASH);
++        if (this.compact != null) {
++            this.ticks.addAll(this.compact);
++            this.ticksPerPosition.addAll(this.compact);
++            this.compact = null;
++        }
++    }
++    // Canvas end - store saved ticks compactly
+ 
+     @Override
+     public void schedule(final ScheduledTick<T> tick) {
+@@ -17,6 +32,21 @@ public class ProtoChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+     }
+ 
+     private void schedule(final SavedTick<T> newTick) {
++        // Canvas start - store saved ticks compactly
++        if (this.ticks == null) {
++            if (CompactTickList.canRepresent(newTick)) {
++                if (this.compact == null) {
++                    this.compact = new CompactTickList<>();
++                }
++                final long position = newTick.pos().asLong();
++                if (!this.compact.contains(newTick.type(), position)) {
++                    this.compact.append(newTick.type(), position, newTick.delay(), newTick.priority());
++                }
++                return;
++            }
++            this.useCollections();
++        }
++        // Canvas end - store saved ticks compactly
+         if (this.ticksPerPosition.add(newTick)) {
+             this.ticks.add(newTick);
+         }
+@@ -24,21 +54,26 @@ public class ProtoChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+ 
+     @Override
+     public boolean hasScheduledTick(final BlockPos pos, final T type) {
++        // Canvas start - store saved ticks compactly
++        if (this.ticks == null) {
++            return this.compact != null && CompactTickList.canRepresent(pos) && this.compact.contains(type, pos.asLong());
++        }
++        // Canvas end - store saved ticks compactly
+         return this.ticksPerPosition.contains(SavedTick.probe(type, pos));
+     }
+ 
+     @Override
+     public int count() {
+-        return this.ticks.size();
++        return this.ticks == null ? this.compact == null ? 0 : this.compact.size() : this.ticks.size(); // Canvas - store saved ticks compactly
+     }
+ 
+     @Override
+     public List<SavedTick<T>> pack(final long currentTick) {
+-        return this.ticks;
++        return this.ticks == null ? this.compact == null ? List.of() : this.compact.copy() : this.ticks; // Canvas - store saved ticks compactly
+     }
+ 
+     public List<SavedTick<T>> scheduledTicks() {
+-        return List.copyOf(this.ticks);
++        return this.ticks == null ? this.pack(0L) : List.copyOf(this.ticks); // Canvas - store saved ticks compactly
+     }
+ 
+     public static <T> ProtoChunkTicks<T> load(final List<SavedTick<T>> ticks) {

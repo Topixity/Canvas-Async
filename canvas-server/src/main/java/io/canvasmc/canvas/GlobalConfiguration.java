@@ -450,6 +450,17 @@ public class GlobalConfiguration extends Part {
         }
 
         public boolean optimizeTreasureMapLocating = false;
+
+        {
+            option("compressUnusedChunkData")
+                .docs(
+                    "Keeps the blocks and the light of loaded chunk sections which are not in use compressed in memory. Single",
+                    "values can still be read, sections which are changed or read a lot are decompressed. This only changes",
+                    "how much memory is used"
+                );
+        }
+
+        public boolean compressUnusedChunkData = true;
     }
 
     // TODO - check these on minecraft updates
