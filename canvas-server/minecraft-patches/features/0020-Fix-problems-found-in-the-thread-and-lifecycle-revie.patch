@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:00 +0100
+Subject: [PATCH] Fix problems found in the thread and lifecycle review
+
+- Clear the transfer state when teleportAsync is refused
+- Skip the fall criterion for players teleported by a damage listener
+- Do not spin when somebody interrupts the thread which writes player files
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index 5df90071421e356cc72ce1cae25b4923f0f1924d..dd328542250d36617d00123b8d3de36ecb3c66a2 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -1332,7 +1332,8 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+ 
+     @Override
+     public void resetFallDistance() {
+-        if (this.getHealth() > 0.0F && this.startingToFallPosition != null) {
++        if (this.getHealth() > 0.0F && this.startingToFallPosition != null
++            && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this)) { // Canvas - teleported away by a listener of the fall damage
+             CriteriaTriggers.FALL_FROM_HEIGHT.trigger(this, this.startingToFallPosition);
+         }
+ 

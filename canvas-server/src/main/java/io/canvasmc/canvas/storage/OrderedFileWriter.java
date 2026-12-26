@@ -193,6 +193,7 @@ public final class OrderedFileWriter {
             try {
                 if (!this.writeNext()) {
                     LockSupport.park(this);
+                    Thread.interrupted(); // the next park would return at once
                 }
             } catch (final Throwable thrown) {
                 LOGGER.error("Unexpected exception while writing files", thrown);
