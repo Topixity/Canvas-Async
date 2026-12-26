@@ -21,6 +21,8 @@
 >
 > It also fixes more than 30 bugs, among them lost and duplicated items, lost player and chunk data, and crashes of the whole server. Each commit describes what it changes.
 >
+> Some of the fixes come from other people and are used under the GPLv3: fourteen commits of [Paper](https://github.com/PaperMC/Paper) by Nassim Jahnke, David, KioProject, Bjarne Koll and eastmadc, and changes from open pull requests of Canvas by Bekston (376), PluginsKers (383), semianarchymc (391) and MioArchive (397). Two more changes are based on the pull requests 360 and 361 by VertCode.
+>
 > Recommended: Java 25 with `-XX:+UseCompactObjectHeaders`, and `threaded-regions.grid-exponent: 3` in `paper-global.yml` when the players are spread over many places. With ZGC, `-XX:ZUncommitDelay=60 -XX:ZCollectionInterval=60` gives memory back to the system when it is not used: four minutes after 100 players had left, the process used 2.0 GB instead of 6.3 GB.
 >
 > These parts can be switched off one by one if something looks wrong: `-Dcanvas.trimNativeHeap=false` (returns free native memory to the system), `-Dio.netty.noUnsafe=true` (fast network buffers), `-Dcanvas.packetCompressionCacheMb=0` (compresses a packet for many players only once), `taskCoalesceMillis: 0` in the Canvas config (runs tasks together that arrive shortly after each other).
