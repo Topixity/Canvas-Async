@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:00 +0100
+Subject: [PATCH] Optimise world generation
+
+- Sample only the needed rows of density branches
+- Interpolate density cells column by column
+- Do not allocate a random source for a single value
+- Drop surface rules which can not apply when compiling them
+- Read columns and biomes once in the surface step
+- Look up the aquifer candidates once per column
+- Search biomes in flat arrays
+- Build the environment attributes of a worldgen region on demand
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/main/java/io/papermc/paper/world/worldgen/OptionallyFlatBedrockCondition.java b/src/main/java/io/papermc/paper/world/worldgen/OptionallyFlatBedrockCondition.java
+index bd4bad0bac1e7bb0040568174eabb71aa185bb19..889d7a1a9b16c4d1552d24973123e468780f6263 100644
+--- a/src/main/java/io/papermc/paper/world/worldgen/OptionallyFlatBedrockCondition.java
++++ b/src/main/java/io/papermc/paper/world/worldgen/OptionallyFlatBedrockCondition.java
+@@ -9,7 +9,6 @@ import net.minecraft.core.registries.Registries;
+ import net.minecraft.resources.ResourceKey;
+ import net.minecraft.resources.Identifier;
+ import net.minecraft.util.Mth;
+-import net.minecraft.util.RandomSource;
+ import net.minecraft.world.level.levelgen.PositionalRandomFactory;
+ import net.minecraft.world.level.levelgen.VerticalAnchor;
+ import net.minecraft.world.level.levelgen.material.MaterialRuleContext;
+@@ -67,8 +66,7 @@ public record OptionallyFlatBedrockCondition(Identifier randomName, VerticalAnch
+                 }
+ 
+                 final double probability = Mth.map(blockY, trueAtAndBelowY, falseAtAndAboveY, 1.0, 0.0);
+-                final RandomSource random = randomFactory.at(this.context.blockX(), blockY, this.context.blockZ());
+-                return random.nextFloat() < probability;
++                return randomFactory.canvas$nextFloatAt(this.context.blockX(), blockY, this.context.blockZ()) < probability; // Canvas - do not allocate a random source for a single value
+             }
+         };
+     }
