@@ -1,6 +1,5 @@
 package io.canvasmc.canvas.threadedregions.world;
 
-import ca.spottedleaf.concurrentutil.collection.MultiThreadedQueue;
 import ca.spottedleaf.moonrise.common.util.TickThread;
 import com.google.common.base.Preconditions;
 import com.mojang.logging.LogUtils;
@@ -60,13 +59,11 @@ public final class AsyncWorldCreator {
     private static final Logger LOGGER = LogUtils.getClassLogger();
     private static final AsyncWorldCreator INSTANCE = new AsyncWorldCreator();
 
-    // the global tick steps of queued up worlds are spread over multiple ticks once a tick used up this much time
-    private static final long TICK_BUDGET_NANOS = TimeUnit.MILLISECONDS.toNanos(5L);
     private static final long SHUTDOWN_WAIT_SECONDS = 30L;
     // how often a level is constructed again because the configuration was reloaded in the meantime
     private static final int MAX_CONFIG_RETRIES = 5;
 
-    private final MultiThreadedQueue<Runnable> globalSteps = new MultiThreadedQueue<>();
+    private final GlobalSteps globalSteps = GlobalSteps.INSTANCE;
     private final ThreadPoolExecutor constructor = createExecutor("World creation thread");
     private final ThreadPoolExecutor spawnSearcher = createExecutor("World spawn search thread");
 
@@ -218,22 +215,10 @@ public final class AsyncWorldCreator {
     }
 
     /**
-     * Runs the queued global tick steps, called once per global tick.
+     * Runs the queued global tick steps of world creations and unloads, called once per global tick.
      */
     public void tick() {
-        Runnable step = this.globalSteps.poll();
-        if (step == null) {
-            return;
-        }
-        final long deadline = System.nanoTime() + TICK_BUDGET_NANOS;
-        do {
-            try {
-                step.run();
-            } catch (final Throwable thrown) {
-                // every step handles its own failures, this must never reach the scheduler as it would halt the server
-                LOGGER.error("Failed to run a world creation step", thrown);
-            }
-        } while (System.nanoTime() < deadline && (step = this.globalSteps.poll()) != null);
+        this.globalSteps.tick();
     }
 
     // global tick

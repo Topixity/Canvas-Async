@@ -131,7 +131,7 @@ index 5a8436e75ff778a050da16e062cd3859213e1e5d..d2d5dd3848231d9d943aaea5afb27f6c
          }
  
 diff --git a/io/canvasmc/canvas/threadedregions/world/WorldShutdownThread.java b/io/canvasmc/canvas/threadedregions/world/WorldShutdownThread.java
-index 832cca4b2ab486955cba98cd4ffd5b91c5fe3394..63c2811953bd088e17a813a10518967088f640ba 100644
+index 832cca4b2ab486955cba98cd4ffd5b91c5fe3394..304857a16ecb2f7d178d2779a49bc9a37a011bb2 100644
 --- a/io/canvasmc/canvas/threadedregions/world/WorldShutdownThread.java
 +++ b/io/canvasmc/canvas/threadedregions/world/WorldShutdownThread.java
 @@ -1,239 +1,346 @@
@@ -250,16 +250,19 @@ index 832cca4b2ab486955cba98cd4ffd5b91c5fe3394..63c2811953bd088e17a813a105189670
 +
      @Override
      public void run() {
-         LOGGER.info("Awaiting termination of {} regions", getWorldName());
+-        LOGGER.info("Awaiting termination of {} regions", getWorldName());
++        LOGGER.debug("Awaiting termination of {} regions", getWorldName());
          final List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>>
 -            regions = theWaiter.get();
+-        LOGGER.info("Beginning shutdown of {}", getWorldName());
 +            regions = this.awaitRegions();
 +        if (regions == null) {
 +            LOGGER.info("Server is shutting down, leaving {} to it", getWorldName());
 +            return;
 +        }
-+
-         LOGGER.info("Beginning shutdown of {}", getWorldName());
+ 
+-        // we have to do the following in the following order:
++        LOGGER.debug("Beginning shutdown of {}", getWorldName());
 +        try {
 +            this.close(regions);
 +        } catch (final Throwable thrown) {
@@ -271,7 +274,7 @@ index 832cca4b2ab486955cba98cd4ffd5b91c5fe3394..63c2811953bd088e17a813a105189670
 +        }
 +    }
  
--        // we have to do the following in the following order:
+-        // - halt world chunk system
 +    /**
 +     * Waits until no region of the world is ticking anymore.
 +     *
@@ -298,8 +301,7 @@ index 832cca4b2ab486955cba98cd4ffd5b91c5fe3394..63c2811953bd088e17a813a105189670
 +                    break;
 +                }
 +            }
- 
--        // - halt world chunk system
++
 +            if (alive == null) {
 +                return this.state.compareAndSet(STATE_WAITING, STATE_CLOSING) ? regions : null;
 +            }
@@ -328,14 +330,11 @@ index 832cca4b2ab486955cba98cd4ffd5b91c5fe3394..63c2811953bd088e17a813a105189670
          // - close saved data storage
 -        // - remove world from maps
 -        // - complete ticket callback
- 
+-
 -        // halting the chunk system comes before pending teleports in
 -        // the region shutdown thread, so we mimic that here
-+        this.stage("return transferring players", this::returnTransferringPlayers);
- 
-         LOGGER.info("Halting chunk system for {}", getWorldName());
-+        this.stage("halt the chunk system", () -> this.level.moonrise$getChunkTaskScheduler().halt(false, 0L));
-+        haltChunkSystem(this.level);
+-
+-        LOGGER.info("Halting chunk system for {}", getWorldName());
  
 -        try {
 -            this.level.moonrise$getChunkTaskScheduler().halt(false, 0L);
@@ -344,9 +343,13 @@ index 832cca4b2ab486955cba98cd4ffd5b91c5fe3394..63c2811953bd088e17a813a105189670
 -            LOGGER.error("Failed to halt chunk system for {}", getWorldName(), thrown);
 -            throw thrown;
 -        }
--
++        this.stage("return transferring players", this::returnTransferringPlayers);
+ 
 -        boolean processedAnyTeleports = false;
--
++        LOGGER.debug("Halting chunk system for {}", getWorldName());
++        this.stage("halt the chunk system", () -> this.level.moonrise$getChunkTaskScheduler().halt(false, 0L));
++        haltChunkSystem(this.level);
+ 
 -        for (final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region : regions) {
 -            processedAnyTeleports |= finishTeleportations(region, this.level);
 +        if (this.request.save) {
@@ -355,7 +358,7 @@ index 832cca4b2ab486955cba98cd4ffd5b91c5fe3394..63c2811953bd088e17a813a105189670
 +                processedAnyTeleports |= finishTeleportations(region, this.level);
 +            }
 +            if (processedAnyTeleports) {
-+                LOGGER.info("Finished pending teleports in {}", getWorldName());
++                LOGGER.debug("Finished pending teleports in {}", getWorldName());
 +            }
          }
  
@@ -375,7 +378,7 @@ index 832cca4b2ab486955cba98cd4ffd5b91c5fe3394..63c2811953bd088e17a813a105189670
 +            for (int i = 0; i < regions.size(); i++) {
 +                saveRegionChunks(regions.get(i), (i + 1) == regions.size());
 +            }
-+            LOGGER.info("Saved chunks in {}", getWorldName());
++            LOGGER.debug("Saved chunks in {}", getWorldName());
 +        } else {
 +            finishChunkSystemShutdown(this.level);
 +        }
@@ -405,7 +408,7 @@ index 832cca4b2ab486955cba98cd4ffd5b91c5fe3394..63c2811953bd088e17a813a105189670
 +        if (this.request.save) {
 +            saveLevelData(this.level);
 +            this.stage("close the saved data storage", () -> this.level.getChunkSource().getDataStorage().close());
-+            LOGGER.info("Saved {} level data", getWorldName());
++            LOGGER.debug("Saved {} level data", getWorldName());
 +        } else {
 +            this.stage("close the saved data storage", () -> this.level.getChunkSource().getDataStorage().canvas$closeWithoutSaving());
 +        }
