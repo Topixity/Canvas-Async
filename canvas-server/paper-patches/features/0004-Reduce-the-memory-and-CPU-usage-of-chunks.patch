@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:52:59 +0100
+Subject: [PATCH] Reduce the memory and CPU usage of chunks
+
+- Do not fill imposter proto chunks with 24 empty sections
+- Do not build the paletted container codecs for every LevelChunk
+- Do not create game event listener registries for lookups
+- Allocate rarely used per-chunk structures lazily
+- Create the value lookup table of palettes on demand
+- Share the data of uniform paletted containers
+- Keep the ticking block lists of sections compact
+- Store heightmaps once
+- Share uniform light arrays
+- Do not allocate entity collections for chunks without entities
+- Shrink chunk holders
+- Shrink SimpleBitStorage and SWMRNibbleArray instances
+- Make palette lookups safe against concurrent table creation
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/main/java/ca/spottedleaf/moonrise/common/list/ShortList.java b/src/main/java/ca/spottedleaf/moonrise/common/list/ShortList.java
+index bd85ba889d3fcc6b7ec8528e4d053ab5419e47e6..d73ad9419b00046916e67c420d931dbfc25a6a9c 100644
+--- a/src/main/java/ca/spottedleaf/moonrise/common/list/ShortList.java
++++ b/src/main/java/ca/spottedleaf/moonrise/common/list/ShortList.java
+@@ -5,10 +5,34 @@ import java.util.Arrays;
+ 
+ public final class ShortList {
+ 
+-    private final Short2ShortOpenHashMap map = new Short2ShortOpenHashMap(0);
+-    {
+-        this.map.defaultReturnValue(Short.MIN_VALUE);
++    // Canvas start - reduce chunk memory
++    // There is one list per chunk section, and most of them are only ever read (by index) after the section was loaded. So
++    // the value -> index map only exists once a list with more than LINEAR_THRESHOLD values is modified.
++    private static final int LINEAR_THRESHOLD = 32;
++
++    private Short2ShortOpenHashMap map; // null if not needed yet
++
++    private Short2ShortOpenHashMap createMap() {
++        final int count = this.count;
++        final short[] byIndex = this.byIndex;
++        final Short2ShortOpenHashMap ret = new Short2ShortOpenHashMap(count + 1);
++        ret.defaultReturnValue(Short.MIN_VALUE);
++        for (int i = 0; i < count; ++i) {
++            ret.put(byIndex[i], (short)i);
++        }
++        return this.map = ret;
++    }
++
++    private int linearIndexOf(final short value) {
++        final short[] byIndex = this.byIndex;
++        for (int i = 0, len = this.count; i < len; ++i) {
++            if (byIndex[i] == value) {
++                return i;
++            }
++        }
++        return -1;
+     }
++    // Canvas end - reduce chunk memory
+ 
+     private static final short[] EMPTY_LIST = new short[0];
+ 
+@@ -31,16 +55,20 @@ public final class ShortList {
+         if (byIndex.length < len) {
+             this.byIndex = Arrays.copyOf(byIndex, len);
+         }
+-        this.map.ensureCapacity(len);
++        // Canvas - reduce chunk memory
+     }
+ 
+     public boolean add(final short value) {
+         final int count = (int)this.count;
+-        final short currIndex = this.map.putIfAbsent(value, (short)count);
+-
+-        if (currIndex != Short.MIN_VALUE) {
++        // Canvas start - reduce chunk memory
++        Short2ShortOpenHashMap map = this.map;
++        if (map == null && count > LINEAR_THRESHOLD) {
++            map = this.createMap();
++        }
++        if (map == null ? this.linearIndexOf(value) != -1 : map.putIfAbsent(value, (short)count) != Short.MIN_VALUE) {
+             return false; // already in this list
+         }
++        // Canvas end - reduce chunk memory
+ 
+         short[] list = this.byIndex;
+ 
+@@ -55,20 +83,49 @@ public final class ShortList {
+         return true;
+     }
+ 
++    // Canvas start - reduce chunk memory
++    /**
++     * Appends the first {@code len} values. The caller must ensure that these are distinct and not yet contained in this list.
++     */
++    public void canvas$addAllUnchecked(final short[] values, final int len) {
++        final int count = this.count;
++        this.setMinCapacity(count + len);
++        System.arraycopy(values, 0, this.byIndex, count, len);
++        this.count = (short)(count + len);
++        this.map = null;
++    }
++
++    /**
++     * Releases all memory which is not required for reading this list
++     */
++    public void canvas$trim() {
++        this.map = null;
++        if (this.byIndex.length != this.count) {
++            this.byIndex = this.count == 0 ? EMPTY_LIST : Arrays.copyOf(this.byIndex, this.count);
++        }
++    }
++    // Canvas end - reduce chunk memory
++
+     public boolean remove(final short value) {
+-        final short index = this.map.remove(value);
+-        if (index == Short.MIN_VALUE) {
++        // Canvas start - reduce chunk memory
++        Short2ShortOpenHashMap map = this.map;
++        if (map == null && this.count > LINEAR_THRESHOLD) {
++            map = this.createMap();
++        }
++        final int index = map == null ? this.linearIndexOf(value) : map.remove(value);
++        if (index < 0) {
+             return false;
+         }
++        // Canvas end - reduce chunk memory
+ 
+         // move the entry at the end to this index
+         final short endIndex = --this.count;
+         final short end = this.byIndex[endIndex];
+-        if (index != endIndex) {
++        if (index != endIndex && map != null) { // Canvas - reduce chunk memory
+             // not empty after this call
+-            this.map.put(end, index);
++            map.put(end, (short)index); // Canvas - reduce chunk memory
+         }
+-        this.byIndex[(int)index] = end;
++        this.byIndex[index] = end; // Canvas - reduce chunk memory
+         this.byIndex[(int)endIndex] = (short)0;
+ 
+         return true;
+@@ -76,6 +133,6 @@ public final class ShortList {
+ 
+     public void clear() {
+         this.count = (short)0;
+-        this.map.clear();
++        this.map = null; // Canvas - reduce chunk memory
+     }
+ }
