@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:01 +0100
+Subject: [PATCH] Load chunks faster and only save what changed
+
+- Index pending chunk ticks when they are needed
+- Do not save chunks which were only loaded
+- Mark chunks when an ore feature is placed into them
+- Mark a chunk when data is copied into its persistent data container
+- Mark the chunk before the side effects of a block change run
+- Save loaded chunks after direct writes to their sections
+- Mark chunks in the light engine when their light changed
+- Notice replaced container data and sections of other chunks
+- Forget every kind of change when a chunk is marked as saved
+- Skip dark and fully lit rows in light edge checks
+- Count the blocks of a section in two passes
+- Only compare ticket levels when a ticket expired
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/persistence/CraftPersistentDataContainer.java b/src/main/java/org/bukkit/craftbukkit/persistence/CraftPersistentDataContainer.java
+index d1d10acda362d68f5f858cc3917b835e52df6cd1..f21274605cb14cee3fdceb599c09e0441507a372 100644
+--- a/src/main/java/org/bukkit/craftbukkit/persistence/CraftPersistentDataContainer.java
++++ b/src/main/java/org/bukkit/craftbukkit/persistence/CraftPersistentDataContainer.java
+@@ -77,11 +77,17 @@ public class CraftPersistentDataContainer extends io.papermc.paper.persistence.P
+         Preconditions.checkArgument(other != null, "The target container cannot be null");
+ 
+         CraftPersistentDataContainer target = (CraftPersistentDataContainer) other;
++        // Canvas start - do not save chunks which were only loaded - go through the methods of the target, a chunk has to notice the change
+         if (replace) {
+-            target.customDataTags.putAll(this.customDataTags);
++            target.putAll(this.customDataTags);
+         } else {
+-            this.customDataTags.forEach(target.customDataTags::putIfAbsent);
++            this.customDataTags.forEach((key, tag) -> {
++                if (!target.customDataTags.containsKey(key)) {
++                    target.put(key, tag);
++                }
++            });
+         }
++        // Canvas end - do not save chunks which were only loaded
+     }
+ 
+     @Override
+diff --git a/src/main/java/org/bukkit/craftbukkit/persistence/DirtyCraftPersistentDataContainer.java b/src/main/java/org/bukkit/craftbukkit/persistence/DirtyCraftPersistentDataContainer.java
+index fc3a34b59b70a6f553e28ba5c61d8ad50f3cb9b5..5c3df2b72a7970fa592bb857ff30f725222ab869 100644
+--- a/src/main/java/org/bukkit/craftbukkit/persistence/DirtyCraftPersistentDataContainer.java
++++ b/src/main/java/org/bukkit/craftbukkit/persistence/DirtyCraftPersistentDataContainer.java
+@@ -60,4 +60,12 @@ public final class DirtyCraftPersistentDataContainer extends CraftPersistentData
+         super.putAll(map);
+         this.dirty(true);
+     }
++
++    // Canvas start - do not save chunks which were only loaded
++    @Override
++    public void clear() {
++        super.clear();
++        this.dirty(true);
++    }
++    // Canvas end - do not save chunks which were only loaded
+ }
