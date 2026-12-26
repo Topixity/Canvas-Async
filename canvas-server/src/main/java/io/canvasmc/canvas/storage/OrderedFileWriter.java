@@ -36,6 +36,8 @@ public final class OrderedFileWriter {
     private static final OpenOption[] REPLACE_OPTIONS = {StandardOpenOption.WRITE, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING};
     private static final OpenOption[] REPLACE_SYNC_OPTIONS = {StandardOpenOption.SYNC, StandardOpenOption.WRITE, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING};
     private static final long MAX_PENDING_BYTES = 32L * 1024L * 1024L;
+    private static final Path NO_FILE = Path.of("");
+    private static final byte[] NO_CONTENT = new byte[0];
 
     public static final OrderedFileWriter PLAYER_DATA = new OrderedFileWriter("Player Data IO");
 
@@ -103,6 +105,17 @@ public final class OrderedFileWriter {
         LockSupport.unpark(this.thread);
         while (this.pendingBytes.get() > MAX_PENDING_BYTES && this.writeNext()) {
         }
+    }
+
+    /**
+     * Does not wait. The task runs when everything that was submitted before is on disk, on a thread that writes, so it must be short.
+     */
+    public void whenWritten(final Runnable task) {
+        final Write marker = new Write(NO_FILE, 0L, () -> NO_CONTENT, content -> task.run());
+        synchronized (this.queue) {
+            this.queue.add(marker);
+        }
+        LockSupport.unpark(this.thread);
     }
 
     /**

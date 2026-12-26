@@ -4,11 +4,13 @@ import com.google.common.base.Preconditions;
 import com.mojang.logging.LogUtils;
 import io.canvasmc.canvas.WorldUnloadResult;
 import io.canvasmc.canvas.event.world.WorldUnloadAsyncEvent;
+import io.canvasmc.canvas.threadedregions.ticket.SaveAllTicket;
 import io.canvasmc.canvas.threadedregions.ticket.UnloadTicket;
 import io.canvasmc.canvas.util.Util;
 import io.papermc.paper.threadedregions.RegionizedServer;
 import io.papermc.paper.threadedregions.TickRegions;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -236,11 +238,26 @@ public final class AsyncWorldUnloader {
         MinecraftServer.getServer().removeLevel(level);
         MinecraftServer.getServer().server.worlds.remove(level.getWorld().getName().toLowerCase(Locale.ROOT), level.getWorld());
 
+        completePendingSaves(level);
         this.startWaiting();
 
         final WorldUnloadResult result = thread.hasFailures() ? WorldUnloadResult.UNLOADED_WITH_ERRORS : WorldUnloadResult.SUCCESS;
         LOGGER.info("Completed {} unload{}", Util.getLevelName(level), result == WorldUnloadResult.SUCCESS ? "" : " with errors");
         thread.request.answer(result);
+    }
+
+    // the regions stopped ticking before they came to these, and the unload saved the chunks. the save-all command asks the worlds on
+    // the global tick as well, so there are no new ones after the world was removed
+    private static void completePendingSaves(final ServerLevel level) {
+        final List<SaveAllTicket> tickets = new ArrayList<>();
+        level.regioniser.computeForAllRegions(region -> region.getData().canvas$saveAllTicket.consumeIfPresent(tickets::add));
+        for (final SaveAllTicket ticket : tickets) {
+            try {
+                ticket.callback().run();
+            } catch (final Throwable thrown) {
+                LOGGER.error("Failed to complete a save of {}", Util.getLevelName(level), thrown);
+            }
+        }
     }
 
     /**
