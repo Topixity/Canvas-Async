@@ -5,10 +5,12 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.InsideBlockEffectApplier;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.material.WaterFluid;
 import net.minecraft.world.phys.AABB;
 
 /**
@@ -28,6 +30,10 @@ public final class InsideBlockScan {
         BlockState.class, Level.class, BlockPos.class, Entity.class, InsideBlockEffectApplier.class, boolean.class
     );
     private static final ClassValue<Boolean> ENTITY_REACTS = overrides(Entity.class, "onInsideBlock", BlockState.class);
+    // Player changes positive values only
+    private static final ClassValue<Boolean> OWN_FIRE_TICKS = overridesExcept(Entity.class, Player.class, "setRemainingFireTicks", int.class);
+    private static final ClassValue<Boolean> OWN_CLEAR_FIRE = overrides(Entity.class, "clearFire");
+    private static final ClassValue<Boolean> OWN_GET_FIRE_TICKS = overrides(Entity.class, "getRemainingFireTicks");
 
     private InsideBlockScan() {
     }
@@ -40,16 +46,32 @@ public final class InsideBlockScan {
     }
 
     /**
-     * Whether the entity itself wants to know which blocks it is inside of.
+     * Whether the only effect of being inside this block is the one of water, which is {@link Entity#clearFire()}.
      */
-    public static boolean tracksBlocks(final Entity entity) {
-        return ENTITY_REACTS.get(entity.getClass());
+    public static boolean isInertOrWater(final BlockState state) {
+        final Class<?> fluid = state.getFluidState().getType().getClass();
+        return !BLOCK_REACTS.get(state.getBlock().getClass())
+            && (state.getFluidState().isEmpty() || fluid == WaterFluid.Source.class || fluid == WaterFluid.Flowing.class);
     }
 
     /**
-     * Returns true only if all blocks in the hull of both boxes are inert. Unloaded chunks count as air, like in the exact traversal.
+     * Whether {@link Entity#clearFire()} does nothing for this class as long as the entity does not burn.
      */
-    public static boolean allInert(final Level level, final AABB from, final AABB to) {
+    public static boolean hasPlainFireTicks(final Class<?> entity) {
+        return !OWN_FIRE_TICKS.get(entity) && !OWN_CLEAR_FIRE.get(entity) && !OWN_GET_FIRE_TICKS.get(entity);
+    }
+
+    /**
+     * Whether the entity itself wants to know which blocks it is inside of.
+     */
+    public static boolean tracksBlocks(final Class<?> entity) {
+        return ENTITY_REACTS.get(entity);
+    }
+
+    /**
+     * Returns true only if all blocks in the hull of both boxes have the given flag of {@link BlockTags}. Unloaded chunks count as air, like in the exact traversal.
+     */
+    public static boolean allInert(final Entity entity, final AABB from, final AABB to, final int inertFlag) {
         final int minX = Mth.floor(Math.min(from.minX, to.minX) - MARGIN);
         final int minY = Mth.floor(Math.min(from.minY, to.minY) - MARGIN);
         final int minZ = Mth.floor(Math.min(from.minZ, to.minZ) - MARGIN);
@@ -76,13 +98,13 @@ public final class InsideBlockScan {
                     hasChunk = true;
                     chunkX = x >> 4;
                     chunkZ = z >> 4;
-                    chunk = level.getChunkIfLoaded(chunkX, chunkZ);
+                    chunk = entity.canvas$getChunkIfLoaded(chunkX, chunkZ);
                 }
                 if (chunk == null) {
                     continue;
                 }
                 for (int y = minY; y <= maxY; y++) {
-                    if ((chunk.getBlockStateFinal(x, y, z).tagFlag & BlockTags.INERT_INSIDE) == 0) {
+                    if ((chunk.getBlockStateFinal(x, y, z).tagFlag & inertFlag) == 0) {
                         return false;
                     }
                 }
@@ -92,6 +114,10 @@ public final class InsideBlockScan {
     }
 
     private static ClassValue<Boolean> overrides(final Class<?> base, final String method, final Class<?>... parameters) {
+        return overridesExcept(base, null, method, parameters);
+    }
+
+    private static ClassValue<Boolean> overridesExcept(final Class<?> base, final Class<?> allowed, final String method, final Class<?>... parameters) {
         try {
             base.getDeclaredMethod(method, parameters);
         } catch (final NoSuchMethodException ex) {
@@ -101,6 +127,9 @@ public final class InsideBlockScan {
             @Override
             protected Boolean computeValue(final Class<?> type) {
                 for (Class<?> current = type; current != null && current != base; current = current.getSuperclass()) {
+                    if (current == allowed) {
+                        continue;
+                    }
                     try {
                         current.getDeclaredMethod(method, parameters);
                         return Boolean.TRUE;

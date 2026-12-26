@@ -1,0 +1,1502 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:53:56 +0100
+Subject: [PATCH] Do less work per entity tick
+
+- Keep plain copies of often read synched entity values
+- Do not walk all goals of a mob every tick
+- Let entities remember the chunk they are in
+- Skip the inside block traversal in water for entities that do not burn
+- Search points of interest without a hash set of sections
+- Do not search 15000 blocks for turtle eggs which can not be there
+- Skip class entity queries for chunk sections without entities
+- Do not create a collision context for plain liquids
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+index 842461af19bee4f362224bf887909e1e4cb084be..33abc0053b1c040a4f4d4f3ef40e712ba6d374be 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+@@ -56,6 +56,42 @@ public final class ChunkEntitySlices {
+     public FullChunkStatus status;
+     public final ChunkData chunkData;
+ 
++    // Canvas start - skip class queries for sections without entities
++    private static final boolean VERIFY_SECTIONS = Boolean.getBoolean("canvas.verify.entitysections");
++    private long occupiedSections; // one bit per section of allEntities, all bits if there are too many sections
++
++    private void updateOccupied(final int sectionIndex) {
++        if (this.maxSection - this.minSection >= Long.SIZE) {
++            this.occupiedSections = -1L;
++            return;
++        }
++        final BasicEntityList<Entity>[] sections = this.allEntities.entitiesBySection;
++        if (sections != null && sections[sectionIndex] != null) {
++            this.occupiedSections |= 1L << sectionIndex;
++        } else {
++            this.occupiedSections &= ~(1L << sectionIndex);
++        }
++    }
++
++    /**
++     * @return whether {@link EntityCollectionBySection#getEntities} would look at a section which has any entity
++     */
++    private boolean hasEntitiesInSections(final AABB box) {
++        final int min = Mth.clamp(Mth.floor(box.minY - 4.0) >> 4, this.minSection, this.maxSection) - this.minSection;
++        final int max = Mth.clamp(Mth.floor(box.maxY + 0.0) >> 4, this.minSection, this.maxSection) - this.minSection;
++        // shifts use the low six bits, more sections than bits have all bits set
++        return min <= max && (this.maxSection - this.minSection >= Long.SIZE || (this.occupiedSections & (-1L << min) & (-1L >>> (63 - max))) != 0L);
++    }
++
++    private void verifySections(final Class<?> clazz, final AABB box) {
++        final List<Entity> found = new ArrayList<>();
++        this.allEntities.getEntities(null, box, found, null);
++        if (!found.isEmpty()) {
++            LOGGER.error("VERIFY entitysections: skipped {} entities in {} for {}", found.size(), box, clazz);
++        }
++    }
++    // Canvas end - skip class queries for sections without entities
++
+     private boolean isTransient;
+ 
+     public boolean isTransient() {
+@@ -271,6 +307,7 @@ public final class ChunkEntitySlices {
+         final int sectionIndex = chunkSection - this.minSection;
+ 
+         this.allEntities.addEntity(entity, sectionIndex);
++        this.updateOccupied(sectionIndex); // Canvas - skip class queries for sections without entities
+ 
+         if (((ChunkSystemEntity)entity).moonrise$isHardColliding()) {
+             this.hardCollidingEntities.addEntity(entity, sectionIndex);
+@@ -305,6 +342,7 @@ public final class ChunkEntitySlices {
+         final int sectionIndex = chunkSection - this.minSection;
+ 
+         this.allEntities.removeEntity(entity, sectionIndex);
++        this.updateOccupied(sectionIndex); // Canvas - skip class queries for sections without entities
+ 
+         if (((ChunkSystemEntity)entity).moonrise$isHardColliding()) {
+             this.hardCollidingEntities.removeEntity(entity, sectionIndex);
+@@ -386,6 +424,12 @@ public final class ChunkEntitySlices {
+     public <T extends Entity> void getEntities(final Class<? extends T> clazz, final Entity except, final AABB box, final List<? super T> into,
+                                                final Predicate<? super T> predicate) {
+         if (this.entities.size() == 0) return; // Canvas - reduce chunk memory - do not create an empty collection per queried class
++        // Canvas start - skip class queries for sections without entities
++        if (!this.hasEntitiesInSections(box)) {
++            if (VERIFY_SECTIONS) this.verifySections(clazz, box);
++            return;
++        }
++        // Canvas end - skip class queries for sections without entities
+         EntityCollectionBySection collection = this.entitiesByClass.get(clazz);
+         if (collection != null) {
+             collection.getEntities(except, box, (List)into, (Predicate)predicate);
+@@ -398,6 +442,12 @@ public final class ChunkEntitySlices {
+     public <T extends Entity> boolean getEntities(final Class<? extends T> clazz, final Entity except, final AABB box, final List<? super T> into,
+                                                   final Predicate<? super T> predicate, final int maxCount) {
+         if (this.entities.size() == 0) return false; // Canvas - reduce chunk memory - do not create an empty collection per queried class
++        // Canvas start - skip class queries for sections without entities
++        if (!this.hasEntitiesInSections(box)) {
++            if (VERIFY_SECTIONS) this.verifySections(clazz, box);
++            return false;
++        }
++        // Canvas end - skip class queries for sections without entities
+         EntityCollectionBySection collection = this.entitiesByClass.get(clazz);
+         if (collection != null) {
+             return collection.getEntitiesLimited(except, box, (List)into, (Predicate)predicate, maxCount);
+diff --git a/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java b/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
+index 82b442ba290dedcd2c76ef5830ed0f8a8d95fd8d..34c1991d2b430ecee8fdfe77f587d2acc2de640f 100644
+--- a/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
++++ b/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
+@@ -1965,7 +1965,10 @@ public final class CollisionUtil {
+                     }
+                 }
+                 // Folia & Canvas end - region threading
+-                final ChunkAccess chunk = chunkSource.getChunk(currChunkX, currChunkZ, ChunkStatus.FULL, loadChunks);
++                // Canvas start - entities remember their chunk
++                final ChunkAccess remembered = entity != null && entity.level() == world ? entity.canvas$getChunkIfLoaded(currChunkX, currChunkZ) : null;
++                final ChunkAccess chunk = remembered != null ? remembered : chunkSource.getChunk(currChunkX, currChunkZ, ChunkStatus.FULL, loadChunks);
++                // Canvas end - entities remember their chunk
+ 
+                 if (chunk == null) {
+                     if ((collisionFlags & COLLISION_FLAG_COLLIDE_WITH_UNLOADED_CHUNKS) != 0) {
+@@ -2179,7 +2182,7 @@ public final class CollisionUtil {
+ 
+         @Override
+         public Entity getEntity() {
+-            this.getDelegate();
++            this.delegated = true; // Canvas - no collision context for plain liquids
+             return super.getEntity();
+         }
+ 
+@@ -2205,7 +2208,10 @@ public final class CollisionUtil {
+ 
+         @Override
+         public boolean alwaysCollideWithFluid() {
+-            return this.getDelegate().alwaysCollideWithFluid();
++            // Canvas start - no collision context for plain liquids
++            this.delegated = true;
++            return this.delegate != null && this.delegate.alwaysCollideWithFluid(); // the contexts of getDelegate never do
++            // Canvas end - no collision context for plain liquids
+         }
+ 
+         @Override
+diff --git a/ca/spottedleaf/moonrise/patches/poi_lookup/PoiAccess.java b/ca/spottedleaf/moonrise/patches/poi_lookup/PoiAccess.java
+index 85d80b3952a76b0ca7f67401a659cf35dd55b082..0168e4dd426f229ffe0e6b372f56af0a985bacf6 100644
+--- a/ca/spottedleaf/moonrise/patches/poi_lookup/PoiAccess.java
++++ b/ca/spottedleaf/moonrise/patches/poi_lookup/PoiAccess.java
+@@ -330,6 +330,21 @@ public final class PoiAccess {
+     }
+ 
+     // finds the closest `max` poi entries.
++    // Canvas start - faster poi search
++    private static final int SMALL_SEARCH_BOX = 1 << 13; // sections, a radius of 48 blocks needs about 1200
++    private static final boolean VERIFY_SEARCH = Boolean.getBoolean("canvas.verify.poisearch"); // runs the original queue as well
++
++    private static int queueSection(final long[] seen, final int[] queue, final int tail, final int index) {
++        final long bit = 1L << index;
++        if ((seen[index >> 6] & bit) != 0L) {
++            return tail;
++        }
++        seen[index >> 6] |= bit;
++        queue[tail] = index;
++        return tail + 1;
++    }
++    // Canvas end - faster poi search
++
+     public static void findNearestPoiRecords(final PoiManager poiStorage,
+                                              final Predicate<Holder<PoiType>> villagePlaceType,
+                                              // position predicate must not modify chunk POI
+@@ -359,16 +374,69 @@ public final class PoiAccess {
+         final int centerZ = sourcePosition.getZ() >> 4;
+         final long centerKey = CoordinateUtils.getChunkSectionKey(centerX, centerY, centerZ);
+ 
+-        final LongArrayFIFOQueue queue = new LongArrayFIFOQueue();
+-        final LongOpenHashSet seen = new LongOpenHashSet();
+-        seen.add(centerKey);
+-        queue.enqueue(centerKey);
++        // Canvas start - faster poi search
++        // Sections outside of the bounds are skipped when they are taken from the queue, so they do not have to be queued at all.
++        // The rest is a small box: one bit per section replaces the hash set, the index in the box replaces the section key.
++        final int sizeX = upperX - lowerX + 1;
++        final int sizeY = upperY - lowerY + 1;
++        final int sizeZ = upperZ - lowerZ + 1;
++        final long volume = (long)sizeX * (long)sizeY * (long)sizeZ;
++        final boolean smallBox = range >= 0 && volume <= SMALL_SEARCH_BOX;
++        final LongArrayFIFOQueue queue = smallBox && !VERIFY_SEARCH ? null : new LongArrayFIFOQueue();
++        final LongOpenHashSet seen = smallBox && !VERIFY_SEARCH ? null : new LongOpenHashSet();
++        final int[] boxQueue = smallBox ? new int[(int)volume] : null;
++        final long[] boxSeen = smallBox ? new long[((int)volume + 63) >> 6] : null;
++        final ca.spottedleaf.moonrise.patches.chunk_system.level.poi.PoiChunk[] columns =
++            smallBox && load ? new ca.spottedleaf.moonrise.patches.chunk_system.level.poi.PoiChunk[sizeX * sizeZ] : null;
++        int boxQueueHead = 0;
++        int boxQueueTail = 0;
++        if (smallBox) {
++            final int centerIndex = ((centerZ - lowerZ) * sizeX + (centerX - lowerX)) * sizeY + (centerY - lowerY);
++            boxSeen[centerIndex >> 6] |= 1L << centerIndex;
++            boxQueue[boxQueueTail++] = centerIndex;
++        }
++        if (!smallBox || VERIFY_SEARCH) {
++            seen.add(centerKey);
++            queue.enqueue(centerKey);
++        }
+ 
+-        while (!queue.isEmpty()) {
+-            final long key = queue.dequeueLong();
+-            final int sectionX = CoordinateUtils.getChunkSectionX(key);
+-            final int sectionY = CoordinateUtils.getChunkSectionY(key);
+-            final int sectionZ = CoordinateUtils.getChunkSectionZ(key);
++        while (smallBox ? boxQueueHead < boxQueueTail : !queue.isEmpty()) {
++            final long key;
++            final int sectionX;
++            final int sectionY;
++            final int sectionZ;
++            final int column;
++            final int index;
++            if (smallBox) {
++                index = boxQueue[boxQueueHead++];
++                column = index / sizeY;
++                sectionY = lowerY + (index - column * sizeY);
++                sectionZ = lowerZ + column / sizeX;
++                sectionX = lowerX + column % sizeX;
++                key = CoordinateUtils.getChunkSectionKey(sectionX, sectionY, sectionZ);
++                if (VERIFY_SEARCH) {
++                    long original;
++                    int originalX;
++                    int originalY;
++                    int originalZ;
++                    do {
++                        original = queue.dequeueLong();
++                        originalX = CoordinateUtils.getChunkSectionX(original);
++                        originalY = CoordinateUtils.getChunkSectionY(original);
++                        originalZ = CoordinateUtils.getChunkSectionZ(original);
++                    } while (originalX < lowerX || originalX > upperX || originalY < lowerY || originalY > upperY || originalZ < lowerZ || originalZ > upperZ);
++                    if (original != key) {
++                        com.mojang.logging.LogUtils.getLogger().error("VERIFY poisearch: section {} {} {} instead of {} {} {}", sectionX, sectionY, sectionZ, originalX, originalY, originalZ);
++                    }
++                }
++            } else {
++                index = column = -1;
++                key = queue.dequeueLong();
++                sectionX = CoordinateUtils.getChunkSectionX(key);
++                sectionY = CoordinateUtils.getChunkSectionY(key);
++                sectionZ = CoordinateUtils.getChunkSectionZ(key);
++            }
++            // Canvas end - faster poi search
+ 
+             if (sectionX < lowerX || sectionX > upperX || sectionY < lowerY || sectionY > upperY || sectionZ < lowerZ || sectionZ > upperZ) {
+                 // out of bound chunk
+@@ -389,6 +457,18 @@ public final class PoiAccess {
+                 continue;
+             }
+ 
++            // Canvas start - faster poi search
++            if (smallBox) {
++                // same order as below
++                if (sectionZ > lowerZ) boxQueueTail = queueSection(boxSeen, boxQueue, boxQueueTail, index - sizeX * sizeY);
++                if (sectionX > lowerX) boxQueueTail = queueSection(boxSeen, boxQueue, boxQueueTail, index - sizeY);
++                if (sectionY > lowerY) boxQueueTail = queueSection(boxSeen, boxQueue, boxQueueTail, index - 1);
++                if (sectionY < upperY) boxQueueTail = queueSection(boxSeen, boxQueue, boxQueueTail, index + 1);
++                if (sectionX < upperX) boxQueueTail = queueSection(boxSeen, boxQueue, boxQueueTail, index + sizeY);
++                if (sectionZ < upperZ) boxQueueTail = queueSection(boxSeen, boxQueue, boxQueueTail, index + sizeX * sizeY);
++            }
++            if (!smallBox || VERIFY_SEARCH)
++            // Canvas end - faster poi search
+             // queue all neighbours
+             for (int dz = -1; dz <= 1; ++dz) {
+                 for (int dx = -1; dx <= 1; ++dx) {
+@@ -411,7 +491,23 @@ public final class PoiAccess {
+                 }
+             }
+ 
+-            final Optional<PoiSection> poiSectionOptional = load ? poiStorage.getOrLoad(key) : poiStorage.get(key);
++            // Canvas start - faster poi search
++            final Optional<PoiSection> poiSectionOptional;
++            if (columns != null) {
++                ca.spottedleaf.moonrise.patches.chunk_system.level.poi.PoiChunk poiChunk = columns[column];
++                if (poiChunk == null) {
++                    columns[column] = poiChunk = poiStorage.canvas$getPoiChunkIfLoaded(sectionX, sectionZ);
++                }
++                if (poiChunk != null) {
++                    poiSectionOptional = poiChunk.getSectionForVanilla(sectionY);
++                } else {
++                    java.util.Arrays.fill(columns, null); // waits for the chunk, look again afterwards
++                    poiSectionOptional = poiStorage.getOrLoad(key);
++                }
++            } else {
++                poiSectionOptional = load ? poiStorage.getOrLoad(key) : poiStorage.get(key);
++            }
++            // Canvas end - faster poi search
+ 
+             if (poiSectionOptional == null || !poiSectionOptional.isPresent()) {
+                 continue;
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java
+index ef896fd3cad9ad8b67f5048fab2cfe28559bdca5..13efcae015137547fbbab87ba25f1fbe0480df45 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java
+@@ -313,8 +313,12 @@ public final class StarLightInterface {
+     }
+ 
+     public int getRawBrightness(final BlockPos pos, final int ambientDarkness) {
+-        final ChunkAccess chunk = this.getAnyChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
++        // Canvas start - entities remember their chunk
++        return this.canvas$getRawBrightness(pos, ambientDarkness, this.getAnyChunkNow(pos.getX() >> 4, pos.getZ() >> 4));
++    }
+ 
++    public int canvas$getRawBrightness(final BlockPos pos, final int ambientDarkness, final ChunkAccess chunk) {
++        // Canvas end - entities remember their chunk
+         final int sky = this.getSkyLightValue(pos, chunk) - ambientDarkness;
+         // Don't fetch the block light level if the skylight level is 15, since the value will never be higher.
+         if (sky == 15) {
+diff --git a/net/minecraft/network/syncher/SynchedEntityData.java b/net/minecraft/network/syncher/SynchedEntityData.java
+index bdb4f9f5052fa5c919783b9cbe744c4c55cf9cae..4f9ab530030f0d010b8d70065c0ec22dc75603b6 100644
+--- a/net/minecraft/network/syncher/SynchedEntityData.java
++++ b/net/minecraft/network/syncher/SynchedEntityData.java
+@@ -175,6 +175,15 @@ public class SynchedEntityData {
+                 }
+             }
+ 
++            // Canvas start - keep plain copies of often read values
++            if (this.entity instanceof net.minecraft.world.entity.Entity mirroringEntity) {
++                for (SynchedEntityData.DataItem<?> item : this.itemsById) {
++                    if (mirroringEntity.canvas$mirrorData(item.accessor, item.value)) {
++                        item.canvas$mirror = mirroringEntity;
++                    }
++                }
++            }
++            // Canvas end - keep plain copies of often read values
+             return new SynchedEntityData(this.entity, this.itemsById);
+         }
+     }
+@@ -197,6 +206,7 @@ public class SynchedEntityData {
+         private T value;
+         private final T initialValue;
+         private boolean dirty;
++        private net.minecraft.world.entity.@Nullable Entity canvas$mirror; // Canvas - keep plain copies of often read values
+ 
+         public DataItem(final EntityDataAccessor<T> accessor, final T initialValue) {
+             this.accessor = accessor;
+@@ -210,6 +220,7 @@ public class SynchedEntityData {
+ 
+         public void setValue(final T value) {
+             this.value = value;
++            if (this.canvas$mirror != null) this.canvas$mirror.canvas$mirrorData(this.accessor, value); // Canvas - keep plain copies of often read values
+         }
+ 
+         public T getValue() {
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index d2f9c97606f6785c4d1cb866cc5341ac8bdced7b..9b647308a1bcc3dc27b60b0cd75e9d2d00bebb18 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -81,11 +81,18 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     @Override
+     public final void moonrise$setFullChunk(final int chunkX, final int chunkZ, final LevelChunk chunk) {
+         final long key = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(chunkX, chunkZ);
++        // Canvas start - entities remember their chunk
++        final LevelChunk previous;
+         if (chunk == null) {
+-            this.fullChunks.remove(key);
++            previous = this.fullChunks.remove(key);
+         } else {
+-            this.fullChunks.put(key, chunk);
++            chunk.canvas$isFullChunk = true;
++            previous = this.fullChunks.put(key, chunk);
+         }
++        if (previous != null && previous != chunk) {
++            previous.canvas$isFullChunk = false;
++        }
++        // Canvas end - entities remember their chunk
+     }
+ 
+     @Override
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index bc0a36f91099e8506c8e427ad00925a9c96ec88f..af2ac88fbbbcf5de26deb9eba2ab142a02970d73 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -362,6 +362,85 @@ public abstract class Entity
+     private int invulnerableTime;
+     protected boolean firstTick = true;
+     protected final SynchedEntityData entityData;
++    // Canvas start - entities remember their chunk
++    protected static final boolean canvas$VERIFY_CHUNK = Boolean.getBoolean("canvas.verify.entitychunk");
++    private net.minecraft.world.level.chunk.@Nullable LevelChunk canvas$chunk;
++
++    /**
++     * Same result as {@link Level#getChunkIfLoaded(int, int)}, without a map lookup if it is the chunk of the last call.
++     */
++    public final net.minecraft.world.level.chunk.@Nullable LevelChunk canvas$getChunkIfLoaded(final int chunkX, final int chunkZ) {
++        final net.minecraft.world.level.chunk.LevelChunk last = this.canvas$chunk;
++        if (last != null && last.locX == chunkX && last.locZ == chunkZ && last.canvas$isFullChunk && last.getLevel() == this.level) {
++            if (canvas$VERIFY_CHUNK && this.level.getChunkIfLoaded(chunkX, chunkZ) != last) {
++                LOGGER.error("VERIFY entitychunk: {} remembers a wrong chunk at {} {}", this.getClass(), chunkX, chunkZ, new Throwable());
++            }
++            return last;
++        }
++        final net.minecraft.world.level.chunk.LevelChunk chunk = this.level.getChunkIfLoaded(chunkX, chunkZ);
++        if (chunk != null) {
++            this.canvas$chunk = chunk;
++        }
++        return chunk;
++    }
++
++    /**
++     * Same result as {@link Level#getBlockState(BlockPos)}, for positions close to this entity.
++     */
++    public final BlockState canvas$getBlockState(final BlockPos pos) {
++        // the same cases in which the level does not look at the chunk
++        final net.minecraft.world.level.chunk.LevelChunk chunk = !this.level.isInValidBounds(pos) || this.level.getCurrentWorldData().captureTreeGeneration
++            ? null : this.canvas$getChunkIfLoaded(pos.getX() >> 4, pos.getZ() >> 4);
++        return chunk == null ? this.level().getBlockState(pos) : chunk.getBlockStateFinal(pos.getX(), pos.getY(), pos.getZ());
++    }
++
++    /**
++     * Same result as {@link Level#getFluidState(BlockPos)}, for positions close to this entity.
++     */
++    public final FluidState canvas$getFluidState(final BlockPos pos) {
++        final net.minecraft.world.level.chunk.LevelChunk chunk = !this.level.isInValidBounds(pos) ? null : this.canvas$getChunkIfLoaded(pos.getX() >> 4, pos.getZ() >> 4);
++        return chunk == null ? this.level().getFluidState(pos) : chunk.getFluidState(pos.getX(), pos.getY(), pos.getZ());
++    }
++    // Canvas end - entities remember their chunk
++    // Canvas start - keep plain copies of often read values
++    // Written by SynchedEntityData whenever the value of the data item changes. No initialisers here and in the subclasses: the
++    // first values arrive while the constructor of this class runs.
++    protected static final boolean canvas$VERIFY_DATA = Boolean.getBoolean("canvas.verify.entitydata");
++    private byte canvas$sharedFlags;
++    private boolean canvas$noGravity;
++    private Pose canvas$pose;
++    private int canvas$airSupply;
++    private int canvas$ticksFrozen;
++
++    /**
++     * Stores a plain copy of the value if this entity has a field for it.
++     *
++     * @return whether the entity keeps a copy and has to be told about changes
++     */
++    public boolean canvas$mirrorData(final EntityDataAccessor<?> accessor, final Object value) {
++        if (accessor == DATA_SHARED_FLAGS_ID) {
++            this.canvas$sharedFlags = (Byte)value;
++        } else if (accessor == DATA_TICKS_FROZEN) {
++            this.canvas$ticksFrozen = (Integer)value;
++        } else if (accessor == DATA_AIR_SUPPLY_ID) {
++            this.canvas$airSupply = (Integer)value;
++        } else if (accessor == DATA_POSE) {
++            this.canvas$pose = (Pose)value;
++        } else if (accessor == DATA_NO_GRAVITY) {
++            this.canvas$noGravity = (Boolean)value;
++        } else {
++            return false;
++        }
++        return true;
++    }
++
++    protected final void canvas$verifyData(final EntityDataAccessor<?> accessor, final Object copy) {
++        Object value = this.entityData.get(accessor);
++        if (!value.equals(copy)) {
++            LOGGER.error("VERIFY entitydata: {} id {} is {}, copy {}", this.getClass(), accessor.id(), value, copy, new Throwable());
++        }
++    }
++    // Canvas end - keep plain copies of often read values
+     protected static final EntityDataAccessor<Byte> DATA_SHARED_FLAGS_ID = SynchedEntityData.defineId(Entity.class, EntityDataSerializers.BYTE);
+     protected static final int FLAG_ONFIRE = 0;
+     private static final int FLAG_SHIFT_KEY_DOWN = 1;
+@@ -850,7 +929,8 @@ public abstract class Entity
+     }
+ 
+     public Pose getPose() {
+-        return this.entityData.get(DATA_POSE);
++        if (canvas$VERIFY_DATA) this.canvas$verifyData(DATA_POSE, this.canvas$pose); // Canvas - keep plain copies of often read values
++        return this.canvas$pose; // Canvas - keep plain copies of often read values
+     }
+ 
+     public boolean hasPose(final Pose pose) {
+@@ -1345,7 +1425,7 @@ public abstract class Entity
+             }
+ 
+             BlockPos effectPos = this.getOnPosLegacy();
+-            BlockState effectState = this.level().getBlockState(effectPos);
++            BlockState effectState = this.canvas$getBlockState(effectPos); // Canvas - entities remember their chunk
+             if (this.isLocalInstanceAuthoritative()) {
+                 this.checkFallDamage(movement.y, this.onGround(), effectState, effectPos);
+             }
+@@ -1470,7 +1550,7 @@ public abstract class Entity
+         float movedDistance = (float)(clippedMovement.length() * 0.6F);
+         float horizontalMovedDistance = (float)(clippedMovement.horizontalDistance() * 0.6F);
+         BlockPos supportingPos = this.getOnPos();
+-        BlockState supportingState = this.level().getBlockState(supportingPos);
++        BlockState supportingState = this.canvas$getBlockState(supportingPos); // Canvas - entities remember their chunk
+         boolean climbing = this.isStateClimbable(supportingState);
+         this.moveDist += climbing ? movedDistance : horizontalMovedDistance;
+         this.flyDist += movedDistance;
+@@ -1550,15 +1630,23 @@ public abstract class Entity
+         if (this.isAffectedByBlocks()) {
+             if (this.onGround()) {
+                 BlockPos effectPos = this.getOnPosLegacy();
+-                BlockState effectState = this.level().getBlockState(effectPos);
++                BlockState effectState = this.canvas$getBlockState(effectPos); // Canvas - entities remember their chunk
+                 effectState.getBlock().stepOn(this.level(), effectPos, effectState, this);
+             }
+ 
+             boolean wasOnFire = this.isOnFire();
+             boolean wasFreezing = this.isFreezing();
+             int previousRemainingFireTicks = this.getRemainingFireTicks();
+-            this.checkInsideBlocks(movements, this.insideEffectCollector);
+-            this.insideEffectCollector.applyAndClear(this);
++            // Canvas start - skip block traversal if nothing can react
++            if (canvas$VERIFY_INSIDE || !this.canvas$onlyInertBlocksInside(movements)) {
++                final boolean inert = canvas$VERIFY_INSIDE && this.canvas$onlyInertBlocksInside(movements);
++                this.checkInsideBlocks(movements, this.insideEffectCollector);
++                this.insideEffectCollector.applyAndClear(this);
++                if (inert && (this.getRemainingFireTicks() != previousRemainingFireTicks || wasFreezing != this.isFreezing() || !this.insideEffectCollector.canvas$onlyExtinguished)) {
++                    LOGGER.error("VERIFY inside: {} at {} reacted to a block", this.getClass(), this.position());
++                }
++            }
++            // Canvas end - skip block traversal if nothing can react
+             if (this.isInRain()) {
+                 this.clearFire();
+             }
+@@ -1656,11 +1744,15 @@ public abstract class Entity
+     }
+ 
+     protected BlockPos getOnPos(final float offset) {
+-        if (this.mainSupportingBlockPos.isPresent() && this.level().getChunkIfLoadedImmediately(this.mainSupportingBlockPos.get()) != null) { // Paper - ensure no loads
+-            BlockPos getOnPos = this.mainSupportingBlockPos.get();
++        // Canvas start - entities remember their chunk
++        BlockPos getOnPos = this.mainSupportingBlockPos.orElse(null);
++        net.minecraft.world.level.chunk.LevelChunk supportingChunk = getOnPos == null ? null : this.canvas$getChunkIfLoaded(getOnPos.getX() >> 4, getOnPos.getZ() >> 4);
++        if (supportingChunk != null) { // Paper - ensure no loads
++            // Canvas end - entities remember their chunk
+             if (!(offset > 1.0E-5F)) {
+                 return getOnPos;
+             }
++            if (Mth.floor(this.position.y - offset) == getOnPos.getY()) return getOnPos; // Canvas - both results below are equal
+ 
+             BlockState belowState = this.level().getBlockState(getOnPos);
+             return (!(offset <= 0.5) || !belowState.is(BlockTags.FENCES))
+@@ -1683,11 +1775,11 @@ public abstract class Entity
+     }
+ 
+     protected float getBlockSpeedFactor() {
+-        BlockState state = this.level().getBlockState(this.blockPosition());
++        BlockState state = this.canvas$getBlockState(this.blockPosition()); // Canvas - entities remember their chunk
+         float speedFactorHere = state.getBlock().getSpeedFactor();
+         if (!state.is(Blocks.WATER) && !state.is(Blocks.BUBBLE_COLUMN)) {
+             return speedFactorHere == 1.0
+-                ? this.level().getBlockState(this.getBlockPosBelowThatAffectsMyMovement()).getBlock().getSpeedFactor()
++                ? this.canvas$getBlockState(this.getBlockPosBelowThatAffectsMyMovement()).getBlock().getSpeedFactor() // Canvas - entities remember their chunk
+                 : speedFactorHere;
+         } else {
+             return speedFactorHere;
+@@ -1924,7 +2016,6 @@ public abstract class Entity
+ 
+     private void checkInsideBlocks(final List<Entity.Movement> movements, final InsideBlockEffectApplier.StepBasedCollector effectCollector) {
+         if (this.isAffectedByBlocks()) {
+-            if (this.canvas$onlyInertBlocksInside(movements)) return; // Canvas - skip block traversal if nothing can react
+             LongSet visitedBlocks = this.visitedBlocks;
+ 
+             for (Entity.Movement movement : movements) {
+@@ -1954,17 +2045,24 @@ public abstract class Entity
+     }
+ 
+     // Canvas start - skip block traversal if nothing can react
++    static final boolean canvas$VERIFY_INSIDE = Boolean.getBoolean("canvas.verify.inside");
++    private final boolean canvas$tracksInsideBlocks = io.canvasmc.canvas.world.entity.InsideBlockScan.tracksBlocks(this.getClass());
++    private final boolean canvas$plainFireTicks = io.canvasmc.canvas.world.entity.InsideBlockScan.hasPlainFireTicks(this.getClass());
++
+     private boolean canvas$onlyInertBlocksInside(final List<Entity.Movement> movements) {
+-        if (io.canvasmc.canvas.world.entity.InsideBlockScan.tracksBlocks(this)
++        if (this.canvas$tracksInsideBlocks
+             || this.level instanceof ServerLevel serverLevel
+                 && serverLevel.getServer().debugSubscribers().hasAnySubscriberFor(DebugSubscriptions.ENTITY_BLOCK_INTERSECTIONS)) {
+             return false;
+         }
++        // water calls clearFire, which has nothing to do for an entity that does not burn
++        final int inertFlag = this.canvas$plainFireTicks && this.remainingFireTicks <= 0
++            ? io.canvasmc.canvas.world.block.BlockTags.INERT_OR_WATER_INSIDE : io.canvasmc.canvas.world.block.BlockTags.INERT_INSIDE;
+         for (int i = 0, len = movements.size(); i < len; i++) {
+             Entity.Movement movement = movements.get(i);
+             // the steps along the single axes stay inside the hull of both boxes
+             if (!io.canvasmc.canvas.world.entity.InsideBlockScan.allInert(
+-                this.level, this.makeBoundingBox(movement.from()), this.makeBoundingBox(movement.to())
++                this, this.makeBoundingBox(movement.from()), this.makeBoundingBox(movement.to()), inertFlag
+             )) {
+                 return false;
+             }
+@@ -2198,7 +2296,8 @@ public abstract class Entity
+     }
+ 
+     public boolean isNoGravity() {
+-        return this.entityData.get(DATA_NO_GRAVITY);
++        if (canvas$VERIFY_DATA) this.canvas$verifyData(DATA_NO_GRAVITY, this.canvas$noGravity); // Canvas - keep plain copies of often read values
++        return this.canvas$noGravity; // Canvas - keep plain copies of often read values
+     }
+ 
+     public void setNoGravity(final boolean noGravity) {
+@@ -2484,6 +2583,21 @@ public abstract class Entity
+ 
+     @Deprecated
+     public float getLightLevelDependentMagicValue() {
++        // Canvas start - entities remember their chunk
++        final net.minecraft.world.level.chunk.LevelChunk chunk = this.canvas$getChunkIfLoaded(this.getBlockX() >> 4, this.getBlockZ() >> 4);
++        final BlockPos lightPos = chunk == null ? null : BlockPos.containing(this.getX(), this.getEyeY(), this.getZ());
++        if (lightPos != null && lightPos.getX() >> 4 == chunk.locX && lightPos.getZ() >> 4 == chunk.locZ
++            && lightPos.getX() >= -30000000 && lightPos.getZ() >= -30000000 && lightPos.getX() < 30000000 && lightPos.getZ() < 30000000) {
++            // inlined LevelReader#getLightLevelDependentMagicValue
++            float v = this.level.getLightEngine().starlight$getLightEngine().canvas$getRawBrightness(lightPos, this.level.getSkyDarken(), chunk) / 15.0F;
++            float curvedV = v / (4.0F - 3.0F * v);
++            float ret = Mth.lerp(this.level.dimensionType().ambientLight(), curvedV, 1.0F);
++            if (canvas$VERIFY_CHUNK && ret != this.level.getLightLevelDependentMagicValue(lightPos)) {
++                LOGGER.error("VERIFY entitychunk: light at {} is not {}", lightPos, ret);
++            }
++            return ret;
++        }
++        // Canvas end - entities remember their chunk
+         return this.level().hasChunkAt(this.getBlockX(), this.getBlockZ())
+             ? this.level().getLightLevelDependentMagicValue(BlockPos.containing(this.getX(), this.getEyeY(), this.getZ()))
+             : 0.0F;
+@@ -3265,7 +3379,7 @@ public abstract class Entity
+ 
+         for (int currChunkZ = minChunkZ; currChunkZ <= maxChunkZ; ++currChunkZ) {
+             for (int currChunkX = minChunkX; currChunkX <= maxChunkX; ++currChunkX) {
+-                final net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunkSource.getChunk(currChunkX, currChunkZ, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true).getSections();
++                final net.minecraft.world.level.chunk.LevelChunkSection[] sections = (this.canvas$getChunkIfLoaded(currChunkX, currChunkZ) instanceof net.minecraft.world.level.chunk.LevelChunk loaded ? loaded : chunkSource.getChunk(currChunkX, currChunkZ, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true)).getSections(); // Canvas - entities remember their chunk
+ 
+                 for (int currChunkY = minChunkY; currChunkY <= maxChunkY; ++currChunkY) {
+                     final int sectionIdx = currChunkY - minSection;
+@@ -4023,11 +4137,16 @@ public abstract class Entity
+     }
+ 
+     public boolean getSharedFlag(final @Entity.Flags int flag) {
+-        return (this.entityData.get(DATA_SHARED_FLAGS_ID) & 1 << flag) != 0;
++        if (canvas$VERIFY_DATA) this.canvas$verifyData(DATA_SHARED_FLAGS_ID, this.canvas$sharedFlags); // Canvas - keep plain copies of often read values
++        return (this.canvas$sharedFlags & 1 << flag) != 0; // Canvas - keep plain copies of often read values
+     }
+ 
+     public void setSharedFlag(final @Entity.Flags int flag, final boolean value) {
+-        byte currentValue = this.entityData.get(DATA_SHARED_FLAGS_ID);
++        // Canvas start - keep plain copies of often read values
++        if (canvas$VERIFY_DATA) this.canvas$verifyData(DATA_SHARED_FLAGS_ID, this.canvas$sharedFlags);
++        byte currentValue = this.canvas$sharedFlags;
++        if (((currentValue & 1 << flag) != 0) == value && flag < 8) return; // setting an equal value does nothing
++        // Canvas end - keep plain copies of often read values
+         if (value) {
+             this.entityData.set(DATA_SHARED_FLAGS_ID, (byte)(currentValue | 1 << flag));
+         } else {
+@@ -4040,7 +4159,8 @@ public abstract class Entity
+     }
+ 
+     public int getAirSupply() {
+-        return this.entityData.get(DATA_AIR_SUPPLY_ID);
++        if (canvas$VERIFY_DATA) this.canvas$verifyData(DATA_AIR_SUPPLY_ID, this.canvas$airSupply); // Canvas - keep plain copies of often read values
++        return this.canvas$airSupply; // Canvas - keep plain copies of often read values
+     }
+ 
+     public void setAirSupply(final int supply) {
+@@ -4066,10 +4186,13 @@ public abstract class Entity
+     }
+ 
+     public int getTicksFrozen() {
+-        return this.entityData.get(DATA_TICKS_FROZEN);
++        if (canvas$VERIFY_DATA) this.canvas$verifyData(DATA_TICKS_FROZEN, this.canvas$ticksFrozen); // Canvas - keep plain copies of often read values
++        return this.canvas$ticksFrozen; // Canvas - keep plain copies of often read values
+     }
+ 
+     public void setTicksFrozen(final int ticks) {
++        if (canvas$VERIFY_DATA) this.canvas$verifyData(DATA_TICKS_FROZEN, this.canvas$ticksFrozen); // Canvas - keep plain copies of often read values
++        if (ticks == this.canvas$ticksFrozen) return; // Canvas - keep plain copies of often read values; setting an equal value does nothing
+         this.entityData.set(DATA_TICKS_FROZEN, ticks);
+     }
+ 
+@@ -6781,7 +6904,7 @@ public abstract class Entity
+ 
+     public BlockState getInBlockState() {
+         if (this.inBlockState == null) {
+-            this.inBlockState = this.level().getBlockState(this.blockPosition());
++            this.inBlockState = this.canvas$getBlockState(this.blockPosition()); // Canvas - entities remember their chunk
+         }
+ 
+         return this.inBlockState;
+@@ -7082,6 +7205,7 @@ public abstract class Entity
+         if (this.removalReason != Entity.RemovalReason.UNLOADED_TO_CHUNK) { this.getPassengers().forEach(Entity::stopRiding); } // Paper - rewrite chunk system
+         this.levelCallback.onRemove(reason);
+         this.onRemoval(reason);
++        this.canvas$chunk = null; // Canvas - entities remember their chunk
+         // Paper start - Folia schedulers
+         if (!(this instanceof ServerPlayer) && reason != RemovalReason.CHANGED_DIMENSION && !alreadyRemoved) {
+             // Players need to be special cased, because they are regularly removed from the world
+diff --git a/net/minecraft/world/entity/EntityFluidInteraction.java b/net/minecraft/world/entity/EntityFluidInteraction.java
+index 295fbb352cdecfe883bf5b4a73e59829deff178e..45389828a212eaf429e4af4664ce7fe0d4d3ccde 100644
+--- a/net/minecraft/world/entity/EntityFluidInteraction.java
++++ b/net/minecraft/world/entity/EntityFluidInteraction.java
+@@ -14,10 +14,8 @@ import net.minecraft.tags.TagKey;
+ import net.minecraft.util.Mth;
+ import net.minecraft.world.entity.player.Player;
+ import net.minecraft.world.level.BlockGetter;
+-import net.minecraft.world.level.Level;
+ import net.minecraft.world.level.chunk.ChunkAccess;
+ import net.minecraft.world.level.chunk.LevelChunkSection;
+-import net.minecraft.world.level.chunk.status.ChunkStatus;
+ import net.minecraft.world.level.material.Fluid;
+ import net.minecraft.world.level.material.FluidState;
+ import net.minecraft.world.phys.AABB;
+@@ -28,6 +26,8 @@ public class EntityFluidInteraction {
+     private final List<EntityFluidInteraction.Tracker> fluidTrackers = new ArrayList<>();
+     private final Reference2ObjectMap<TagKey<Fluid>, EntityFluidInteraction.CurrentAccumulator> currentAccumulators = new Reference2ObjectArrayMap<>();
+ 
++    private boolean accumulated; // Canvas - nothing to reset for most entities
++
+     public EntityFluidInteraction(final Set<TagKey<Fluid>> fluidsWithCurrent) {
+         for (TagKey<Fluid> fluid : fluidsWithCurrent) {
+             this.currentAccumulators.put(fluid, new EntityFluidInteraction.CurrentAccumulator());
+@@ -35,8 +35,13 @@ public class EntityFluidInteraction {
+     }
+ 
+     public boolean update(final Entity entity, final boolean ignoreCurrent) {
+-        this.fluidTrackers.removeIf(EntityFluidInteraction.Tracker::reset);
+-        this.currentAccumulators.values().forEach(EntityFluidInteraction.CurrentAccumulator::reset);
++        // Canvas start - nothing to reset for most entities
++        if (!this.fluidTrackers.isEmpty()) this.fluidTrackers.removeIf(EntityFluidInteraction.Tracker::reset);
++        if (this.accumulated) {
++            this.accumulated = false;
++            this.currentAccumulators.values().forEach(EntityFluidInteraction.CurrentAccumulator::reset);
++        }
++        // Canvas end - nothing to reset for most entities
+         AABB box = entity.getFluidInteractionBox();
+         if (box == null) {
+             return false;
+@@ -48,7 +53,7 @@ public class EntityFluidInteraction {
+         int x1 = Mth.ceil(box.maxX) - 1;
+         int y1 = Mth.ceil(box.maxY) - 1;
+         int z1 = Mth.ceil(box.maxZ) - 1;
+-        if (!hasFluidAndLoaded(entity.level(), x0 - 1, y0, z0 - 1, x1 + 1, y1, z1 + 1)) {
++        if (!hasFluidAndLoaded(entity, x0 - 1, y0, z0 - 1, x1 + 1, y1, z1 + 1)) {
+             return false;
+         }
+ 
+@@ -66,7 +71,7 @@ public class EntityFluidInteraction {
+             for (int y = y0; y <= y1; y++) {
+                 for (int z = z0; z <= z1; z++) {
+                     mutablePos.set(x, y, z);
+-                    FluidState fluidState = level.getFluidState(mutablePos);
++                    FluidState fluidState = entity.canvas$getFluidState(mutablePos); // Canvas - entities remember their chunk
+                     if (!fluidState.isEmpty()) {
+                         double fluidBottom = mutablePos.getY();
+                         double fluidTop = fluidBottom + fluidState.getHeight(level, mutablePos);
+@@ -89,6 +94,7 @@ public class EntityFluidInteraction {
+ 
+                             tracker.height = Math.max(fluidTop - entityY, tracker.height);
+                             if (current != null) {
++                                this.accumulated = true; // Canvas - nothing to reset for most entities
+                                 Vec3 flow = fluidState.getFlow(level, mutablePos);
+                                 current.height = Math.max(tracker.height, current.height);
+                                 if (current.height < 0.4) {
+@@ -111,7 +117,7 @@ public class EntityFluidInteraction {
+         return lastFluidType != null;
+     }
+ 
+-    private static boolean hasFluidAndLoaded(final Level level, final int x0, final int y0, final int z0, final int x1, final int y1, final int z1) {
++    private static boolean hasFluidAndLoaded(final Entity entity, final int x0, final int y0, final int z0, final int x1, final int y1, final int z1) {
+         int sectionX0 = SectionPos.blockToSectionCoord(x0);
+         int sectionY0 = SectionPos.blockToSectionCoord(y0);
+         int sectionZ0 = SectionPos.blockToSectionCoord(z0);
+@@ -122,7 +128,7 @@ public class EntityFluidInteraction {
+ 
+         for (int chunkZ = sectionZ0; chunkZ <= sectionZ1; chunkZ++) {
+             for (int chunkX = sectionX0; chunkX <= sectionX1; chunkX++) {
+-                ChunkAccess chunk = level.getChunk(chunkX, chunkZ, ChunkStatus.FULL, false);
++                ChunkAccess chunk = entity.canvas$getChunkIfLoaded(chunkX, chunkZ); // Canvas - entities remember their chunk
+                 if (chunk == null) {
+                     return false;
+                 }
+diff --git a/net/minecraft/world/entity/InsideBlockEffectApplier.java b/net/minecraft/world/entity/InsideBlockEffectApplier.java
+index 30ad9f0bbca61567d6d2636dad19b4a18d36cbb1..ae12867efc18a8c7a7c584d9657f26386b53e7e1 100644
+--- a/net/minecraft/world/entity/InsideBlockEffectApplier.java
++++ b/net/minecraft/world/entity/InsideBlockEffectApplier.java
+@@ -61,11 +61,18 @@ public interface InsideBlockEffectApplier {
+             }
+         }
+ 
++        boolean canvas$onlyExtinguished; // Canvas - skip block traversal if nothing can react; only maintained for canvas.verify.inside
++
+         public void applyAndClear(final Entity entity) {
+             this.flushStep();
+ 
+             List<Consumer<Entity>> effects = this.finalEffects;
+             int size = effects.size();
++            // Canvas start - skip block traversal if nothing can react
++            if (Entity.canvas$VERIFY_INSIDE) {
++                this.canvas$onlyExtinguished = effects.stream().allMatch(effect -> effect instanceof RecordedEffect recorded && recorded.applier() == InsideBlockEffectType.EXTINGUISH.effect());
++            }
++            // Canvas end - skip block traversal if nothing can react
+ 
+             if (size == 0) {
+                 this.lastStep = -1;
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index 76fad565da05f744130b33d4b710cd6d66dd4b0f..5b56ab85efb56e1d2442ccdd34e331518ab0239e 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -449,6 +449,33 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         this.hurtServer(level, this.damageSources().genericKill(), Float.MAX_VALUE);
+     }
+ 
++    // Canvas start - keep plain copies of often read values
++    // no initialisers, see Entity
++    private float canvas$health;
++    private int canvas$arrowCount;
++    private int canvas$stingerCount;
++    private byte canvas$livingFlags;
++    private Optional<BlockPos> canvas$sleepingPos;
++
++    @Override
++    public boolean canvas$mirrorData(final EntityDataAccessor<?> accessor, final Object value) {
++        if (accessor == DATA_HEALTH_ID) {
++            this.canvas$health = (Float)value;
++        } else if (accessor == DATA_ARROW_COUNT_ID) {
++            this.canvas$arrowCount = (Integer)value;
++        } else if (accessor == DATA_STINGER_COUNT_ID) {
++            this.canvas$stingerCount = (Integer)value;
++        } else if (accessor == DATA_LIVING_ENTITY_FLAGS) {
++            this.canvas$livingFlags = (Byte)value;
++        } else if (accessor == SLEEPING_POS_ID) {
++            this.canvas$sleepingPos = (Optional<BlockPos>)value;
++        } else {
++            return super.canvas$mirrorData(accessor, value);
++        }
++        return true;
++    }
++    // Canvas end - keep plain copies of often read values
++
+     @Override
+     protected void defineSynchedData(final SynchedEntityData.Builder entityData) {
+         entityData.define(DATA_LIVING_ENTITY_FLAGS, (byte)0);
+@@ -1546,7 +1573,8 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             return (float) player.getBukkitEntity().getHealth();
+         }
+         // CraftBukkit end
+-        return this.entityData.get(DATA_HEALTH_ID);
++        if (canvas$VERIFY_DATA) this.canvas$verifyData(DATA_HEALTH_ID, this.canvas$health); // Canvas - keep plain copies of often read values
++        return this.canvas$health; // Canvas - keep plain copies of often read values
+     }
+ 
+     // Paper start - Check for NaN
+@@ -2772,7 +2800,8 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     }
+ 
+     public final int getArrowCount() {
+-        return this.entityData.get(DATA_ARROW_COUNT_ID);
++        if (canvas$VERIFY_DATA) this.canvas$verifyData(DATA_ARROW_COUNT_ID, this.canvas$arrowCount); // Canvas - keep plain copies of often read values
++        return this.canvas$arrowCount; // Canvas - keep plain copies of often read values
+     }
+ 
+     public final void setArrowCount(final int count) {
+@@ -2790,7 +2819,8 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     }
+ 
+     public final int getStingerCount() {
+-        return this.entityData.get(DATA_STINGER_COUNT_ID);
++        if (canvas$VERIFY_DATA) this.canvas$verifyData(DATA_STINGER_COUNT_ID, this.canvas$stingerCount); // Canvas - keep plain copies of often read values
++        return this.canvas$stingerCount; // Canvas - keep plain copies of often read values
+     }
+ 
+     public final void setStingerCount(final int count) {
+@@ -3215,7 +3245,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     }
+ 
+     public void travel(final Vec3 input) {
+-        if (this.shouldTravelInFluid(this.level().getFluidState(this.blockPosition()))) {
++        if (this.shouldTravelInFluid(this.canvas$getFluidState(this.blockPosition()))) { // Canvas - entities remember their chunk
+             this.travelInFluid(input);
+         } else if (this.isFallFlying()) {
+             this.travelFallFlying(input);
+@@ -3256,7 +3286,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         BlockPos posBelow = this.getBlockPosBelowThatAffectsMyMovement();
+         float blockFriction = this.onGround()
+             ? computeModifiedFriction(
+-                this.level().getBlockState(posBelow).getBlock().getFriction(), (float)this.getAttributeValue(Attributes.FRICTION_MODIFIER)
++                this.canvas$getBlockState(posBelow).getBlock().getFriction(), (float)this.getAttributeValue(Attributes.FRICTION_MODIFIER) // Canvas - entities remember their chunk
+             )
+             : 1.0F;
+         Vec3 movement = this.handleRelativeFrictionAndCalculateMovement(input, blockFriction);
+@@ -4280,11 +4310,27 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         return this.isCollidable(this.level().paperConfig().collisions.fixClimbingBypassingCrammingRule);
+     }
+ 
++    // Canvas start - entities remember their chunk
++    private boolean canvas$isPositionEntityTicking(final ServerLevel level) {
++        final BlockPos pos = this.blockPosition();
++        final net.minecraft.world.level.chunk.LevelChunk chunk = this.canvas$getChunkIfLoaded(pos.getX() >> 4, pos.getZ() >> 4);
++        final ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder holder = chunk == null ? null : chunk.moonrise$getChunkHolder();
++        if (holder == null) {
++            return level.isPositionEntityTicking(pos);
++        }
++        final boolean ret = holder.isEntityTickingReady();
++        if (canvas$VERIFY_CHUNK && ret != level.isPositionEntityTicking(pos)) {
++            LOGGER.error("VERIFY entitychunk: position {} entity ticking {}", pos, ret);
++        }
++        return ret;
++    }
++    // Canvas end - entities remember their chunk
++
+     @Override
+     public boolean isCollidable(boolean ignoreClimbing) {
+         if (this.canvas$fromSpawner && level().canvasConfig().blocks.spawner.spawnedEntitiesHaveNoCollision) return false; // Canvas - spawner configs
+         // Paper end - Climbing should not bypass cramming gamerule
+-        return (this.isAlwaysTicking() || !(this.level() instanceof ServerLevel level && !level.isPositionEntityTicking(this.blockPosition())))
++        return (this.isAlwaysTicking() || !(this.level() instanceof ServerLevel level && !this.canvas$isPositionEntityTicking(level))) // Canvas - entities remember their chunk
+             && this.isAlive()
+             && !this.isSpectator()
+             && this.collides // Paper - setCollidable API
+@@ -4347,7 +4393,8 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     public abstract HumanoidArm getMainArm();
+ 
+     public boolean isUsingItem() {
+-        return (this.entityData.get(DATA_LIVING_ENTITY_FLAGS) & 1) > 0;
++        if (canvas$VERIFY_DATA) this.canvas$verifyData(DATA_LIVING_ENTITY_FLAGS, this.canvas$livingFlags); // Canvas - keep plain copies of often read values
++        return (this.canvas$livingFlags & 1) > 0; // Canvas - keep plain copies of often read values
+     }
+ 
+     public InteractionHand getUsedItemHand() {
+@@ -4870,7 +4917,8 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     }
+ 
+     public Optional<BlockPos> getSleepingPos() {
+-        return this.entityData.get(SLEEPING_POS_ID);
++        if (canvas$VERIFY_DATA) this.canvas$verifyData(SLEEPING_POS_ID, this.canvas$sleepingPos); // Canvas - keep plain copies of often read values
++        return this.canvas$sleepingPos; // Canvas - keep plain copies of often read values
+     }
+ 
+     public void setSleepingPos(final BlockPos bedPosition) {
+diff --git a/net/minecraft/world/entity/Mob.java b/net/minecraft/world/entity/Mob.java
+index 502563aaf20a196d88d71e6d56dddea80f207d06..fa40d1b4b65d08c0652bca0e39c49ce2d580f4a0 100644
+--- a/net/minecraft/world/entity/Mob.java
++++ b/net/minecraft/world/entity/Mob.java
+@@ -346,6 +346,19 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+         this.gameEvent(GameEvent.EAT);
+     }
+ 
++    // Canvas start - keep plain copies of often read values
++    private byte canvas$mobFlags; // no initialiser, see Entity
++
++    @Override
++    public boolean canvas$mirrorData(final net.minecraft.network.syncher.EntityDataAccessor<?> accessor, final Object value) {
++        if (accessor == DATA_MOB_FLAGS_ID) {
++            this.canvas$mobFlags = (Byte)value;
++            return true;
++        }
++        return super.canvas$mirrorData(accessor, value);
++    }
++    // Canvas end - keep plain copies of often read values
++
+     @Override
+     protected void defineSynchedData(final SynchedEntityData.Builder entityData) {
+         super.defineSynchedData(entityData);
+@@ -1544,15 +1557,15 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+     }
+ 
+     public boolean isNoAi() {
+-        return (this.entityData.get(DATA_MOB_FLAGS_ID) & 1) != 0;
++        return (this.canvas$mobFlags & 1) != 0; // Canvas - keep plain copies of often read values
+     }
+ 
+     public boolean isLeftHanded() {
+-        return (this.entityData.get(DATA_MOB_FLAGS_ID) & 2) != 0;
++        return (this.canvas$mobFlags & 2) != 0; // Canvas - keep plain copies of often read values
+     }
+ 
+     public boolean isAggressive() {
+-        return (this.entityData.get(DATA_MOB_FLAGS_ID) & 4) != 0;
++        return (this.canvas$mobFlags & 4) != 0; // Canvas - keep plain copies of often read values
+     }
+ 
+     public void setBaby(final boolean baby) {
+diff --git a/net/minecraft/world/entity/ai/goal/GoalSelector.java b/net/minecraft/world/entity/ai/goal/GoalSelector.java
+index 6d2d27c2fcd36ccd135a918e67238d9759330419..418eee91393b68b3b3927c3aa1fc22f776edfd02 100644
+--- a/net/minecraft/world/entity/ai/goal/GoalSelector.java
++++ b/net/minecraft/world/entity/ai/goal/GoalSelector.java
+@@ -20,10 +20,276 @@ public class GoalSelector {
+         }
+     };
+     private final Map<Goal.Flag, WrappedGoal> lockedFlags = new EnumMap<>(Goal.Flag.class);
+-    private final Set<WrappedGoal> availableGoals = new ObjectLinkedOpenHashSet<>();
++    private final Set<WrappedGoal> availableGoals = new GoalSet(this); // Canvas - goal selector without walking all goals
+     private static final Goal.Flag[] GOAL_FLAG_VALUES = Goal.Flag.values(); // Paper - remove streams from GoalSelector
+     private final ca.spottedleaf.moonrise.common.set.OptimizedSmallEnumSet<net.minecraft.world.entity.ai.goal.Goal.Flag> goalTypes = new ca.spottedleaf.moonrise.common.set.OptimizedSmallEnumSet<>(Goal.Flag.class); // Paper - remove streams from GoalSelector
+     private int curRate; // Paper - EAR 2
++    // Canvas start - goal selector without walking all goals
++    // The goals of the set as an array in the same order, and a bit for each running goal. The set stays the source: every way to
++    // change it (plugins use the set directly) makes the array invalid. The bits are not used if there are goals which are not plain
++    // WrappedGoals, belong to a second selector or do not fit into the bit set. If the set itself is replaced, the original code runs.
++    private static final boolean VERIFY = Boolean.getBoolean("canvas.verify.goals");
++    private static final WrappedGoal[] NO_GOALS = new WrappedGoal[0];
++    private static final int MAX_TRACKED_GOALS = Long.SIZE;
++    private WrappedGoal[] goals = NO_GOALS;
++    private long runningGoals;
++    private boolean goalsValid;
++    private boolean goalsTracked; // whether runningGoals is maintained
++    private boolean checkGoalCount;
++
++    void canvas$setRunning(final int index, final boolean running) {
++        if (running) {
++            this.runningGoals |= 1L << index;
++        } else {
++            this.runningGoals &= ~(1L << index);
++        }
++    }
++
++    /**
++     * Has to be called before the array or the bit set is used and after every call into a goal.
++     */
++    private boolean goalsChanged() {
++        // elements removed by an iterator of the set are only visible in its size
++        return !this.goalsValid || this.checkGoalCount && this.goals.length != this.availableGoals.size();
++    }
++
++    private void updateGoals() {
++        for (WrappedGoal goal : this.goals) {
++            if (goal.canvas$selector == this) {
++                goal.canvas$selector = null;
++            }
++        }
++        this.runningGoals = 0L;
++        if (!(this.availableGoals instanceof GoalSet goalSet)) {
++            // replaced by a plugin
++            this.goals = NO_GOALS;
++            this.goalsTracked = false;
++            this.goalsValid = false;
++            return;
++        }
++
++        this.goals = goalSet.toGoalArray();
++        this.goalsValid = true;
++        boolean tracked = this.goals.length <= MAX_TRACKED_GOALS;
++        for (WrappedGoal goal : this.goals) {
++            tracked &= goal != null && goal.getClass() == WrappedGoal.class && goal.canvas$selector == null;
++        }
++        this.goalsTracked = tracked;
++        if (!tracked) {
++            return;
++        }
++        for (int i = 0; i < this.goals.length; i++) {
++            WrappedGoal goal = this.goals[i];
++            goal.canvas$selector = this;
++            goal.canvas$index = i;
++            if (goal.isRunning()) {
++                this.runningGoals |= 1L << i;
++            }
++        }
++    }
++
++    private boolean canUseGoalArray() {
++        if (this.goalsChanged() || !(this.availableGoals instanceof GoalSet)) {
++            this.updateGoals();
++        }
++        if (VERIFY && this.goalsValid) {
++            int i = 0;
++            for (WrappedGoal goal : this.availableGoals) {
++                if (i >= this.goals.length || this.goals[i] != goal || goal.isRunning() != this.isRunning(i)) {
++                    com.mojang.logging.LogUtils.getLogger().error("VERIFY goals: goal {} {} does not match", i, goal.getGoal());
++                }
++                i++;
++            }
++            if (i != this.goals.length) {
++                com.mojang.logging.LogUtils.getLogger().error("VERIFY goals: {} goals, array has {}", i, this.goals.length);
++            }
++        }
++        return this.goalsValid;
++    }
++
++    private boolean isRunning(final int index) {
++        return this.goalsTracked ? (this.runningGoals & 1L << index) != 0L : this.goals[index].isRunning();
++    }
++
++    /**
++     * @return the index of the first running goal from the given index on, or -1
++     */
++    private int nextRunning(int index) {
++        if (this.goalsTracked) {
++            long running = index < MAX_TRACKED_GOALS ? this.runningGoals & -1L << index : 0L;
++            return running == 0L ? -1 : Long.numberOfTrailingZeros(running);
++        }
++        for (; index < this.goals.length; index++) {
++            if (this.goals[index].isRunning()) {
++                return index;
++            }
++        }
++        return -1;
++    }
++
++    /**
++     * The goal at the index changed the set: finds the goal which an iterator of the set would return next.
++     */
++    private int nextIndexAfterChange(final WrappedGoal[] oldGoals, final int index) {
++        this.updateGoals();
++        for (int i = index + 1; i < oldGoals.length; i++) {
++            for (int k = 0; k < this.goals.length; k++) {
++                if (this.goals[k] == oldGoals[i]) {
++                    return k;
++                }
++            }
++        }
++        return Integer.MAX_VALUE;
++    }
++
++    private void tickGoals() {
++        for (int i = 0; (i = this.nextRunning(i)) >= 0;) {
++            final WrappedGoal[] goals = this.goals;
++            final WrappedGoal goal = goals[i];
++            if (goalContainsAnyFlags(goal, this.goalTypes) || !goal.canContinueToUse()) {
++                goal.stop();
++            }
++            i = this.goalsChanged() ? this.nextIndexAfterChange(goals, i) : i + 1;
++        }
++
++        if (!this.lockedFlags.isEmpty()) {
++            for (Goal.Flag flag : GOAL_FLAG_VALUES) {
++                WrappedGoal locking = this.lockedFlags.get(flag);
++                if (locking != null && !locking.isRunning()) {
++                    this.lockedFlags.remove(flag);
++                }
++            }
++        }
++
++        for (int i = 0; i < this.goals.length;) {
++            if (this.isRunning(i)) {
++                i++;
++                continue;
++            }
++            final WrappedGoal[] goals = this.goals;
++            final WrappedGoal goal = goals[i];
++            if ((this.goalTypes.getBackingSet() == 0L || !goalContainsAnyFlags(goal, this.goalTypes))
++                // without locked flags only NO_GOAL would be asked
++                && (this.lockedFlags.isEmpty() && goal.getPriority() != Integer.MAX_VALUE || goalCanBeReplacedForAllFlags(goal, this.lockedFlags))
++                && goal.canUse()) {
++                this.startGoal(goal);
++            }
++            i = this.goalsChanged() ? this.nextIndexAfterChange(goals, i) : i + 1;
++        }
++    }
++
++    private void startGoal(final WrappedGoal goal) {
++        long flagIterator = goal.getFlags().getBackingSet();
++        int wrappedGoalSize = goal.getFlags().size();
++        for (int i = 0; i < wrappedGoalSize; ++i) {
++            final Goal.Flag flag = GOAL_FLAG_VALUES[Long.numberOfTrailingZeros(flagIterator)];
++            flagIterator ^= ca.spottedleaf.common.util.IntegerUtil.getTrailingBit(flagIterator);
++            WrappedGoal currentGoal = this.lockedFlags.getOrDefault(flag, NO_GOAL);
++            currentGoal.stop();
++            this.lockedFlags.put(flag, goal);
++        }
++
++        goal.start();
++    }
++
++    /**
++     * Reports every change to the selector. Only {@link java.util.Iterator#remove} is not seen, so the size is compared
++     * from the first time on that an iterator was handed out.
++     */
++    private static final class GoalSet extends ObjectLinkedOpenHashSet<WrappedGoal> {
++        private final transient GoalSelector selector;
++
++        private GoalSet(final GoalSelector selector) {
++            this.selector = selector;
++        }
++
++        private void changed() {
++            if (this.selector != null) {
++                this.selector.goalsValid = false;
++            }
++        }
++
++        private WrappedGoal[] toGoalArray() {
++            WrappedGoal[] ret = new WrappedGoal[this.size()];
++            it.unimi.dsi.fastutil.objects.ObjectListIterator<WrappedGoal> iterator = super.iterator();
++            for (int i = 0; i < ret.length; i++) {
++                ret[i] = iterator.next();
++            }
++            return ret;
++        }
++
++        @Override
++        public boolean add(final WrappedGoal goal) {
++            this.changed();
++            return super.add(goal);
++        }
++
++        @Override
++        public boolean addAll(final java.util.Collection<? extends WrappedGoal> goals) {
++            this.changed();
++            return super.addAll(goals);
++        }
++
++        @Override
++        public WrappedGoal addOrGet(final WrappedGoal goal) {
++            this.changed();
++            return super.addOrGet(goal);
++        }
++
++        @Override
++        public boolean addAndMoveToFirst(final WrappedGoal goal) {
++            this.changed();
++            return super.addAndMoveToFirst(goal);
++        }
++
++        @Override
++        public boolean addAndMoveToLast(final WrappedGoal goal) {
++            this.changed();
++            return super.addAndMoveToLast(goal);
++        }
++
++        @Override
++        public boolean remove(final Object goal) {
++            this.changed();
++            return super.remove(goal);
++        }
++
++        @Override
++        public WrappedGoal removeFirst() {
++            this.changed();
++            return super.removeFirst();
++        }
++
++        @Override
++        public WrappedGoal removeLast() {
++            this.changed();
++            return super.removeLast();
++        }
++
++        @Override
++        public void clear() {
++            this.changed();
++            super.clear();
++        }
++
++        @Override
++        public it.unimi.dsi.fastutil.objects.ObjectListIterator<WrappedGoal> iterator() {
++            if (this.selector != null) this.selector.checkGoalCount = true;
++            return super.iterator();
++        }
++
++        @Override
++        public it.unimi.dsi.fastutil.objects.ObjectListIterator<WrappedGoal> iterator(final WrappedGoal from) {
++            if (this.selector != null) this.selector.checkGoalCount = true;
++            return super.iterator(from);
++        }
++
++        @Override
++        public GoalSet clone() {
++            return (GoalSet)super.clone();
++        }
++    }
++    // Canvas end - goal selector without walking all goals
+ 
+     public void addGoal(final int prio, final Goal goal) {
+         this.availableGoals.add(new WrappedGoal(prio, goal));
+@@ -80,6 +346,13 @@ public class GoalSelector {
+     }
+ 
+     public void tick() {
++        // Canvas start - goal selector without walking all goals
++        if (this.canUseGoalArray()) {
++            this.tickGoals();
++            this.tickRunningGoals(true);
++            return;
++        }
++        // Canvas end - goal selector without walking all goals
+         for (WrappedGoal goal : this.availableGoals) {
+             if (goal.isRunning() && (goalContainsAnyFlags(goal, this.goalTypes) || !goal.canContinueToUse())) { // Paper - Perf: optimize goal types by removing streams
+                 goal.stop();
+@@ -110,6 +383,19 @@ public class GoalSelector {
+     }
+ 
+     public void tickRunningGoals(final boolean forceTickAllRunningGoals) {
++        // Canvas start - goal selector without walking all goals
++        if (this.canUseGoalArray()) {
++            for (int i = 0; (i = this.nextRunning(i)) >= 0;) {
++                final WrappedGoal[] goals = this.goals;
++                final WrappedGoal goal = goals[i];
++                if (forceTickAllRunningGoals || goal.requiresUpdateEveryTick()) {
++                    goal.tick();
++                }
++                i = this.goalsChanged() ? this.nextIndexAfterChange(goals, i) : i + 1;
++            }
++            return;
++        }
++        // Canvas end - goal selector without walking all goals
+         for (WrappedGoal goal : this.availableGoals) {
+             if (goal.isRunning() && (forceTickAllRunningGoals || goal.requiresUpdateEveryTick())) {
+                 goal.tick();
+diff --git a/net/minecraft/world/entity/ai/goal/MoveToBlockGoal.java b/net/minecraft/world/entity/ai/goal/MoveToBlockGoal.java
+index ff831db0cb16f130ad702677f6805051debeb0a8..2364fdfa5e84331bab42206fdf29e5fd5eaff56a 100644
+--- a/net/minecraft/world/entity/ai/goal/MoveToBlockGoal.java
++++ b/net/minecraft/world/entity/ai/goal/MoveToBlockGoal.java
+@@ -108,6 +108,16 @@ public abstract class MoveToBlockGoal extends Goal {
+         return this.reachedTarget;
+     }
+ 
++    // Canvas start - do not search every block if the area can not have the block
++    final int canvas$searchRange() {
++        return this.searchRange;
++    }
++
++    final int canvas$verticalSearchRange() {
++        return this.verticalSearchRange;
++    }
++    // Canvas end - do not search every block if the area can not have the block
++
+     protected boolean findNearestBlock() {
+         int horizontalSearch = this.searchRange;
+         int verticalSearch = this.verticalSearchRange;
+diff --git a/net/minecraft/world/entity/ai/goal/RemoveBlockGoal.java b/net/minecraft/world/entity/ai/goal/RemoveBlockGoal.java
+index 7f93335c30da56c913e1fbae4b8b82f3c7e051e9..5819944f86ab6edcc2bdb4b711d59f386963bbcb 100644
+--- a/net/minecraft/world/entity/ai/goal/RemoveBlockGoal.java
++++ b/net/minecraft/world/entity/ai/goal/RemoveBlockGoal.java
+@@ -48,6 +48,63 @@ public class RemoveBlockGoal extends MoveToBlockGoal {
+         }
+     }
+ 
++    // Canvas start - do not search every block if the area can not have the block
++    private static final boolean VERIFY = Boolean.getBoolean("canvas.verify.removeblock");
++    private static final ClassValue<Boolean> OWN_TARGET = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(final Class<?> type) {
++            for (Class<?> current = type; current != RemoveBlockGoal.class; current = current.getSuperclass()) {
++                try {
++                    current.getDeclaredMethod("isValidTarget", LevelReader.class, BlockPos.class);
++                    return Boolean.TRUE;
++                } catch (final NoSuchMethodException ignored) {
++                    // look at the parent
++                }
++            }
++            return Boolean.FALSE;
++        }
++    };
++
++    @Override
++    protected boolean findNearestBlock() {
++        if (!OWN_TARGET.get(this.getClass()) && !this.canvas$canHaveBlock()) {
++            if (VERIFY && super.findNearestBlock()) {
++                com.mojang.logging.LogUtils.getLogger().error("VERIFY removeblock: {} found at {}", this.blockToRemove, this.blockPos);
++            }
++            return false;
++        }
++        return super.findNearestBlock();
++    }
++
++    /**
++     * Whether the palette of any section in the searched box has the block. A search without a result has no side effects.
++     * An entry can be null while another region adds one to its palette, then the blocks are searched.
++     */
++    private boolean canvas$canHaveBlock() {
++        final BlockPos center = this.mob.blockPosition();
++        final int horizontal = this.canvas$searchRange();
++        // the search tests y - 1 for y between -vertical and +vertical, or the start if that is outside
++        final int vertical = Math.max(this.canvas$verticalSearchRange(), Math.abs(this.verticalSearchStart)) + 1;
++        for (int chunkZ = (center.getZ() - horizontal) >> 4; chunkZ <= (center.getZ() + horizontal) >> 4; chunkZ++) {
++            for (int chunkX = (center.getX() - horizontal) >> 4; chunkX <= (center.getX() + horizontal) >> 4; chunkX++) {
++                final ChunkAccess chunk = this.mob.canvas$getChunkIfLoaded(chunkX, chunkZ);
++                if (chunk == null) {
++                    continue;
++                }
++                final net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
++                for (int sectionY = (center.getY() - vertical) >> 4; sectionY <= (center.getY() + vertical) >> 4; sectionY++) {
++                    final int index = chunk.getSectionIndexFromSectionY(sectionY);
++                    if (index >= 0 && index < sections.length && !sections[index].hasOnlyAir()
++                        && sections[index].maybeHas(state -> state == null || state.is(this.blockToRemove))) {
++                        return true;
++                    }
++                }
++            }
++        }
++        return false;
++    }
++    // Canvas end - do not search every block if the area can not have the block
++
+     @Override
+     public void stop() {
+         super.stop();
+diff --git a/net/minecraft/world/entity/ai/goal/WrappedGoal.java b/net/minecraft/world/entity/ai/goal/WrappedGoal.java
+index 0203405b8abefa82cf9cafd9bc0ab2a3ee866240..00191f118c664ba2221adbd83e5e0edfd987b813 100644
+--- a/net/minecraft/world/entity/ai/goal/WrappedGoal.java
++++ b/net/minecraft/world/entity/ai/goal/WrappedGoal.java
+@@ -7,6 +7,10 @@ public class WrappedGoal extends Goal {
+     private final Goal goal;
+     private final int priority;
+     private boolean isRunning;
++    // Canvas start - goal selector without walking all goals
++    @Nullable GoalSelector canvas$selector; // the selector which keeps the running state of this goal in its bit set
++    int canvas$index;
++    // Canvas end - goal selector without walking all goals
+ 
+     public WrappedGoal(final int priority, final Goal goal) {
+         this.priority = priority;
+@@ -36,6 +40,7 @@ public class WrappedGoal extends Goal {
+     public void start() {
+         if (!this.isRunning) {
+             this.isRunning = true;
++            if (this.canvas$selector != null) this.canvas$selector.canvas$setRunning(this.canvas$index, true); // Canvas - goal selector without walking all goals
+             this.goal.start();
+         }
+     }
+@@ -44,6 +49,7 @@ public class WrappedGoal extends Goal {
+     public void stop() {
+         if (this.isRunning) {
+             this.isRunning = false;
++            if (this.canvas$selector != null) this.canvas$selector.canvas$setRunning(this.canvas$index, false); // Canvas - goal selector without walking all goals
+             this.goal.stop();
+         }
+     }
+diff --git a/net/minecraft/world/entity/ai/sensing/Sensing.java b/net/minecraft/world/entity/ai/sensing/Sensing.java
+index af23774ee3cd0d082efa8af2c85dcd1817977724..eb3f97bd3b4978954ac6959bef5a07404b7847b9 100644
+--- a/net/minecraft/world/entity/ai/sensing/Sensing.java
++++ b/net/minecraft/world/entity/ai/sensing/Sensing.java
+@@ -10,11 +10,17 @@ public class Sensing {
+     private final IntSet seen = new IntOpenHashSet(2); // Canvas - reduce memory per entity
+     private final IntSet unseen = new IntOpenHashSet(2); // Canvas - reduce memory per entity
+ 
++    private boolean canvas$used; // Canvas - nothing to clear for most mobs
++
+     public Sensing(final Mob mob) {
+         this.mob = mob;
+     }
+ 
+     public void tick() {
++        // Canvas start - nothing to clear for most mobs
++        if (!this.canvas$used) return;
++        this.canvas$used = false;
++        // Canvas end - nothing to clear for most mobs
+         this.seen.clear();
+         this.unseen.clear();
+     }
+@@ -30,6 +36,7 @@ public class Sensing {
+         }
+ 
+         boolean hasLineOfSight = this.mob.hasLineOfSight(target);
++        this.canvas$used = true; // Canvas - nothing to clear for most mobs
+         if (hasLineOfSight) {
+             this.seen.add(targetId);
+         } else {
+diff --git a/net/minecraft/world/entity/ai/village/poi/PoiManager.java b/net/minecraft/world/entity/ai/village/poi/PoiManager.java
+index 24a2995c1d66694a12700624b3447b22ae336a4d..4a77920087864706e6e0eac3021bc6a67b961fbe 100644
+--- a/net/minecraft/world/entity/ai/village/poi/PoiManager.java
++++ b/net/minecraft/world/entity/ai/village/poi/PoiManager.java
+@@ -84,6 +84,16 @@ public class PoiManager extends SectionStorage<PoiSection, PoiSection.Packed> im
+         return ret == null ? Optional.empty() : ret.getSectionForVanilla(chunkY);
+     }
+ 
++    // Canvas start - faster poi search
++    /**
++     * One column of sections for a search, the poi chunk is looked up like in {@link #getOrLoad(long)}.
++     */
++    public ca.spottedleaf.moonrise.patches.chunk_system.level.poi.@org.jspecify.annotations.Nullable PoiChunk canvas$getPoiChunkIfLoaded(final int chunkX, final int chunkZ) {
++        ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.world, chunkX, chunkZ, "Accessing poi chunk off-main");
++        return ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)this.world).moonrise$getChunkTaskScheduler().chunkHolderManager.getPoiChunkIfLoaded(chunkX, chunkZ, true);
++    }
++    // Canvas end - faster poi search
++
+     @Override
+     public Optional<PoiSection> getOrLoad(final long pos) {
+         final int chunkX = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkSectionX(pos);
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index 0fcb44bf937e353c6fda87203dab5054f841c88a..29ac38cd5dd8d1f5b3587c4ed1b0a865ace276b7 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -754,7 +754,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+ 
+         for (int currChunkZ = minChunkZ; currChunkZ <= maxChunkZ; ++currChunkZ) {
+             for (int currChunkX = minChunkX; currChunkX <= maxChunkX; ++currChunkX) {
+-                final ChunkAccess chunk = chunkSource.getChunk(currChunkX, currChunkZ, ChunkStatus.FULL, false);
++                final ChunkAccess chunk = entity.level() == this ? entity.canvas$getChunkIfLoaded(currChunkX, currChunkZ) : chunkSource.getChunk(currChunkX, currChunkZ, ChunkStatus.FULL, false); // Canvas - entities remember their chunk
+ 
+                 if (chunk == null) {
+                     continue;
+diff --git a/net/minecraft/world/level/block/LiquidBlock.java b/net/minecraft/world/level/block/LiquidBlock.java
+index 68f70d191418a3c0cde55d419aef38c0df27ee69..03776d85eb4c3d300a5bc41b22c819f7042bdc8b 100644
+--- a/net/minecraft/world/level/block/LiquidBlock.java
++++ b/net/minecraft/world/level/block/LiquidBlock.java
+@@ -63,6 +63,16 @@ public class LiquidBlock extends Block implements BucketPickup {
+         if (context.alwaysCollideWithFluid()) {
+             return Shapes.block();
+         } else {
++            // Canvas start - no collision context for plain liquids
++            // only entities with an own shape (striders) can stand on a liquid, for all others the result is the empty shape anyway
++            if (state.getValue(LEVEL) != 0) {
++                return Shapes.empty();
++            }
++            if (context instanceof EntityCollisionContext entityCollisionContext
++                && (!(entityCollisionContext.getEntity() instanceof LivingEntity mob) || mob.getLiquidCollisionShape() == Shapes.empty())) {
++                return Shapes.empty();
++            }
++            // Canvas end - no collision context for plain liquids
+             return state.getValue(LEVEL) != 0
+                 ? Shapes.empty()
+                 : this.ifMobIsColliding(context)
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 73feb37cbc1bf03f15d1a7dbfbb452931c2ec52e..491e3e30129e3b9cd2485fcb232ed26f6c95dc36 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -92,6 +92,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+     private final Map<BlockPos, LevelChunk.RebindableTickingBlockEntityWrapper> tickersInLevel = new io.canvasmc.canvas.util.LazyOpenHashMap<>(); // Canvas - optimized collection // Canvas - reduce chunk memory
+     private boolean loaded;
+     private final ServerLevel level; // CraftBukkit - type
++    public volatile boolean canvas$isFullChunk; // Canvas - entities remember their chunk; true while ServerChunkCache#fullChunks has this chunk
+     private @Nullable Supplier<FullChunkStatus> fullStatus;
+     private LevelChunk.@Nullable PostLoadProcessor postLoad;
+     private final Int2ObjectMap<GameEventListenerRegistry> gameEventListenerRegistrySections;
