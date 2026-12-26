@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:01 +0100
+Subject: [PATCH] Reduce repeated lookups and allocations for crowds
+
+- Give native memory of the startup back to the system
+- Let netty use its fast buffers on Java 25
+- Look at the waypoints of crowds without touching the connections
+- Write long arrays at once
+- Find the sent chunks of crowds faster
+- Do not repeat lookups for every natural spawn attempt
+- Do not allocate iterators for the empty collections of entities
+- Do not count mobs when none can spawn and do not convert text twice
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/main/java/io/papermc/paper/adventure/AdventureComponent.java b/src/main/java/io/papermc/paper/adventure/AdventureComponent.java
+index c9d787f4e66f152b557229fdb1d9a3ac83a7d71f..c1edb56a619fe36face63a59e10815aa10bd4e29 100644
+--- a/src/main/java/io/papermc/paper/adventure/AdventureComponent.java
++++ b/src/main/java/io/papermc/paper/adventure/AdventureComponent.java
+@@ -57,6 +57,14 @@ public final class AdventureComponent implements net.minecraft.network.chat.Comp
+         return this.deepConverted().getSiblings();
+     }
+ 
++    // Canvas start - do not convert a component only to see if it is plain text
++    // called for every component that is sent, right before the adventure component itself is encoded
++    @Override
++    public @Nullable String tryCollapseToString() {
++        return AdventureCodecs.tryCollapseToString(this.adventure);
++    }
++    // Canvas end - do not convert a component only to see if it is plain text
++
+     @Override
+     public MutableComponent plainCopy() {
+         return this.deepConverted().plainCopy();
+diff --git a/src/main/java/org/bukkit/craftbukkit/Main.java b/src/main/java/org/bukkit/craftbukkit/Main.java
+index eb0ac87536692ea1215bdbb4646cfa6589e6fb10..65c378551b71c33d5973b5e9daf6cd5dcc4de3a4 100644
+--- a/src/main/java/org/bukkit/craftbukkit/Main.java
++++ b/src/main/java/org/bukkit/craftbukkit/Main.java
+@@ -27,6 +27,13 @@ public class Main {
+         if (System.getProperty("joml.nounsafe") == null) {
+             System.setProperty("joml.nounsafe", "true");
+         }
++        // Canvas start - let netty use its fast buffers on Java 25
++        // Netty stops using sun.misc.Unsafe by default on Java 25. It still works there, the JVM only prints one warning at the first use
++        // (--sun-misc-unsafe-memory-access=allow avoids that). Without it, every pooled buffer needs an additional ByteBuffer object.
++        if (System.getProperty("io.netty.noUnsafe") == null && Runtime.version().feature() == 25) {
++            System.setProperty("io.netty.noUnsafe", "false");
++        }
++        // Canvas end - let netty use its fast buffers on Java 25
+ 
+         OptionParser parser = new OptionParser() {
+             {

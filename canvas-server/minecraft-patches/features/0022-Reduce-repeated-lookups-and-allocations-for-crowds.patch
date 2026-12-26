@@ -1,0 +1,595 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:01 +0100
+Subject: [PATCH] Reduce repeated lookups and allocations for crowds
+
+- Give native memory of the startup back to the system
+- Let netty use its fast buffers on Java 25
+- Look at the waypoints of crowds without touching the connections
+- Write long arrays at once
+- Find the sent chunks of crowds faster
+- Do not repeat lookups for every natural spawn attempt
+- Do not allocate iterators for the empty collections of entities
+- Do not count mobs when none can spawn and do not convert text twice
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index fad788a6541a7e9edd42f699d2968897d446a353..58f3102eb965edf116eb2e0a4425dac361405357 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -345,6 +345,41 @@ public final class RegionizedPlayerChunkLoader {
+ 
+         private final ArrayDeque<ChunkHolderManager.TicketOperation<?, ?>> delayedTicketOps = new ArrayDeque<>();
+         private final LongOpenHashSet sentChunks = new LongOpenHashSet();
++        // Canvas start - find the sent chunks of crowds faster
++        // Some chunks which are known to be in sentChunks. The tracker asks for every pair of entity and player in every tick, and all entities
++        // of a crowd are in a few chunks. The hash tables of many players do not fit into the cpu caches, these do.
++        private static final long NO_CHUNK = CoordinateUtils.getChunkKey(Integer.MIN_VALUE, Integer.MIN_VALUE);
++        private final long[] canvas$knownSent = new long[4 * 4];
++
++        {
++            java.util.Arrays.fill(this.canvas$knownSent, NO_CHUNK);
++        }
++
++        /**
++         * Only for the thread that ticks the player.
++         */
++        public boolean canvas$isChunkSent(final int chunkX, final int chunkZ) {
++            final long chunk = CoordinateUtils.getChunkKey(chunkX, chunkZ);
++            final int index = (chunkX & 3) | ((chunkZ & 3) << 2);
++            if (this.canvas$knownSent[index] == chunk) {
++                return true;
++            }
++            if (!this.sentChunks.contains(chunk)) {
++                return false;
++            }
++            this.canvas$knownSent[index] = chunk;
++            return true;
++        }
++
++        private boolean canvas$removeSent(final int chunkX, final int chunkZ) {
++            final long chunk = CoordinateUtils.getChunkKey(chunkX, chunkZ);
++            final int index = (chunkX & 3) | ((chunkZ & 3) << 2);
++            if (this.canvas$knownSent[index] == chunk) {
++                this.canvas$knownSent[index] = NO_CHUNK;
++            }
++            return this.sentChunks.remove(chunk);
++        }
++        // Canvas end - find the sent chunks of crowds faster
+ 
+         private static final byte CHUNK_TICKET_STAGE_NONE           = 0;
+         private static final byte CHUNK_TICKET_STAGE_LOADING        = 1;
+@@ -446,7 +481,7 @@ public final class RegionizedPlayerChunkLoader {
+         }
+ 
+         private void sendUnloadChunk(final int chunkX, final int chunkZ) {
+-            if (!this.sentChunks.remove(CoordinateUtils.getChunkKey(chunkX, chunkZ))) {
++            if (!this.canvas$removeSent(chunkX, chunkZ)) { // Canvas - find the sent chunks of crowds faster
+                 return;
+             }
+             this.sendUnloadChunkRaw(chunkX, chunkZ);
+@@ -1011,7 +1046,7 @@ public final class RegionizedPlayerChunkLoader {
+                 // the dist <= view check
+                 final boolean sendChunk = (squareDistance <= (sendViewDistance + 1))
+                     && wantChunkLoaded(currentChunkX, currentChunkZ, chunkX, chunkZ, sendViewDistance);
+-                final boolean sentChunk = sendChunk ? this.sentChunks.contains(chunk) : this.sentChunks.remove(chunk);
++                final boolean sentChunk = sendChunk ? this.sentChunks.contains(chunk) : this.canvas$removeSent(chunkX, chunkZ); // Canvas - find the sent chunks of crowds faster
+ 
+                 if (!sendChunk && sentChunk) {
+                     // have sent the chunk, but don't want it anymore
+diff --git a/io/canvasmc/canvas/threadedregions/world/waypoints/PlayerWaypoints.java b/io/canvasmc/canvas/threadedregions/world/waypoints/PlayerWaypoints.java
+index 97238e575bfd23faa6e06f72a55b131a66142838..5f80a69386ed484e60408bda71060272e3191fa8 100644
+--- a/io/canvasmc/canvas/threadedregions/world/waypoints/PlayerWaypoints.java
++++ b/io/canvasmc/canvas/threadedregions/world/waypoints/PlayerWaypoints.java
+@@ -34,6 +34,8 @@ public final class PlayerWaypoints {
+     private static final double RIDING_DISTANCE = 2.0;
+     private static final double SQRT_OF_TWO = 1.4142135623730951;
+ 
++    private static final int NO_BLOCK = -1;
++
+     private static final RegionizedWaypointManager.@Nullable Transmitter[] NO_TRANSMITTERS = new RegionizedWaypointManager.Transmitter[0];
+ 
+     private final ServerPlayer player;
+@@ -54,6 +56,11 @@ public final class PlayerWaypoints {
+      * x, y, z of the transmitter relative to the player and the square of the allowed movement
+      */
+     private float[] slack = new float[0];
++    /**
++     * Of a block connection: x, y, z of the position the client was sent last, and the index the player had in the players
++     * tracking the transmitter when this was looked at last. The index is {@link #NO_BLOCK} for everything else.
++     */
++    private int[] sent = new int[0];
+     private boolean[] remake = new boolean[0];
+     private @Nullable Vec3 position;
+     private int ticks;
+@@ -156,6 +163,7 @@ public final class PlayerWaypoints {
+             if (periodic && this.connections[i] instanceof WaypointTransmitter.EntityBlockConnection connection) {
+                 connection.canvas$settle(source.blockPosition());
+             }
++            this.rememberSent(i);
+         }
+     }
+ 
+@@ -163,12 +171,45 @@ public final class PlayerWaypoints {
+      * Whether the transmitter left the block it was seen in, but the client does not need to know.
+      */
+     private boolean isCurrent(final int index, final LivingEntity source) {
++        final int[] sent = this.sent;
++        final int base = index << 2;
++        final int expected = sent[base + 3];
++        if (expected == NO_BLOCK) {
++            return false;
++        }
++
++        // Same as canvas$isCurrent of the connection, without touching the connection: in a crowd this is asked for nearly every pair
++        // several times per second.
+         final BlockPos block = source.blockPosition();
+-        if (this.connections[index] instanceof WaypointTransmitter.EntityBlockConnection connection && connection.canvas$isCurrent(block)) {
+-            this.seen[index] = block;
+-            return true;
++        final int distance = Math.abs(block.getX() - sent[base]) + Math.abs(block.getY() - sent[base + 1]) + Math.abs(block.getZ() - sent[base + 2]);
++        if (distance != 0) {
++            if (distance > WaypointTransmitter.EntityBlockConnection.TRACKED_DISTANCE) {
++                return false;
++            }
++            final int found = WaypointTransmitter.EntityBlockConnection.canvas$indexInTracking(source, this.player, expected);
++            if (found < 0) {
++                return false;
++            }
++            sent[base + 3] = found;
++        }
++        this.seen[index] = block;
++        return true;
++    }
++
++    private void rememberSent(final int index) {
++        final int[] sent = this.sent;
++        final int base = index << 2;
++        if (this.connections[index] instanceof WaypointTransmitter.EntityBlockConnection connection) {
++            final BlockPos position = connection.canvas$lastPosition();
++            sent[base] = position.getX();
++            sent[base + 1] = position.getY();
++            sent[base + 2] = position.getZ();
++            if (sent[base + 3] == NO_BLOCK) {
++                sent[base + 3] = 0;
++            }
++        } else {
++            sent[base + 3] = NO_BLOCK;
+         }
+-        return false;
+     }
+ 
+     /**
+@@ -210,6 +251,7 @@ public final class PlayerWaypoints {
+             this.connections = Arrays.copyOf(this.connections, size);
+             this.seen = Arrays.copyOf(this.seen, size);
+             this.slack = Arrays.copyOf(this.slack, size << 2);
++            this.sent = Arrays.copyOf(this.sent, size << 2);
+             this.remake = Arrays.copyOf(this.remake, size);
+         }
+         for (int i = 0; i < length; ++i) {
+diff --git a/net/minecraft/network/FriendlyByteBuf.java b/net/minecraft/network/FriendlyByteBuf.java
+index 4f2bd2e89f683bbc148e49cc8262c9b1f4544031..fdd3fe733f47dfb42c97f1bdad18d62717aa26e5 100644
+--- a/net/minecraft/network/FriendlyByteBuf.java
++++ b/net/minecraft/network/FriendlyByteBuf.java
+@@ -267,6 +267,16 @@ public class FriendlyByteBuf extends ByteBuf {
+     }
+ 
+     public static void writeFixedSizeLongArray(final ByteBuf output, final long[] longs) {
++        // Canvas start - write long arrays at once
++        if (longs.length >= 16 && output.hasArray()) {
++            final int length = longs.length * Long.BYTES;
++            output.ensureWritable(length);
++            final int index = output.writerIndex();
++            java.nio.ByteBuffer.wrap(output.array(), output.arrayOffset() + index, length).asLongBuffer().put(longs);
++            output.writerIndex(index + length);
++            return;
++        }
++        // Canvas end - write long arrays at once
+         for (long l : longs) {
+             output.writeLong(l);
+         }
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index bf944d915d82c9749a4080da7867538196af4ca5..00c234ffac668ba1c7cd319ad254bc321b968cd0 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1322,6 +1322,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 io.papermc.paper.threadedregions.RegionizedServer.getInstance().init(); // Folia - region threading - only after loading worlds
+                 final long actualDoneTimeMs = System.currentTimeMillis() - org.bukkit.craftbukkit.Main.BOOT_TIME.toEpochMilli(); // Paper - Improve startup message
+                 LOGGER.info("Done ({})! For help, type \"help\"", String.format(java.util.Locale.ROOT, "%.3fs", actualDoneTimeMs / 1000.00D)); // Paper - Improve startup message
++                io.canvasmc.canvas.util.NativeMemoryTrimmer.schedule(); // Canvas - give native memory of the startup back
+                 return; // Canvas - region threading
+             }
+             // Folia end - region threading
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index a0f17e7d7eab773aeed4e9d5a5659f0c989a1823..def6a28d9d257bc0133a35d708256990fcd44044 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1352,7 +1352,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                             final double dy = player.getY() - entityY;
+                             visible = (rangeY == -1 || dy * dy <= rangeY * rangeY)
+                                 && entity.broadcastToPlayer(player)
+-                                && ChunkMap.this.isChunkTracked(player, chunkX, chunkZ)
++                                && canvas$isChunkSent(player, chunkX, chunkZ)
+                                 && player.getBukkitEntity().canSeeChunkMapUpdatePlayer(bukkitEntity);
+                         }
+                     }
+@@ -1368,6 +1368,12 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                 }
+             }
+         }
++
++        // isChunkTracked for players of the current region
++        private static boolean canvas$isChunkSent(final ServerPlayer player, final int chunkX, final int chunkZ) {
++            final ca.spottedleaf.moonrise.patches.chunk_system.player.RegionizedPlayerChunkLoader.PlayerChunkLoaderData loader = ((ca.spottedleaf.moonrise.patches.chunk_system.player.ChunkSystemServerPlayer)player).moonrise$getChunkLoader();
++            return loader != null && loader.canvas$isChunkSent(chunkX, chunkZ);
++        }
+         // Canvas end - only run the full update for players whose visibility changed
+ 
+         @Override
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index aabef198c70d7e6c732de899bc11ed0f7007a6d5..0484485b92fee84ffd31b447911dbd9fcd9d00d9 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -534,6 +534,11 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+         int chunkCount = this.distanceManager.getNaturalSpawnChunkCount();
+         // Paper start - Optional per player mob spawns
+         NaturalSpawner.SpawnState spawnCookie;
++        // Canvas start - do not count mobs when nothing can spawn
++        if (!(this.spawnFriendlies || this.spawnEnemies) || !this.level.getGameRules().get(GameRules.SPAWN_MOBS) || regionizedWorldData.getLocalPlayers().isEmpty()) {
++            spawnCookie = null; // same condition as below
++        } else
++        // Canvas end - do not count mobs when nothing can spawn
+         if ((this.spawnFriendlies || this.spawnEnemies) && this.level.paperConfig().entities.spawning.perPlayerMobSpawns) { // don't count mobs when animals and monsters are disabled
+             // re-set mob counts
+             for (ServerPlayer player : regionizedWorldData.getLocalPlayers()) { // Folia & Canvas - region threading
+diff --git a/net/minecraft/world/entity/EntityEquipment.java b/net/minecraft/world/entity/EntityEquipment.java
+index 1aa888376784dfc9ddd9c4e2493031ff2a564b59..6720f05635a0339a9d25443a8e47ec1340419bbd 100644
+--- a/net/minecraft/world/entity/EntityEquipment.java
++++ b/net/minecraft/world/entity/EntityEquipment.java
+@@ -47,6 +47,7 @@ public class EntityEquipment {
+     }
+ 
+     public void tick(final Entity owner) {
++        if (this.items.isEmpty()) return; // Canvas - nothing to iterate over for most entities
+         for (Entry<EquipmentSlot, ItemStack> entry : this.items.entrySet()) {
+             ItemStack item = entry.getValue();
+             if (!item.isEmpty()) {
+diff --git a/net/minecraft/world/entity/EntityFluidInteraction.java b/net/minecraft/world/entity/EntityFluidInteraction.java
+index ed6aa849a7ba718f673026c74a454f993f791ee5..295fbb352cdecfe883bf5b4a73e59829deff178e 100644
+--- a/net/minecraft/world/entity/EntityFluidInteraction.java
++++ b/net/minecraft/world/entity/EntityFluidInteraction.java
+@@ -172,6 +172,7 @@ public class EntityFluidInteraction {
+ 
+     public double getFluidHeight(final TagKey<Fluid> fluid) {
+         double height = 0.0;
++        if (this.fluidTrackers.isEmpty()) return height; // Canvas - nothing to iterate over for most entities
+ 
+         for (EntityFluidInteraction.Tracker tracker : this.fluidTrackers) {
+             if (tracker.height > height && tracker.fluidType.is(fluid)) {
+@@ -187,6 +188,7 @@ public class EntityFluidInteraction {
+     }
+ 
+     public boolean isEyeInFluid(final TagKey<Fluid> fluid) {
++        if (this.fluidTrackers.isEmpty()) return false; // Canvas - nothing to iterate over for most entities
+         for (EntityFluidInteraction.Tracker tracker : this.fluidTrackers) {
+             if (tracker.eyesInside && tracker.fluidType.is(fluid)) {
+                 return true;
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index f8bec8f5f45c74ab95f02dba813896333242429f..ef6bb1fae14f69766a0715d5794d1208003b4462 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -1016,7 +1016,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+ 
+     protected void tickEffects() {
+         if (this.level() instanceof ServerLevel serverLevel) {
+-            Iterator<Holder<MobEffect>> iterator = this.activeEffects.keySet().iterator();
++            Iterator<Holder<MobEffect>> iterator = this.activeEffects.isEmpty() ? java.util.Collections.emptyIterator() : this.activeEffects.keySet().iterator(); // Canvas - nothing to iterate over for most entities
+ 
+             this.tickingEffects = true; // CraftBukkit
+             try {
+@@ -1408,6 +1408,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+ 
+     private void refreshDirtyAttributes() {
+         Set<AttributeInstance> attributesToUpdate = this.getAttributes().getAttributesToUpdate();
++        if (attributesToUpdate.isEmpty()) return; // Canvas - nothing to iterate over for most entities
+ 
+         for (AttributeInstance changedAttributeInstance : attributesToUpdate) {
+             this.onAttributeUpdated(changedAttributeInstance.getAttribute());
+diff --git a/net/minecraft/world/entity/ai/goal/GoalSelector.java b/net/minecraft/world/entity/ai/goal/GoalSelector.java
+index 5fe0ca450dd9de5badca4d7dd2a68e0612d9a56b..6d2d27c2fcd36ccd135a918e67238d9759330419 100644
+--- a/net/minecraft/world/entity/ai/goal/GoalSelector.java
++++ b/net/minecraft/world/entity/ai/goal/GoalSelector.java
+@@ -86,7 +86,7 @@ public class GoalSelector {
+             }
+         }
+ 
+-        this.lockedFlags.entrySet().removeIf(entry -> !entry.getValue().isRunning());
++        if (!this.lockedFlags.isEmpty()) this.lockedFlags.entrySet().removeIf(entry -> !entry.getValue().isRunning()); // Canvas - nothing to iterate over for idle mobs
+ 
+         for (WrappedGoal goal : this.availableGoals) {
+             // Paper start
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index 87cd871ed82afa28aa74ad09bf8ca72edb19ff1f..bec7936f17386fa56c27c262ef0ba70fc1edfe23 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -71,16 +71,21 @@ public final class NaturalSpawner {
+     }
+ 
+     // Canvas start - optimize natural spawning
+-    private static int[] calculateLimits(final io.papermc.paper.threadedregions.RegionizedWorldData worldData, final int spawnableChunkCount) {
++    private static int[] calculateLimits(final int[] rawLimits, final int spawnableChunkCount) {
+         int[] retVal = new int[SPAWNING_CATEGORIES.length];
+-        ServerLevel world = worldData.world;
+-        for (MobCategory category : MobCategory.values()) {
+-            if (category == MobCategory.MISC) continue;
++        for (int i = 0; i < retVal.length; ++i) {
++            // we need to apply the same ratio calculation as canSpawnForCategoryGlobal
++            retVal[i] = rawLimits[i] * spawnableChunkCount / NaturalSpawner.MAGIC_NUMBER;
++        }
++        return retVal;
++    }
++
++    private static int[] getRawLimits(final ServerLevel world) {
++        int[] retVal = new int[SPAWNING_CATEGORIES.length];
++        for (MobCategory category : SPAWNING_CATEGORIES) {
+             // normally we would check if the category is valid for spawn limits, however the SPAWNING_CATEGORIES
+             // array filters this for us already, so we don't need to do an extra call
+-            int rawLimit = world.getWorld().getSpawnLimit(org.bukkit.craftbukkit.util.CraftSpawnCategory.toBukkit(category));
+-            // we need to apply the same ratio calculation as canSpawnForCategoryGlobal
+-            retVal[category.ordinal()] = rawLimit * spawnableChunkCount / NaturalSpawner.MAGIC_NUMBER;
++            retVal[category.ordinal()] = world.getWorld().getSpawnLimit(org.bukkit.craftbukkit.util.CraftSpawnCategory.toBukkit(category));
+         }
+         return retVal;
+     }
+@@ -96,7 +101,8 @@ public final class NaturalSpawner {
+         // Paper end - Optional per player mob spawns
+         Iterable<Entity> entities = level.getCurrentWorldData().getLoadedEntities(); // Canvas - region threading
+         PotentialCalculator spawnPotential = new PotentialCalculator();
+-        int[] limits = calculateLimits(worldData, spawnableChunkCount); // Canvas - optimize natural spawning
++        int[] rawLimits = getRawLimits(worldData.world); // Canvas - optimize natural spawning
++        int[] limits = calculateLimits(rawLimits, spawnableChunkCount); // Canvas - optimize natural spawning
+         Object2IntOpenHashMap<MobCategory> mobCounts = new Object2IntOpenHashMap<>();
+ 
+         // Canvas start - optimize natural spawning
+@@ -159,7 +165,7 @@ public final class NaturalSpawner {
+         }
+         // Canvas end - optimize natural spawning
+ 
+-        return new NaturalSpawner.SpawnState(spawnableChunkCount, mobCounts, spawnPotential, localMobCapCalculator, worldData, limits); // Canvas - optimize natural spawning
++        return new NaturalSpawner.SpawnState(spawnableChunkCount, mobCounts, spawnPotential, localMobCapCalculator, worldData, limits, rawLimits); // Canvas - optimize natural spawning
+     }
+ 
+     public static List<MobCategory> getFilteredSpawningCategories(
+@@ -195,8 +201,9 @@ public final class NaturalSpawner {
+         final ServerLevel level, final LevelChunk chunk, final NaturalSpawner.SpawnState state, final List<MobCategory> spawningCategories
+     ) {
+         // Canvas start - optimize natural spawning
++        final ca.spottedleaf.moonrise.common.misc.NearbyPlayers.TrackedChunk nearby = level.moonrise$getNearbyPlayers().getChunk(chunk.getPos());
+         final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.server.level.ServerPlayer> inRange =
+-            level.moonrise$getNearbyPlayers().getPlayers(chunk.getPos(), ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.TICK_VIEW_DISTANCE);
++            nearby == null ? null : nearby.getPlayers(ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.TICK_VIEW_DISTANCE);
+         net.minecraft.server.level.ServerPlayer closestPlayer = null;
+         // Canvas end - optimize natural spawning
+         for (MobCategory mobCategory : spawningCategories) {
+@@ -204,12 +211,7 @@ public final class NaturalSpawner {
+             final boolean canSpawn;
+             int maxSpawns = Integer.MAX_VALUE;
+             if (level.paperConfig().entities.spawning.perPlayerMobSpawns) {
+-                // Copied from getFilteredSpawningCategories
+-                int limit = mobCategory.getMaxInstancesPerChunk();
+-                org.bukkit.entity.SpawnCategory spawnCategory = org.bukkit.craftbukkit.util.CraftSpawnCategory.toBukkit(mobCategory);
+-                if (org.bukkit.craftbukkit.util.CraftSpawnCategory.isValidForLimits(spawnCategory)) {
+-                    limit = level.getWorld().getSpawnLimit(spawnCategory);
+-                }
++                final int limit = state.rawLimits[mobCategory.ordinal()]; // Canvas - optimize natural spawning - looked up once per tick
+ 
+                 // Apply per-player limit
+                 int minDiff = Integer.MAX_VALUE;
+@@ -233,8 +235,8 @@ public final class NaturalSpawner {
+                 canSpawn = state.canSpawnForCategoryLocal(mobCategory, chunk.getPos());
+             }
+             if (canSpawn) {
+-                spawnCategoryForChunk(mobCategory, state, chunk, state::canSpawn, state::afterSpawn, // Canvas - optimize natural spawning
+-                    maxSpawns, level.paperConfig().entities.spawning.perPlayerMobSpawns ? level.getChunkSource().chunkMap::updatePlayerMobTypeMap : null);
++                spawnCategoryForChunk(mobCategory, state, chunk, nearby, state.canSpawn, state.afterSpawn, // Canvas - optimize natural spawning
++                    maxSpawns, level.paperConfig().entities.spawning.perPlayerMobSpawns ? state.trackEntity : null); // Canvas - optimize natural spawning
+                 // Paper end - Optional per player mob spawns
+             }
+         }
+@@ -259,6 +261,22 @@ public final class NaturalSpawner {
+         final NaturalSpawner.AfterSpawnCallback spawnCallback,
+         final int maxSpawns,
+         final Consumer<Entity> trackEntity
++    ) {
++        spawnCategoryForChunk(
++            mobCategory, spawnState, chunk, spawnState.regionizedWorldData.world.moonrise$getNearbyPlayers().getChunk(chunk.getPos()),
++            extraTest, spawnCallback, maxSpawns, trackEntity
++        );
++    }
++
++    private static void spawnCategoryForChunk(
++        final MobCategory mobCategory,
++        final SpawnState spawnState,
++        final LevelChunk chunk,
++        final ca.spottedleaf.moonrise.common.misc.NearbyPlayers.@Nullable TrackedChunk nearby,
++        final NaturalSpawner.SpawnPredicate extraTest,
++        final NaturalSpawner.AfterSpawnCallback spawnCallback,
++        final int maxSpawns,
++        final @Nullable Consumer<Entity> trackEntity
+     ) {
+         final io.papermc.paper.threadedregions.RegionizedWorldData regionizedWorldData = spawnState.regionizedWorldData;
+         final ServerLevel world = regionizedWorldData.world;
+@@ -274,7 +292,7 @@ public final class NaturalSpawner {
+ 
+         BlockPos start = new BlockPos(randomX, randomY, randomZ);
+         if (start.getY() >= world.getMinY() + 1) {
+-            spawnCategoryForPosition(mobCategory, spawnState.regionizedWorldData, chunk, start, extraTest, spawnCallback, maxSpawns, trackEntity); // Paper - Optional per player mob spawns
++            spawnCategoryForPosition(mobCategory, spawnState.regionizedWorldData, chunk, nearby, start, extraTest, spawnCallback, maxSpawns, trackEntity); // Paper - Optional per player mob spawns
+         }
+     }
+     // Canvas end - optimize natural spawning
+@@ -324,6 +342,23 @@ public final class NaturalSpawner {
+         final NaturalSpawner.AfterSpawnCallback spawnCallback,
+         final int maxSpawns,
+         final @Nullable Consumer<Entity> trackEntity
++    ) {
++        spawnCategoryForPosition(
++            mobCategory, regionizedWorldData, chunk, regionizedWorldData.world.moonrise$getNearbyPlayers().getChunk(chunk.getPos()),
++            start, extraTest, spawnCallback, maxSpawns, trackEntity
++        );
++    }
++
++    private static void spawnCategoryForPosition(
++        final MobCategory mobCategory,
++        final io.papermc.paper.threadedregions.RegionizedWorldData regionizedWorldData,
++        final LevelChunk chunk,
++        final ca.spottedleaf.moonrise.common.misc.NearbyPlayers.@Nullable TrackedChunk nearby,
++        final BlockPos start,
++        final NaturalSpawner.SpawnPredicate extraTest,
++        final NaturalSpawner.AfterSpawnCallback spawnCallback,
++        final int maxSpawns,
++        final @Nullable Consumer<Entity> trackEntity
+     ) {
+         // Paper end - Optional per player mob spawns
+         final ServerLevel level = regionizedWorldData.world;
+@@ -342,8 +377,8 @@ public final class NaturalSpawner {
+         BlockState state = chunk.getBlockStateFinal(start.getX(), start.getY(), start.getZ());
+         if (!state.isRedstoneConductor(chunk, start)) { // Paper - don't load chunks for mob spawn
+             // all positions below are within this chunk
+-            final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.server.level.ServerPlayer> nearbyPlayers = level.moonrise$getNearbyPlayers()
+-                .getPlayers(chunk.getPos(), ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.SPAWN_RANGE);
++            final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.server.level.ServerPlayer> nearbyPlayers =
++                nearby == null ? null : nearby.getPlayers(ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.SPAWN_RANGE);
+     // Canvas end - optimize natural spawning
+             BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+             int clusterSize = 0;
+@@ -382,7 +417,9 @@ public final class NaturalSpawner {
+                     if (nearestPlayerDistanceSqr != -1.0) {
+                     // Canvas end - cheaper nearest player check for spawning
+                         if (border.isWithinBounds(pos) && isRightDistanceToPlayerAndSpawnPoint(level, chunk, pos, nearestPlayerDistanceSqr)) { // Paper - don't load chunks for mob spawn // Canvas - reduce chunk lookups
++                            boolean justSelected = false; // Canvas - optimize natural spawning
+                             if (currentSpawnData == null) {
++                                justSelected = true; // Canvas - optimize natural spawning
+                                 Optional<MobSpawnSettings.SpawnerData> nextSpawnData = getRandomSpawnMobAt(
+                                     chunk, structureManager, generator, mobCategory, fastRandom, pos // Canvas - pass chunk and fast random
+                                 );
+@@ -395,7 +432,7 @@ public final class NaturalSpawner {
+                             }
+ 
+                             // Paper start - PreCreatureSpawnEvent
+-                            PreSpawnStatus doSpawning = isValidSpawnPostitionForType(level, mobCategory, structureManager, generator, currentSpawnData, pos, chunk, fastRandom, nearestPlayerDistanceSqr); // Canvas - pass chunk and random
++                            PreSpawnStatus doSpawning = isValidSpawnPostitionForType(level, mobCategory, structureManager, generator, currentSpawnData, pos, chunk, fastRandom, nearestPlayerDistanceSqr, justSelected); // Canvas - pass chunk and random
+                             // Paper start - per player mob count backoff
+                             if (doSpawning == PreSpawnStatus.ABORT || doSpawning == PreSpawnStatus.CANCELLED) {
+                                 level.getChunkSource().chunkMap.updateFailurePlayerMobTypeMap(pos.getX() >> 4, pos.getZ() >> 4, mobCategory);
+@@ -485,11 +522,13 @@ public final class NaturalSpawner {
+         final BlockPos.MutableBlockPos pos,
+         final LevelChunk chunk, // Canvas - pass chunk
+         final RandomSource random, // Canvas - pass random
+-        final double nearestPlayerDistanceSqr
++        final double nearestPlayerDistanceSqr,
++        boolean justSelected // Canvas - optimize natural spawning - from the mobs of this position
+     ) {
+         // Paper start - PreCreatureSpawnEvent
+         EntityType<?> type = currentSpawnData.type();
+         if (com.destroystokyo.paper.event.entity.PreCreatureSpawnEvent.getHandlerList().getRegisteredListeners().length != 0) { // Canvas - skip event if no listeners
++        justSelected = false; // Canvas - optimize natural spawning - a listener may change the world
+         com.destroystokyo.paper.event.entity.PreCreatureSpawnEvent event = new com.destroystokyo.paper.event.entity.PreCreatureSpawnEvent(
+                 org.bukkit.craftbukkit.util.CraftLocation.toBukkit(pos, level),
+                 org.bukkit.craftbukkit.entity.CraftEntityType.minecraftToBukkit(type), org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.NATURAL
+@@ -505,7 +544,7 @@ public final class NaturalSpawner {
+         // Paper end - PreCreatureSpawnEvent
+             && (type.canSpawnFarFromPlayer() || !(nearestPlayerDistanceSqr > type.getCategory().getDespawnDistance() * type.getCategory().getDespawnDistance()))
+             && type.canSummon()
+-            && canSpawnMobAt(chunk, structureManager, generator, mobCategory, currentSpawnData, pos) // Canvas - pass chunk
++            && (justSelected || canSpawnMobAt(chunk, structureManager, generator, mobCategory, currentSpawnData, pos)) // Canvas - pass chunk // Canvas - optimize natural spawning
+             && SpawnPlacements.isSpawnPositionOk(type, level, pos)
+             && SpawnPlacements.checkSpawnRules(type, level, EntitySpawnReason.NATURAL, pos, random) // Canvas - pass faster random
+             && level.noCollision(type.getSpawnAABB(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5));
+@@ -544,8 +583,8 @@ public final class NaturalSpawner {
+         final RandomSource random,
+         final BlockPos pos
+     ) {
+-        Holder<Biome> biome = chunk.getLevel().getBiome(pos); // Canvas - pass chunk
+-        return mobCategory == MobCategory.WATER_AMBIENT && biome.is(BiomeTags.REDUCED_WATER_AMBIENT_SPAWNS) && random.nextFloat() < 0.98F
++        // Canvas - optimize natural spawning - only look the biome up for the category which needs it
++        return mobCategory == MobCategory.WATER_AMBIENT && chunk.getLevel().getBiome(pos).is(BiomeTags.REDUCED_WATER_AMBIENT_SPAWNS) && random.nextFloat() < 0.98F // Canvas - pass chunk
+             ? Optional.empty()
+             : mobsAt(chunk, structureManager, generator, mobCategory, pos).getRandom(random); // Canvas - pass chunk
+     }
+@@ -725,12 +764,16 @@ public final class NaturalSpawner {
+         private double lastCharge;
+         public final io.papermc.paper.threadedregions.RegionizedWorldData regionizedWorldData; // Canvas - optimize natural spawning
+         public final int[] limits; // Canvas - optimize natural spawning
++        private final NaturalSpawner.SpawnPredicate canSpawn = this::canSpawn; // Canvas - optimize natural spawning - one instance per tick
++        private final NaturalSpawner.AfterSpawnCallback afterSpawn = this::afterSpawn; // Canvas - optimize natural spawning - one instance per tick
++        private final Consumer<Entity> trackEntity; // Canvas - optimize natural spawning - one instance per tick
++        private final int[] rawLimits; // Canvas - optimize natural spawning - the limits of the world at the start of this tick
+ 
+         private SpawnState(
+             final int spawnableChunkCount,
+             final Object2IntOpenHashMap<MobCategory> mobCategoryCounts,
+             final PotentialCalculator spawnPotential,
+-            final LocalMobCapCalculator localMobCapCalculator, io.papermc.paper.threadedregions.RegionizedWorldData regionizedWorldData, int[] limits // Canvas - optimize natural spawning
++            final LocalMobCapCalculator localMobCapCalculator, io.papermc.paper.threadedregions.RegionizedWorldData regionizedWorldData, int[] limits, int[] rawLimits // Canvas - optimize natural spawning
+         ) {
+             this.spawnableChunkCount = spawnableChunkCount;
+             this.mobCategoryCounts = mobCategoryCounts;
+@@ -739,6 +782,8 @@ public final class NaturalSpawner {
+             this.unmodifiableMobCategoryCounts = Object2IntMaps.unmodifiable(mobCategoryCounts);
+             this.regionizedWorldData = regionizedWorldData; // Canvas - optimize natural spawning
+             this.limits = limits; // Canvas - optimize natural spawning
++            this.rawLimits = rawLimits; // Canvas - optimize natural spawning
++            this.trackEntity = regionizedWorldData.world.getChunkSource().chunkMap::updatePlayerMobTypeMap; // Canvas - optimize natural spawning
+         }
+ 
+         private boolean canSpawn(final EntityType<?> type, final Level level, final BlockPos testPos, final ChunkAccess chunk) {
+diff --git a/net/minecraft/world/waypoints/WaypointTransmitter.java b/net/minecraft/world/waypoints/WaypointTransmitter.java
+index 5f8ff901449971df382f63bb326f3d7767ffa0b9..58a9f5e13ba05aa993e0f63d48050f214354e81a 100644
+--- a/net/minecraft/world/waypoints/WaypointTransmitter.java
++++ b/net/minecraft/world/waypoints/WaypointTransmitter.java
+@@ -177,7 +177,14 @@ public interface WaypointTransmitter extends Waypoint {
+         // Canvas start - look at waypoints once per tick
+         // A client that has the entity uses the position of the entity, unless it is more than 3 blocks away from the position sent last.
+         // Update it one block earlier.
+-        private static final int TRACKED_DISTANCE = 2;
++        public static final int TRACKED_DISTANCE = 2;
++
++        /**
++         * @return the position which was sent last
++         */
++        public BlockPos canvas$lastPosition() {
++            return this.lastPosition;
++        }
+ 
+         /**
+          * @return whether the client does not need to know that the source is at this position
+@@ -206,10 +213,22 @@ public interface WaypointTransmitter extends Waypoint {
+         }
+ 
+         private boolean canvas$isTracked() {
+-            net.minecraft.server.level.ChunkMap.TrackedEntity tracked = this.source.moonrise$getTrackedEntity();
+-            return tracked != null
+-                && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.source)
+-                && tracked.seenBy.contains(this.receiver.connection);
++            return canvas$indexInTracking(this.source, this.receiver, 0) >= 0;
++        }
++
++        /**
++         * @param expected the result of the last call, which makes this cheap while the set does not change
++         * @return the index of the receiver in the players tracking the source, or a negative value if the receiver does not track it
++         */
++        public static int canvas$indexInTracking(final LivingEntity source, final ServerPlayer receiver, final int expected) {
++            final net.minecraft.server.level.ChunkMap.TrackedEntity tracked = source.moonrise$getTrackedEntity();
++            if (tracked == null || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(source)) {
++                return -1;
++            }
++            if (tracked.seenBy instanceof io.canvasmc.canvas.util.TrackingPlayerSet seenBy) {
++                return seenBy.indexOf(receiver.connection, expected);
++            }
++            return tracked.seenBy.contains(receiver.connection) ? 0 : -1; // plugins may replace the tracker of an entity
+         }
+         // Canvas end - look at waypoints once per tick
+ 
