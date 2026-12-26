@@ -1,0 +1,471 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:00 +0100
+Subject: [PATCH] Optimise entity tracking
+
+- Do not allocate a hash index for small ReferenceLists
+- Only maintain the GENERAL and GENERAL_SMALL nearby player maps on demand
+- Entity tracker: only run the full update for pairs whose visibility changed
+- Statistics: skip scoreboards when no objective uses the criteria
+- Do not allocate copy suppliers for unchanged container slots
+- Check the pose of a player only once per tick
+- Only set up PlayerMoveEvent when it is going to be called
+- Only create advancement progress when needed
+- Inventory criteria: skip the scan when no criterion accepts the changed item
+- Keep the position reset after a fail move event
+- Drop the inventory item filter when tags are bound
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+index f7ac9ce135af97056f1a7f8bf9633837f90ed60d..868ed0dac38fb1c3e2ca6e9aefdd007150054b73 100644
+--- a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
++++ b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+@@ -59,6 +59,31 @@ public final class NearbyPlayers {
+     public static final int GENERAL_SMALL_AREA_VIEW_DISTANCE_BLOCKS = (GENERAL_SMALL_VIEW_DISTANCE << 4);
+     public static final int GENERAL_REALLY_SMALL_AREA_VIEW_DISTANCE_BLOCKS = (GENERAL_REALLY_SMALL_VIEW_DISTANCE << 4);
+ 
++    // Canvas start - only maintain the general maps on demand
++    // Nothing in the server reads GENERAL and GENERAL_SMALL, but keeping them up to date means 4489 (67x67) and 441 (21x21) list
++    // entries per player. They are only filled once something asks for them; from then on they are maintained like any other map.
++    private static boolean canvas$isOnDemand(final int type) {
++        return type == NearbyMapType.GENERAL.ordinal() || type == NearbyMapType.GENERAL_SMALL.ordinal();
++    }
++
++    private final boolean[] canvas$active = new boolean[TOTAL_MAP_TYPES];
++    {
++        for (int i = 0; i < TOTAL_MAP_TYPES; ++i) {
++            this.canvas$active[i] = !canvas$isOnDemand(i);
++        }
++    }
++
++    private void canvas$activate(final int type) {
++        this.canvas$active[type] = true;
++        for (final java.util.Map.Entry<ServerPlayer, TrackedPlayer[]> entry : new ArrayList<>(this.players.entrySet())) {
++            final ServerPlayer player = entry.getKey();
++            final ChunkPos chunk = player.chunkPosition();
++            (entry.getValue()[type] = new TrackedPlayer(player, MAP_TYPES[type])).add(chunk.x(), chunk.z(), 0);
++            this.tickPlayer(player);
++        }
++    }
++    // Canvas end - only maintain the general maps on demand
++
+     private final ServerLevel world;
+     private final Reference2ReferenceOpenHashMap<ServerPlayer, TrackedPlayer[]> players = new Reference2ReferenceOpenHashMap<>();
+     private final Long2ReferenceOpenHashMap<TrackedChunk> byChunk = new Long2ReferenceOpenHashMap<>();
+@@ -82,6 +107,7 @@ public final class NearbyPlayers {
+         final ChunkPos chunk = player.chunkPosition();
+ 
+         for (int i = 0; i < TOTAL_MAP_TYPES; ++i) {
++            if (!this.canvas$active[i]) continue; // Canvas - only maintain the general maps on demand
+             // use 0 for default, will be updated by tickPlayer
+             (newTrackers[i] = new TrackedPlayer(player, MAP_TYPES[i])).add(chunk.x(), chunk.z(), 0);
+         }
+@@ -97,6 +123,7 @@ public final class NearbyPlayers {
+         }
+ 
+         for (final TrackedPlayer tracker : players) {
++            if (tracker == null) continue; // Canvas - only maintain the general maps on demand
+             tracker.remove();
+         }
+     }
+@@ -119,8 +146,12 @@ public final class NearbyPlayers {
+ 
+         final ChunkPos chunk = player.chunkPosition();
+ 
+-        players[NearbyMapType.GENERAL.ordinal()].update(chunk.x(), chunk.z(), GENERAL_AREA_VIEW_DISTANCE);
+-        players[NearbyMapType.GENERAL_SMALL.ordinal()].update(chunk.x(), chunk.z(), GENERAL_SMALL_VIEW_DISTANCE);
++        // Canvas start - only maintain the general maps on demand
++        final TrackedPlayer general = players[NearbyMapType.GENERAL.ordinal()];
++        if (general != null) general.update(chunk.x(), chunk.z(), GENERAL_AREA_VIEW_DISTANCE);
++        final TrackedPlayer generalSmall = players[NearbyMapType.GENERAL_SMALL.ordinal()];
++        if (generalSmall != null) generalSmall.update(chunk.x(), chunk.z(), GENERAL_SMALL_VIEW_DISTANCE);
++        // Canvas end - only maintain the general maps on demand
+         players[NearbyMapType.GENERAL_REALLY_SMALL.ordinal()].update(chunk.x(), chunk.z(), GENERAL_REALLY_SMALL_VIEW_DISTANCE);
+         players[NearbyMapType.GENERAL_REALLY_REALLY_SMALL.ordinal()].update(chunk.x(), chunk.z(), 2); // Canvas - add really, really, small nearby map
+         players[NearbyMapType.TICK_VIEW_DISTANCE.ordinal()].update(chunk.x(), chunk.z(), PlatformHooks.get().getTickViewDistance(player));
+@@ -140,20 +171,28 @@ public final class NearbyPlayers {
+         return this.byChunk.get(CoordinateUtils.getChunkKey(chunkX, chunkZ));
+     }
+ 
++    // Canvas start - only maintain the general maps on demand
++    private Long2ReferenceOpenHashMap<ReferenceList<ServerPlayer>> canvas$direct(final NearbyMapType type) {
++        final int idx = type.ordinal();
++        if (!this.canvas$active[idx]) this.canvas$activate(idx);
++        return this.directByChunk[idx];
++    }
++    // Canvas end - only maintain the general maps on demand
++
+     public ReferenceList<ServerPlayer> getPlayers(final BlockPos pos, final NearbyMapType type) {
+-        return this.directByChunk[type.ordinal()].get(CoordinateUtils.getChunkKey(pos));
++        return this.canvas$direct(type).get(CoordinateUtils.getChunkKey(pos)); // Canvas - only maintain the general maps on demand
+     }
+ 
+     public ReferenceList<ServerPlayer> getPlayers(final ChunkPos pos, final NearbyMapType type) {
+-        return this.directByChunk[type.ordinal()].get(CoordinateUtils.getChunkKey(pos));
++        return this.canvas$direct(type).get(CoordinateUtils.getChunkKey(pos)); // Canvas - only maintain the general maps on demand
+     }
+ 
+     public ReferenceList<ServerPlayer> getPlayersByChunk(final int chunkX, final int chunkZ, final NearbyMapType type) {
+-        return this.directByChunk[type.ordinal()].get(CoordinateUtils.getChunkKey(chunkX, chunkZ));
++        return this.canvas$direct(type).get(CoordinateUtils.getChunkKey(chunkX, chunkZ)); // Canvas - only maintain the general maps on demand
+     }
+ 
+     public ReferenceList<ServerPlayer> getPlayersByBlock(final int blockX, final int blockZ, final NearbyMapType type) {
+-        return this.directByChunk[type.ordinal()].get(CoordinateUtils.getChunkKey(blockX >> 4, blockZ >> 4));
++        return this.canvas$direct(type).get(CoordinateUtils.getChunkKey(blockX >> 4, blockZ >> 4)); // Canvas - only maintain the general maps on demand
+     }
+ 
+     public static final class TrackedChunk {
+@@ -165,6 +204,7 @@ public final class NearbyPlayers {
+         private final ReferenceList<ServerPlayer>[] players = new ReferenceList[TOTAL_MAP_TYPES];
+         private int nonEmptyLists;
+         private long updateCount;
++        private long canvas$viewRemovals; // Canvas - only purge viewers when one left the view distance map
+ 
+         public TrackedChunk(final long chunkKey, final NearbyPlayers nearbyPlayers) {
+             this.chunkKey = chunkKey;
+@@ -179,8 +219,19 @@ public final class NearbyPlayers {
+             return this.updateCount;
+         }
+ 
++        // Canvas start - only purge viewers when one left the view distance map
++        /** Changes whenever a player is removed from the {@link NearbyMapType#VIEW_DISTANCE} list of this chunk. */
++        public long canvas$getViewRemovals() {
++            return this.canvas$viewRemovals;
++        }
++        // Canvas end - only purge viewers when one left the view distance map
++
+         public ReferenceList<ServerPlayer> getPlayers(final NearbyMapType type) {
+-            return this.players[type.ordinal()];
++            // Canvas start - only maintain the general maps on demand
++            final int idx = type.ordinal();
++            if (!this.nearbyPlayers.canvas$active[idx]) this.nearbyPlayers.canvas$activate(idx);
++            return this.players[idx];
++            // Canvas end - only maintain the general maps on demand
+         }
+ 
+         public void addPlayer(final ServerPlayer player, final NearbyMapType type) {
+@@ -213,6 +264,7 @@ public final class NearbyPlayers {
+             if (!list.remove(player)) {
+                 throw new IllegalStateException("Does not contain player " + player);
+             }
++            if (type == NearbyMapType.VIEW_DISTANCE) ++this.canvas$viewRemovals; // Canvas - only purge viewers when one left the view distance map
+ 
+             if (list.size() == 0) {
+                 this.players[idx] = null;
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index c9c396819aca8c077cbd5bf38dff9c0aebec4d6c..9c54baa48f47e81230e746d5cd1d7262046f26c2 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1238,7 +1238,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         private final Entity entity;
+         private final int range;
+         private SectionPos lastSectionPos;
+-        public final Set<ServerPlayerConnection> seenBy = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>(); // Paper - Perf: optimise map impl
++        public final Set<ServerPlayerConnection> seenBy = new io.canvasmc.canvas.util.TrackingPlayerSet(); // Paper - Perf: optimise map impl // Canvas - dense set of tracking players
+ 
+         // Paper start - optimise entity tracker
+         private long lastChunkUpdate = -1L;
+@@ -1259,17 +1259,24 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+             }
+ 
+             final long lastChunkUpdate = this.lastChunkUpdate;
+-            final long currChunkUpdate = chunk.getUpdateCount();
++            final long currChunkUpdate = chunk.canvas$getViewRemovals(); // Canvas - only purge viewers when one left the view distance map
+             final ca.spottedleaf.moonrise.common.misc.NearbyPlayers.TrackedChunk lastTrackedChunk = this.lastTrackedChunk;
+             this.lastChunkUpdate = currChunkUpdate;
+             this.lastTrackedChunk = chunk;
+ 
+             final ServerPlayer[] playersRaw = players.getRawDataUnchecked();
+ 
++            // Canvas start - only run the full update for players whose visibility changed
++            if (this.getClass() == ChunkMap.TrackedEntity.class) {
++                this.canvas$updateChangedPlayers(playersRaw, players.size());
++            } else {
++            // plugins may replace the tracker of an entity and expect updatePlayer to be called every tick
+             for (int i = 0, len = players.size(); i < len; ++i) {
+                 final ServerPlayer player = playersRaw[i];
+                 this.updatePlayer(player);
+             }
++            }
++            // Canvas end - only run the full update for players whose visibility changed
+ 
+             if (lastChunkUpdate != currChunkUpdate || lastTrackedChunk != chunk) {
+                 // need to purge any players possible not in the chunk list
+@@ -1299,6 +1306,64 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+             }
+         }
+ 
++        // Canvas start - only run the full update for players whose visibility changed
++        /**
++         * Same outcome as calling {@link #updatePlayer(ServerPlayer)} for every player. For the vast majority of pairs nothing
++         * changes from one tick to the next, so this only compares whether the player should see the entity with whether it does,
++         * with everything that depends on the entity alone read once. Pairs which did change take the regular path, after which
++         * the entity state is read again since events may have altered it.
++         * <p>
++         * Must only be used with the players of the current region's {@link ca.spottedleaf.moonrise.common.misc.NearbyPlayers}:
++         * these are always owned by the region, which is why there is no tick thread check per player here.
++         * <p>
++         * Diff on change: {@link #updatePlayer(ServerPlayer)}
++         */
++        private void canvas$updateChangedPlayers(final ServerPlayer[] players, final int len) {
++            final Entity entity = this.entity;
++            final ServerLevel level = ChunkMap.this.level;
++            final ca.spottedleaf.moonrise.common.PlatformHooks platformHooks = ca.spottedleaf.moonrise.common.PlatformHooks.get();
++
++            for (int i = 0; i < len;) {
++                final int range = this.getEffectiveRange();
++                final double entityX = entity.getX();
++                final double entityY = entity.getY();
++                final double entityZ = entity.getZ();
++                final int chunkX = entity.chunkPosition().x();
++                final int chunkZ = entity.chunkPosition().z();
++                final org.bukkit.entity.Entity bukkitEntity = entity.getBukkitEntity();
++                final boolean canBeSeen = !(entity instanceof ServerPlayer thisEntity)
++                    || (!level.canvasConfig().visuals.dontTrackPlayersInEntityTracking && !thisEntity.broadcastedDeath);
++                final double rangeY = level.paperConfig().entities.trackingRangeY.enabled ? level.paperConfig().entities.trackingRangeY.get(entity, -1) : -1;
++
++                while (i < len) {
++                    final ServerPlayer player = players[i++];
++                    if (player == entity) {
++                        continue;
++                    }
++
++                    boolean visible = false;
++                    if (canBeSeen) {
++                        final double dx = player.getX() - entityX;
++                        final double dz = player.getZ() - entityZ;
++                        final double visibleRange = Math.min(range, platformHooks.getSendViewDistance(player) * 16);
++                        if (dx * dx + dz * dz <= visibleRange * visibleRange) {
++                            final double dy = player.getY() - entityY;
++                            visible = (rangeY == -1 || dy * dy <= rangeY * rangeY)
++                                && entity.broadcastToPlayer(player)
++                                && ChunkMap.this.isChunkTracked(player, chunkX, chunkZ)
++                                && player.getBukkitEntity().canSeeChunkMapUpdatePlayer(bukkitEntity);
++                        }
++                    }
++
++                    if (visible != this.seenBy.contains(player.connection)) {
++                        this.updatePlayer(player);
++                        break; // read the entity state again
++                    }
++                }
++            }
++        }
++        // Canvas end - only run the full update for players whose visibility changed
++
+         @Override
+         public final void moonrise$removeNonTickThreadPlayers() {
+             boolean foundToRemove = false;
+@@ -1359,6 +1424,15 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+ 
+         @Override
+         public void sendToTrackingPlayers(final Packet<? super ClientGamePacketListener> packet) {
++            // Canvas start - dense set of tracking players
++            if (this.seenBy instanceof io.canvasmc.canvas.util.TrackingPlayerSet set) {
++                for (int i = set.size() - 1; i >= 0; --i) {
++                    final ServerPlayerConnection connection = set.raw()[i];
++                    if (connection != null) connection.send(packet);
++                }
++                return;
++            }
++            // Canvas end - dense set of tracking players
+             for (ServerPlayerConnection connection : this.seenBy) {
+                 connection.send(packet);
+             }
+@@ -1397,7 +1471,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+             }
+         }
+ 
+-        public void updatePlayer(final ServerPlayer player) {
++        public void updatePlayer(final ServerPlayer player) { // Canvas - diff on change: canvas$updateChangedPlayers
+             org.spigotmc.AsyncCatcher.catchOp("player tracker update"); // Spigot
+             if (player != this.entity) {
+                 // Paper start - remove allocation of Vec3 here
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index 72bf1b239d848cb8efbedb705079048a06d2d176..1fc8b1f9f4b4e1080ad1fc51e5a32a6f26d82e5c 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -78,7 +78,7 @@ public class ServerEntity {
+     private @Nullable List<SynchedEntityData.DataValue<?>> trackedDataValues;
+     private final Set<net.minecraft.server.network.ServerPlayerConnection> trackedPlayers; // Paper
+     // Paper start - Rework map holder tracking
+-    private final Set<ServerPlayer> mapFrameViewers = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>();
++    private Set<ServerPlayer> mapFrameViewers = java.util.Set.of(); // Canvas - only allocate for item frames
+     private @Nullable MapId viewedMapId;
+     // Paper end - Rework map holder tracking
+ 
+@@ -384,7 +384,7 @@ public class ServerEntity {
+ 
+     public void removePairing(final ServerPlayer player) {
+         // Paper start - Rework map holder tracking
+-        if (this.mapFrameViewers.remove(player)) {
++        if (!this.mapFrameViewers.isEmpty() && this.mapFrameViewers.remove(player)) { // Canvas - only allocate for item frames
+             this.removeFrameMapViewer(player, this.viewedMapId);
+         }
+         // Paper end - Rework map holder tracking
+@@ -400,6 +400,7 @@ public class ServerEntity {
+         // Paper start - Rework map holder tracking - send the framed map right away instead of at the viewer's next map update
+         if (this.entity instanceof ItemFrame) {
+             this.updateFrameMapViewers();
++            if (this.mapFrameViewers.isEmpty()) this.mapFrameViewers = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>(); // Canvas - only allocate for item frames
+             this.mapFrameViewers.add(player);
+             this.addFrameMapViewer(player);
+         }
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index 39ecf0138f5fe18efb04931337eeb82b07a00e76..f97941109e0793e10d702416f7d795c0ee0ee9e3 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -1824,6 +1824,7 @@ public class ServerGamePacketListenerImpl
+                     } // else: no collision at all detected, why do we care?
+                 }
+                 // Paper end - optimise out extra getCubes
++                final boolean firedFailMove = !allowMovement; // Canvas - only set up the move event when it is going to be called
+                 if (!allowMovement) {
+                     io.papermc.paper.event.player.PlayerFailMoveEvent event = fireFailMove(io.papermc.paper.event.player.PlayerFailMoveEvent.FailReason.CLIPPED_INTO_BLOCK,
+                         targetX, targetY, targetZ, targetYRot, targetXRot, false);
+@@ -1834,9 +1835,6 @@ public class ServerGamePacketListenerImpl
+                 if (allowMovement) {
+                     // Paper end - Add fail move event
+                     // CraftBukkit start - fire PlayerMoveEvent
+-                    // Reset to old location first
+-                    this.player.absSnapTo(startX, startY, startZ, startYRot, startXRot);
+-
+                     org.bukkit.entity.Player player = this.getCraftPlayer();
+                     if (!this.hasMoved) {
+                         this.lastPosX = startX;
+@@ -1846,14 +1844,33 @@ public class ServerGamePacketListenerImpl
+                         this.lastXRot = startXRot;
+                         this.hasMoved = true;
+                     }
+-                    Location from = new Location(player.getWorld(), this.lastPosX, this.lastPosY, this.lastPosZ, this.lastYRot, this.lastXRot); // Get the Players previous Event location.
+-                    Location to = new Location(player.getWorld(), targetX, targetY, targetZ, targetYRot, targetXRot);
+-
++                    // Canvas start - only set up the move event when it is going to be called
+                     // Prevent 40 event-calls for less than a single pixel of movement >.>
+-                    double delta = Mth.square(this.lastPosX - to.getX()) + Mth.square(this.lastPosY - to.getY()) + Mth.square(this.lastPosZ - to.getZ());
+-                    float deltaAngle = Math.abs(Mth.wrapDegrees(this.lastYRot - to.getYaw())) + Math.abs(this.lastXRot - to.getPitch());
++                    double delta = Mth.square(this.lastPosX - targetX) + Mth.square(this.lastPosY - targetY) + Mth.square(this.lastPosZ - targetZ);
++                    float deltaAngle = Math.abs(Mth.wrapDegrees(this.lastYRot - targetYRot)) + Math.abs(this.lastXRot - targetXRot);
++                    final boolean moved = (delta > 1.0F / 256 || deltaAngle > 10.0F) && !this.player.isImmobile();
++                    // justTeleported is evaluated along with the event below
++                    final boolean callEvent = moved && (this.justTeleported || PlayerMoveEvent.getHandlerList().getRegisteredListeners().length != 0);
++                    if (moved && !callEvent) {
++                        this.lastPosX = targetX;
++                        this.lastPosY = targetY;
++                        this.lastPosZ = targetZ;
++                        this.lastYRot = targetYRot;
++                        this.lastXRot = targetXRot;
++                    }
++                    // The player is at the target already, unless a handler of the fail move event moved it. Going back to the old
++                    // location is only observable by the event and, when the locator bar is enabled, by the waypoint updates sent for
++                    // the block position.
++                    final boolean resetPosition = callEvent || firedFailMove || !canvas$isSameBlockOrNoLocatorBar(level, startX, startY, startZ, targetX, targetY, targetZ);
++                    if (resetPosition) {
++                        // Reset to old location first
++                        this.player.absSnapTo(startX, startY, startZ, startYRot, startXRot);
++                    }
+ 
+-                    if ((delta > 1.0F / 256 || deltaAngle > 10.0F) && !this.player.isImmobile()) {
++                    if (callEvent) {
++                        Location from = new Location(player.getWorld(), this.lastPosX, this.lastPosY, this.lastPosZ, this.lastYRot, this.lastXRot); // Get the Players previous Event location.
++                        Location to = new Location(player.getWorld(), targetX, targetY, targetZ, targetYRot, targetXRot);
++                        // Canvas end - only set up the move event when it is going to be called
+                         this.lastPosX = to.getX();
+                         this.lastPosY = to.getY();
+                         this.lastPosZ = to.getZ();
+@@ -1919,6 +1936,7 @@ public class ServerGamePacketListenerImpl
+                         }
+                     }
+                     // Paper end
++                    if (resetPosition) // Canvas - only set up the move event when it is going to be called
+                     this.player.absSnapTo(targetX, targetY, targetZ, targetYRot, targetXRot);
+                     boolean isAutoSpinAttack = this.player.isAutoSpinAttack();
+                     this.clientIsFloating = oyDist >= -0.03125
+@@ -1962,6 +1980,16 @@ public class ServerGamePacketListenerImpl
+         }
+     }
+ 
++    // Canvas start - only set up the move event when it is going to be called
++    private static boolean canvas$isSameBlockOrNoLocatorBar(
++        final ServerLevel level, final double fromX, final double fromY, final double fromZ, final double toX, final double toY, final double toZ
++    ) {
++        return Mth.floor(fromX) == Mth.floor(toX) && Mth.floor(fromY) == Mth.floor(toY) && Mth.floor(fromZ) == Mth.floor(toZ)
++            || level.getWaypointManager() instanceof io.canvasmc.canvas.threadedregions.world.waypoints.RegionizedWaypointManager waypointManager
++                && waypointManager.isLocatorBarDisabled();
++    }
++    // Canvas end - only set up the move event when it is going to be called
++
+     private boolean shouldCheckPlayerMovement(final boolean isFallFlying) {
+         if (this.isSingleplayerOwner()) {
+             return false;
+diff --git a/net/minecraft/stats/Stat.java b/net/minecraft/stats/Stat.java
+index f79e702365af3d95ea07df01351d2db643ae699b..7c0acd04c38de5c89972e27334b4ca42c96fe23d 100644
+--- a/net/minecraft/stats/Stat.java
++++ b/net/minecraft/stats/Stat.java
+@@ -16,6 +16,7 @@ public class Stat<T> extends ObjectiveCriteria {
+     private final StatFormatter formatter;
+     private final T value;
+     private final StatType<T> type;
++    public org.bukkit.@Nullable Statistic canvas$bukkitStatistic; // Canvas - cache the bukkit statistic, racing writers store the same value
+ 
+     protected Stat(final StatType<T> type, final T value, final StatFormatter formatter) {
+         super(buildName(type, value));
+diff --git a/net/minecraft/stats/StatsCounter.java b/net/minecraft/stats/StatsCounter.java
+index d617739becbad0611974138a2f8f9ff0e17d05c0..ca61b1c3d492621e2ea0804e7771c483f300ed73 100644
+--- a/net/minecraft/stats/StatsCounter.java
++++ b/net/minecraft/stats/StatsCounter.java
+@@ -13,9 +13,10 @@ public class StatsCounter {
+     }
+ 
+     public void increment(final Player player, final Stat<?> stat, final int count) {
+-        int result = (int)Math.min((long)this.getValue(stat) + count, 2147483647L);
++        final int current = this.getValue(stat); // Canvas - read the current value once
++        int result = (int)Math.min((long)current + count, 2147483647L); // Canvas - read the current value once
+         // CraftBukkit start - fire Statistic events
+-        org.bukkit.event.Cancellable cancellable = org.bukkit.craftbukkit.event.CraftEventFactory.handleStatisticsIncrease(player, stat, this.getValue(stat), result);
++        org.bukkit.event.Cancellable cancellable = org.bukkit.craftbukkit.event.CraftEventFactory.handleStatisticsIncrease(player, stat, current, result); // Canvas - read the current value once
+         if (cancellable != null && cancellable.isCancelled()) {
+             return;
+         }
+diff --git a/net/minecraft/world/entity/player/Player.java b/net/minecraft/world/entity/player/Player.java
+index 45dfcc2fb41d3bfc1fa08df05019b9c6cd2a899f..b4af6a44c4108f841ce900a1eda01558180a641a 100644
+--- a/net/minecraft/world/entity/player/Player.java
++++ b/net/minecraft/world/entity/player/Player.java
+@@ -371,6 +371,19 @@ public abstract class Player extends Avatar implements ContainerUser {
+     }
+ 
+     public void updatePlayerPose() {
++        // Canvas start - check the pose of the player only once per tick
++        // A box that fits implies that every box inside of it fits. All poses start at the same position, so when the wanted pose
++        // is as wide as and not lower than the swimming pose, the swimming pose does not need to be checked on its own.
++        if (!this.isSpectator() && !this.isPassenger()) {
++            final Pose wantedPose = this.getDesiredPose();
++            final net.minecraft.world.entity.EntityDimensions wanted = this.getDimensions(wantedPose);
++            final net.minecraft.world.entity.EntityDimensions swimming = this.getDimensions(Pose.SWIMMING);
++            if (wanted.width() == swimming.width() && wanted.height() >= swimming.height() && this.canPlayerFitWithinBlocksAndEntitiesWhen(wantedPose)) {
++                this.setPose(wantedPose);
++                return;
++            }
++        }
++        // Canvas end - check the pose of the player only once per tick
+         if (this.canPlayerFitWithinBlocksAndEntitiesWhen(Pose.SWIMMING)) {
+             Pose desiredPose = this.getDesiredPose();
+             Pose actualPose;
+diff --git a/net/minecraft/world/inventory/AbstractContainerMenu.java b/net/minecraft/world/inventory/AbstractContainerMenu.java
+index 002a3053ce04e2864338311d998e490221267326..d275f96efa0d06e030f609adb92d8bb4587faa85 100644
+--- a/net/minecraft/world/inventory/AbstractContainerMenu.java
++++ b/net/minecraft/world/inventory/AbstractContainerMenu.java
+@@ -262,6 +262,11 @@ public abstract class AbstractContainerMenu {
+     public void broadcastChanges() {
+         for (int i = 0; i < this.slots.size(); i++) {
+             ItemStack current = this.slots.get(i).getItem();
++            // Canvas start - do not allocate a copy supplier for unchanged slots
++            if (ItemStack.matches(this.lastSlots.get(i), current) && (this.suppressRemoteUpdates || this.remoteSlots.get(i).matches(current))) {
++                continue;
++            }
++            // Canvas end - do not allocate a copy supplier for unchanged slots
+             Supplier<ItemStack> currentCopy = Suppliers.memoize(current::copy);
+             this.triggerSlotListeners(i, current, currentCopy);
+             this.synchronizeSlotToRemote(i, current, currentCopy);
