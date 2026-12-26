@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:52:59 +0100
+Subject: [PATCH] Optimise the region scheduler and the worker pools
+
+- Do not report pending tasks for retired or unloading regions
+- Skip scheduler lock and queue copy when a runner has no tasks before parking
+- Track the entry count of region task queues to avoid locking empty queues
+- Hand queued regions to idle runners in the affinity scheduler
+- Coalesce task and packet wake-ups on region threads
+- Align the first tick of regions to a 2ms grid
+- Do not spin on packets that the region cannot handle
+- Store the 5 and 15 minute tick history of regions compactly
+- Reuse idle threads in the async scheduler and drop cancelled timer tasks
+- Keep region scheduler tickets while repeating tasks are rescheduled
+- Respect container CPU limits in the default thread counts
+- Avoid copying all entities and connections every tick
+- Fix bogus chunks in ChunkRegion#getOwnedPackedChunkPositions
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/main/java/ca/spottedleaf/moonrise/common/util/MoonriseCommon.java b/src/main/java/ca/spottedleaf/moonrise/common/util/MoonriseCommon.java
+index f0fe1d5ca7baa4d6da94ad7388af67ed4b611f47..ef50d13a02551d28fa1413e5657b47730b5276ef 100644
+--- a/src/main/java/ca/spottedleaf/moonrise/common/util/MoonriseCommon.java
++++ b/src/main/java/ca/spottedleaf/moonrise/common/util/MoonriseCommon.java
+@@ -35,6 +35,7 @@ public final class MoonriseCommon {
+         } else {
+             defaultWorkerThreads = defaultWorkerThreads / 2;
+         }
++        defaultWorkerThreads = Math.max(1, Math.min(defaultWorkerThreads, Runtime.getRuntime().availableProcessors() / 2)); // Canvas - respect container CPU limits
+         defaultWorkerThreads = Integer.getInteger(PlatformHooks.get().getBrand() + ".WorkerThreadCount", Integer.valueOf(defaultWorkerThreads));
+ 
+         int workerThreads = configWorkerThreads;
+diff --git a/src/main/java/io/papermc/paper/threadedregions/scheduler/FoliaAsyncScheduler.java b/src/main/java/io/papermc/paper/threadedregions/scheduler/FoliaAsyncScheduler.java
+index 34add668cbc1d3a43d973b65f33988c58142fff0..23d1b72251d5407101d2f8c7b08a42c2513c2ae9 100644
+--- a/src/main/java/io/papermc/paper/threadedregions/scheduler/FoliaAsyncScheduler.java
++++ b/src/main/java/io/papermc/paper/threadedregions/scheduler/FoliaAsyncScheduler.java
+@@ -8,7 +8,6 @@ import java.util.Objects;
+ import java.util.Set;
+ import java.util.concurrent.ConcurrentHashMap;
+ import java.util.concurrent.Executor;
+-import java.util.concurrent.Executors;
+ import java.util.concurrent.ScheduledExecutorService;
+ import java.util.concurrent.ScheduledFuture;
+ import java.util.concurrent.SynchronousQueue;
+@@ -23,7 +22,8 @@ public final class FoliaAsyncScheduler implements AsyncScheduler {
+ 
+     private static final Logger LOGGER = LogUtils.getClassLogger();
+ 
+-    private final Executor executors = new ThreadPoolExecutor(Math.max(4, Runtime.getRuntime().availableProcessors() / 2), Integer.MAX_VALUE,
++    // Canvas - do not keep threads for nothing - below the core size every task starts another thread, even if there are idle ones
++    private final Executor executors = new ThreadPoolExecutor(1, Integer.MAX_VALUE,
+         30L, TimeUnit.SECONDS, new SynchronousQueue<>(),
+         new ThreadFactory() {
+             private final AtomicInteger idGenerator = new AtomicInteger();
+@@ -43,7 +43,7 @@ public final class FoliaAsyncScheduler implements AsyncScheduler {
+         }
+     );
+ 
+-    private final ScheduledExecutorService timerThread = Executors.newSingleThreadScheduledExecutor(new ThreadFactory() {
++    private final ScheduledExecutorService timerThread = createTimer(new ThreadFactory() { // Canvas - remove cancelled tasks from the timer
+         @Override
+         public Thread newThread(final Runnable run) {
+             final Thread ret = new Thread(run);
+@@ -58,6 +58,14 @@ public final class FoliaAsyncScheduler implements AsyncScheduler {
+         }
+     });
+ 
++    // Canvas start - remove cancelled tasks from the timer
++    private static ScheduledExecutorService createTimer(final ThreadFactory threadFactory) {
++        final java.util.concurrent.ScheduledThreadPoolExecutor ret = new java.util.concurrent.ScheduledThreadPoolExecutor(1, threadFactory);
++        ret.setRemoveOnCancelPolicy(true);
++        return ret;
++    }
++    // Canvas end - remove cancelled tasks from the timer
++
+     private final Set<AsyncScheduledTask> tasks = ConcurrentHashMap.newKeySet();
+ 
+     @Override
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+index f5bf55c5c9c873cf4a7881a4ff14b6a0c337ba01..5f7a7cc3edcf45dae871443ac2992590cd643c2d 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -2804,7 +2804,7 @@ public final class CraftServer implements Server {
+ 
+ 
+         long currTime = System.nanoTime();
+-        return tickHandle.getTickReport5s(currTime).timePerTickData().segmentAll().average() / 1.0E6;
++        return tickHandle.canvas$getAverageMSPT(io.canvasmc.canvas.region.RegionTickData.Frame._5_SECONDS, currTime); // Canvas - compact tick history
+         // Folia end - region threading
+     }
+ 
+@@ -2884,9 +2884,9 @@ public final class CraftServer implements Server {
+         // 1m, 5m, 15m
+         long currTime = System.nanoTime();
+         return new double[] {
+-                tickHandle.getTickReport1m(currTime).tpsData().segmentAll().average(),
+-                tickHandle.getTickReport5m(currTime).tpsData().segmentAll().average(),
+-                tickHandle.getTickReport15m(currTime).tpsData().segmentAll().average(),
++                tickHandle.canvas$getAverageTPS(io.canvasmc.canvas.region.RegionTickData.Frame._1_MINUTE, currTime), // Canvas - compact tick history
++                tickHandle.canvas$getAverageTPS(io.canvasmc.canvas.region.RegionTickData.Frame._5_MINUTES, currTime), // Canvas - compact tick history
++                tickHandle.canvas$getAverageTPS(io.canvasmc.canvas.region.RegionTickData.Frame._15_MINUTES, currTime), // Canvas - compact tick history
+         };
+         // Folia end - region threading
+     }
+@@ -3142,11 +3142,11 @@ public final class CraftServer implements Server {
+             final long currTime = System.nanoTime();
+             final io.papermc.paper.threadedregions.TickRegionScheduler.RegionScheduleHandle regionScheduleHandle = regionData.getRegionSchedulingHandle();
+             return new double[] {
+-                    regionScheduleHandle.getTickReport5s(currTime).tpsData().segmentAll().average(),
+-                    regionScheduleHandle.getTickReport15s(currTime).tpsData().segmentAll().average(),
+-                    regionScheduleHandle.getTickReport1m(currTime).tpsData().segmentAll().average(),
+-                    regionScheduleHandle.getTickReport5m(currTime).tpsData().segmentAll().average(),
+-                    regionScheduleHandle.getTickReport15m(currTime).tpsData().segmentAll().average(),
++                    regionScheduleHandle.canvas$getAverageTPS(io.canvasmc.canvas.region.RegionTickData.Frame._5_SECONDS, currTime), // Canvas - compact tick history
++                    regionScheduleHandle.canvas$getAverageTPS(io.canvasmc.canvas.region.RegionTickData.Frame._15_SECONDS, currTime), // Canvas - compact tick history
++                    regionScheduleHandle.canvas$getAverageTPS(io.canvasmc.canvas.region.RegionTickData.Frame._1_MINUTE, currTime), // Canvas - compact tick history
++                    regionScheduleHandle.canvas$getAverageTPS(io.canvasmc.canvas.region.RegionTickData.Frame._5_MINUTES, currTime), // Canvas - compact tick history
++                    regionScheduleHandle.canvas$getAverageTPS(io.canvasmc.canvas.region.RegionTickData.Frame._15_MINUTES, currTime), // Canvas - compact tick history
+             };
+         }
+     }
+@@ -3200,11 +3200,11 @@ public final class CraftServer implements Server {
+             final long currTime = System.nanoTime();
+             final io.papermc.paper.threadedregions.TickRegionScheduler.RegionScheduleHandle regionScheduleHandle = regionData.getRegionSchedulingHandle();
+             return new double[] {
+-                regionScheduleHandle.getTickReport5s(currTime).timePerTickData().segmentAll().average() / 1.0E6,
+-                regionScheduleHandle.getTickReport15s(currTime).timePerTickData().segmentAll().average() / 1.0E6,
+-                regionScheduleHandle.getTickReport1m(currTime).timePerTickData().segmentAll().average() / 1.0E6,
+-                regionScheduleHandle.getTickReport5m(currTime).timePerTickData().segmentAll().average() / 1.0E6,
+-                regionScheduleHandle.getTickReport15m(currTime).timePerTickData().segmentAll().average() / 1.0E6
++                regionScheduleHandle.canvas$getAverageMSPT(io.canvasmc.canvas.region.RegionTickData.Frame._5_SECONDS, currTime), // Canvas - compact tick history
++                regionScheduleHandle.canvas$getAverageMSPT(io.canvasmc.canvas.region.RegionTickData.Frame._15_SECONDS, currTime), // Canvas - compact tick history
++                regionScheduleHandle.canvas$getAverageMSPT(io.canvasmc.canvas.region.RegionTickData.Frame._1_MINUTE, currTime), // Canvas - compact tick history
++                regionScheduleHandle.canvas$getAverageMSPT(io.canvasmc.canvas.region.RegionTickData.Frame._5_MINUTES, currTime), // Canvas - compact tick history
++                regionScheduleHandle.canvas$getAverageMSPT(io.canvasmc.canvas.region.RegionTickData.Frame._15_MINUTES, currTime) // Canvas - compact tick history
+             };
+         }
+     }

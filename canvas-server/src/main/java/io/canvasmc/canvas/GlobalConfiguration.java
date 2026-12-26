@@ -339,6 +339,17 @@ public class GlobalConfiguration extends Part {
                         .literal("Default: 0.1ms, Higher is safer, lower means more work is done")
                     ).greaterThanOrEqualTo(0.0F);
 
+                option("taskCoalesceMillis")
+                    .docs(
+                        Style.wrap(
+                            "Minimum time (in milliseconds) between two runs of intermediate tasks and packets on a tick thread.",
+                            "Tasks that arrive in between are executed together, which avoids waking the thread for each packet",
+                            "under load. The first task after a quiet period is always executed immediately."
+                        )
+                        .blank()
+                        .literal("Default: 1.0ms, 0 disables this")
+                    ).greaterThanOrEqualTo(0.0F);
+
                 option("tickRegionAffinity")
                     .docs("Thread affinity for the AFFINITY scheduler provided by Canvas. By using this, you could pin the threads of region scheduler to cpu cores")
                     .greaterThanOrEqualTo(0.0F);
@@ -347,6 +358,7 @@ public class GlobalConfiguration extends Part {
 
             public long stealThresholdMillis = AffinitySchedulerThreadPool.DEFAULT_STEAL_THRESH_MILLIS;
             public double runTasksBufferMillis = AffinitySchedulerThreadPool.DEFAULT_RUN_TASKS_BUFFER_MILLIS;
+            public double taskCoalesceMillis = AffinitySchedulerThreadPool.DEFAULT_TASK_COALESCE_MILLIS;
 
             public int[] tickRegionAffinity = new int[0];
             public boolean enableAffinitySchedulerCpuAffinity = false;
