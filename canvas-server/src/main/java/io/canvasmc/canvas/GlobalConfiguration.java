@@ -541,6 +541,13 @@ public class GlobalConfiguration extends Part {
                     "No entity renders it, and encoding lore text is most of the cost of sending such an item. The item",
                     "itself keeps its lore"
                 );
+
+            option("maxUnsentMegabytesPerConnection")
+                .docs(
+                    "Disconnects a client when more than this many megabytes wait to be sent to it. A client which stops",
+                    "reading, or reads very slowly on purpose, could otherwise fill the memory of the server. A normal client",
+                    "stays far below this, even while it loads chunks. Set to 0 to disable"
+                );
         }
 
         public boolean filterVelocityPacket = false;
@@ -548,6 +555,7 @@ public class GlobalConfiguration extends Part {
         public boolean alternativePlayerListTick = false;
         public int playerInfoSendInterval = 600;
         public boolean purpurAlternativeKeepalive = false;
+        public int maxUnsentMegabytesPerConnection = 64;
 
         // Originally from Leaf: https://github.com/Winds-Studio/Leaf/blob/58a4a9cb7994474e63ba49205cd21e89f8dacc9a/leaf-server/minecraft-patches/features/0216-Flush-location-while-knockback.patch
         // License described in Leaf-Flush-location-while-knockback.patch
