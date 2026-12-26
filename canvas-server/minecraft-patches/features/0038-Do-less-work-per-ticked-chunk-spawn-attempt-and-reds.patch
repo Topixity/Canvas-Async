@@ -1,0 +1,1278 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:53:56 +0100
+Subject: [PATCH] Do less work per ticked chunk, spawn attempt and redstone
+ change
+
+- Only look at chunk tickets which expire
+- Only look at chunk sections with randomly ticking blocks
+- Count mobs without visiting all chunks
+- Skip the biome noise where only one biome is possible
+- Less work per natural spawn attempt
+- Do not evaluate unchanged redstone wires again
+- Stop looking for a slope behind the closest one
+- Find the nearest player of a spawn attempt without touching the players
+- Skip the biome noise at chunk borders too
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+index 062c48d9bd76d547db20bd50bffa541a15151a09..a9570b307cfb0687a2c073b262537b6f24024a2b 100644
+--- a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
++++ b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+@@ -175,6 +175,18 @@ public final class NearbyPlayers {
+         players[NearbyMapType.SPAWN_RANGE.ordinal()].update(chunk.x(), chunk.z(), ChunkTickConstants.PLAYER_SPAWN_TRACK_RANGE); // Moonrise - chunk tick iteration
+     }
+ 
++    // Canvas start - positions of the players for natural spawning
++    public int canvas$getPlayerCount() {
++        return this.players.size();
++    }
++
++    public boolean canvas$isTrackedAt(final ServerPlayer player, final NearbyMapType type, final int chunkX, final int chunkZ, final int distance) {
++        final TrackedPlayer[] trackers = this.players.get(player);
++        final TrackedPlayer tracker = trackers == null ? null : trackers[type.ordinal()];
++        return tracker != null && tracker.getLastChunkX() == chunkX && tracker.getLastChunkZ() == chunkZ && tracker.getLastDistance() == distance;
++    }
++    // Canvas end - positions of the players for natural spawning
++
+     public TrackedChunk getChunk(final ChunkPos pos) {
+         return this.byChunk.get(CoordinateUtils.getChunkKey(pos));
+     }
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+index d86fd169a8713ed2422f1d45d4a3dc0c79258990..89dc0ce3fa5700c0a025436ebb27ac8fd8bd4ce2 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+@@ -28,8 +28,6 @@ import com.google.gson.JsonObject;
+ import com.mojang.logging.LogUtils;
+ import it.unimi.dsi.fastutil.longs.Long2ByteLinkedOpenHashMap;
+ import it.unimi.dsi.fastutil.longs.Long2ByteMap;
+-import it.unimi.dsi.fastutil.longs.Long2IntMap;
+-import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+ import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+ import it.unimi.dsi.fastutil.longs.LongArrayList;
+@@ -78,7 +76,26 @@ public final class ChunkHolderManager {
+     public final ReentrantAreaLock ticketLockArea;
+ 
+     private final ConcurrentChainedLong2ReferenceHashTable<TicketSet> tickets = ConcurrentChainedLong2ReferenceHashTable.createWithCapacity(ConcurrentChainedLong2ReferenceHashTable.defaultCapacity(), 0.25f);
+-    private final ConcurrentChainedLong2ReferenceHashTable<Long2IntOpenHashMap> sectionToChunkToExpireCount = new ConcurrentChainedLong2ReferenceHashTable<>();
++    // Canvas start - only look at tickets which expire
++    // The remove delay of a ticket with a timeout is the value of ExpireSection#clock at which it expires, as long as the ticket
++    // is in the ticket map. So a tick without expiring tickets does not have to look at the tickets.
++    private static final boolean VERIFY_TICKETS = Boolean.getBoolean("canvas.verify.tickets");
++
++    private static final class ExpireSection {
++        // the iteration order only depends on the keys and the order of the modifications
++        private final Long2ObjectOpenHashMap<ExpireEntry> chunks = new Long2ObjectOpenHashMap<>();
++        private long clock; // number of ticks of this section
++        private long next = Long.MAX_VALUE; // no ticket in this section expires before
++        private final it.unimi.dsi.fastutil.objects.Reference2LongOpenHashMap<Ticket> verify = VERIFY_TICKETS ? new it.unimi.dsi.fastutil.objects.Reference2LongOpenHashMap<>() : null; // ticks left
++    }
++
++    private static final class ExpireEntry {
++        private int count; // tickets with a timeout
++        private long next = Long.MAX_VALUE; // none of them expires before
++    }
++
++    private final ConcurrentChainedLong2ReferenceHashTable<ExpireSection> sectionToChunkToExpireCount = new ConcurrentChainedLong2ReferenceHashTable<>();
++    // Canvas end - only look at tickets which expire
+     final ChunkUnloadQueue unloadQueue;
+ 
+     private final ConcurrentChainedLong2ReferenceHashTable<NewChunkHolder> chunkHolders = ConcurrentChainedLong2ReferenceHashTable.createWithCapacity(ConcurrentChainedLong2ReferenceHashTable.defaultCapacity(), 0.25f);
+@@ -593,7 +610,15 @@ public final class ChunkHolderManager {
+         try {
+             final TicketSet tickets = this.tickets.get(coordinate);
+ 
+-            return tickets != null ? tickets.first().toString() : "no_ticket";
++            // Canvas start - only look at tickets which expire
++            if (tickets == null) {
++                return "no_ticket";
++            }
++            final Ticket first = tickets.first();
++            final Ticket ret = new Ticket(first.getType(), first.getTicketLevel(), this.getTicksLeft(coordinate, first));
++            ((ChunkSystemTicket)(Object)ret).moonrise$setIdentifier(((ChunkSystemTicket<?>)(Object)first).moonrise$getIdentifier());
++            return ret.toString();
++            // Canvas end - only look at tickets which expire
+         } finally {
+             if (ticketLock != null) {
+                 this.ticketLockArea.unlock(ticketLock);
+@@ -726,40 +751,97 @@ public final class ChunkHolderManager {
+         return this.addTicketAtLevel(type, CoordinateUtils.getChunkKey(chunkX, chunkZ), level, identifier);
+     }
+ 
+-    private void addExpireCount(final int chunkX, final int chunkZ) {
+-        final long chunkKey = CoordinateUtils.getChunkKey(chunkX, chunkZ);
+-
++    // Canvas start - only look at tickets which expire
++    private long getExpireSectionKey(final int chunkX, final int chunkZ) {
+         final int sectionShift = ((ChunkSystemServerLevel)this.world).moonrise$getRegionChunkShift();
+-        final long sectionKey = CoordinateUtils.getChunkKey(
++        return CoordinateUtils.getChunkKey(
+             chunkX >> sectionShift,
+             chunkZ >> sectionShift
+         );
+-
+-        this.sectionToChunkToExpireCount.computeIfAbsent(sectionKey, (final long keyInMap) -> {
+-            return new Long2IntOpenHashMap();
+-        }).addTo(chunkKey, 1);
+     }
+ 
+-    private void removeExpireCount(final int chunkX, final int chunkZ) {
++    // must hold the ticket lock for the chunk
++    private void addExpiringTicket(final int chunkX, final int chunkZ, final Ticket ticket, final long removeDelay, final boolean increaseCount) {
++        final ExpireSection section = this.sectionToChunkToExpireCount.computeIfAbsent(this.getExpireSectionKey(chunkX, chunkZ), (final long keyInMap) -> {
++            return new ExpireSection();
++        });
+         final long chunkKey = CoordinateUtils.getChunkKey(chunkX, chunkZ);
++        ExpireEntry entry = section.chunks.get(chunkKey);
++        if (entry == null) {
++            section.chunks.put(chunkKey, entry = new ExpireEntry());
++        }
++        if (increaseCount) {
++            ++entry.count;
++        }
+ 
+-        final int sectionShift = ((ChunkSystemServerLevel)this.world).moonrise$getRegionChunkShift();
+-        final long sectionKey = CoordinateUtils.getChunkKey(
+-            chunkX >> sectionShift,
+-            chunkZ >> sectionShift
+-        );
++        final long expiresAt = removeDelay > Long.MAX_VALUE - section.clock ? Long.MAX_VALUE : section.clock + removeDelay;
++        ((ChunkSystemTicket<?>)(Object)ticket).moonrise$setRemoveDelay(expiresAt);
++        entry.next = Math.min(entry.next, expiresAt);
++        section.next = Math.min(section.next, expiresAt);
++        if (VERIFY_TICKETS) {
++            section.verify.put(ticket, removeDelay);
++        }
++    }
+ 
+-        final Long2IntOpenHashMap removeCounts = this.sectionToChunkToExpireCount.get(sectionKey);
+-        final int prevCount = removeCounts.addTo(chunkKey, -1);
++    // must hold the ticket lock for the chunk
++    private void removeExpiringTicket(final int chunkX, final int chunkZ, final Ticket ticket, final boolean decreaseCount) {
++        final long sectionKey = this.getExpireSectionKey(chunkX, chunkZ);
++        final ExpireSection section = this.sectionToChunkToExpireCount.get(sectionKey);
++        if (VERIFY_TICKETS && !section.verify.containsKey(ticket)) {
++            LOGGER.error("VERIFY tickets: removed ticket " + ticket + " is not known");
++        }
++        if (VERIFY_TICKETS) {
++            section.verify.removeLong(ticket);
++        }
++        if (!decreaseCount) {
++            return;
++        }
+ 
+-        if (prevCount == 1) {
+-            removeCounts.remove(chunkKey);
+-            if (removeCounts.isEmpty()) {
++        // note: the next expire time may be too early after this, it is corrected at that time
++        final long chunkKey = CoordinateUtils.getChunkKey(chunkX, chunkZ);
++        if (--section.chunks.get(chunkKey).count == 0) {
++            section.chunks.remove(chunkKey);
++            if (section.chunks.isEmpty()) {
+                 this.sectionToChunkToExpireCount.remove(sectionKey);
+             }
+         }
+     }
+ 
++    // must hold the ticket lock for the chunk
++    private long getTicksLeft(final long chunkKey, final Ticket ticket) {
++        final long removeDelay = ((ChunkSystemTicket<?>)(Object)ticket).moonrise$getRemoveDelay();
++        final ExpireSection section = this.sectionToChunkToExpireCount.get(
++            this.getExpireSectionKey(CoordinateUtils.getChunkX(chunkKey), CoordinateUtils.getChunkZ(chunkKey))
++        );
++        return removeDelay == NO_TIMEOUT_MARKER || section == null ? removeDelay : removeDelay - section.clock;
++    }
++
++    // counts the ticks of every ticket, like before
++    private static void verifyExpired(final ExpireSection section, final List<Ticket> expired) {
++        final it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<Ticket> expected = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>();
++        for (final Iterator<it.unimi.dsi.fastutil.objects.Reference2LongMap.Entry<Ticket>> iterator = section.verify.reference2LongEntrySet().fastIterator(); iterator.hasNext();) {
++            final it.unimi.dsi.fastutil.objects.Reference2LongMap.Entry<Ticket> entry = iterator.next();
++            final long ticksLeft = entry.getLongValue() - 1L;
++            if (ticksLeft <= 0L) {
++                expected.add(entry.getKey());
++                iterator.remove();
++            } else {
++                entry.setValue(ticksLeft);
++            }
++        }
++        if (expected.size() != expired.size() || !expected.containsAll(expired)) {
++            LOGGER.error("VERIFY tickets: expired " + expired + ", expected " + expected);
++        }
++        int count = 0;
++        for (final ExpireEntry entry : section.chunks.values()) {
++            count += entry.count;
++        }
++        if (count != section.verify.size()) {
++            LOGGER.error("VERIFY tickets: " + count + " tickets with a timeout, expected " + section.verify.size());
++        }
++    }
++    // Canvas end - only look at tickets which expire
++
+     // supposed to return true if the ticket was added and did not replace another
+     // but, we always return false if the ticket cannot be added
+     public <T> boolean addTicketAtLevel(final TicketType type, final long chunk, final int level, final T identifier) {
+@@ -788,19 +870,20 @@ public final class ChunkHolderManager {
+             final int levelAfter = getTicketLevelAt(ticketsAtChunk);
+ 
+             if (current != ticket) {
+-                final long oldRemoveDelay = ((ChunkSystemTicket<T>)(Object)current).moonrise$getRemoveDelay();
+-                if (removeDelay != oldRemoveDelay) {
+-                    if (oldRemoveDelay != NO_TIMEOUT_MARKER && removeDelay == NO_TIMEOUT_MARKER) {
+-                        this.removeExpireCount(chunkX, chunkZ);
+-                    } else if (oldRemoveDelay == NO_TIMEOUT_MARKER) {
+-                        // since old != new, we have that NO_TIMEOUT_MARKER != new
+-                        this.addExpireCount(chunkX, chunkZ);
+-                    }
++                // Canvas start - only look at tickets which expire
++                final boolean oldExpires = ((ChunkSystemTicket<T>)(Object)current).moonrise$getRemoveDelay() != NO_TIMEOUT_MARKER;
++                final boolean newExpires = removeDelay != NO_TIMEOUT_MARKER;
++                if (oldExpires) {
++                    this.removeExpiringTicket(chunkX, chunkZ, current, !newExpires);
++                }
++                if (newExpires) {
++                    this.addExpiringTicket(chunkX, chunkZ, ticket, removeDelay, !oldExpires);
+                 }
+             } else {
+                 if (removeDelay != NO_TIMEOUT_MARKER) {
+-                    this.addExpireCount(chunkX, chunkZ);
++                    this.addExpiringTicket(chunkX, chunkZ, ticket, removeDelay, true);
+                 }
++                // Canvas end - only look at tickets which expire
+                 this.addTicketCounter(type, chunk);
+             }
+ 
+@@ -875,7 +958,7 @@ public final class ChunkHolderManager {
+             if (oldLevel != newLevel) {
+                 final Ticket unknownTicket = new Ticket(TicketType.UNKNOWN, level);
+                 if (ticketsAtChunk.add(unknownTicket)) {
+-                    this.addExpireCount(chunkX, chunkZ);
++                    this.addExpiringTicket(chunkX, chunkZ, unknownTicket, ((ChunkSystemTicket<?>)(Object)unknownTicket).moonrise$getRemoveDelay(), true); // Canvas - only look at tickets which expire
+                     this.addTicketCounter(TicketType.UNKNOWN, chunk);
+                 } else {
+                     throw new IllegalStateException("Should have been able to add " + unknownTicket + " to " + ticketsAtChunk);
+@@ -884,7 +967,7 @@ public final class ChunkHolderManager {
+ 
+             final long removeDelay = ((ChunkSystemTicket<T>)(Object)ticket).moonrise$getRemoveDelay();
+             if (removeDelay != NO_TIMEOUT_MARKER) {
+-                this.removeExpireCount(chunkX, chunkZ);
++                this.removeExpiringTicket(chunkX, chunkZ, ticket, true); // Canvas - only look at tickets which expire
+             }
+ 
+             this.removeTicketCounter(type, chunk);
+@@ -980,6 +1063,14 @@ public final class ChunkHolderManager {
+         }
+     }
+ 
++    // Canvas start - only look at tickets which expire
++    // ret true if expired
++    public static boolean isExpired(final Ticket ticket, final long clock) {
++        final long expiresAt = ((ChunkSystemTicket<?>)(Object)ticket).moonrise$getRemoveDelay();
++        return expiresAt != NO_TIMEOUT_MARKER && expiresAt <= clock;
++    }
++    // Canvas end - only look at tickets which expire
++
+     // ret true if expired
+     public static boolean tickTicket(final Ticket ticket) {
+         long removeDelay = ((ChunkSystemTicket<?>)(Object)ticket).moonrise$getRemoveDelay();
+@@ -1028,60 +1119,70 @@ public final class ChunkHolderManager {
+             );
+ 
+             try {
+-                final Long2IntOpenHashMap chunkToExpireCount = this.sectionToChunkToExpireCount.get(sectionKey);
+-                if (chunkToExpireCount == null) {
++                // Canvas start - only look at tickets which expire
++                final ExpireSection section = this.sectionToChunkToExpireCount.get(sectionKey);
++                if (section == null) {
+                     // lost to some race
+                     continue;
+                 }
+ 
+-                for (final Iterator<Long2IntMap.Entry> iterator1 = chunkToExpireCount.long2IntEntrySet().fastIterator(); iterator1.hasNext();) {
+-                    final Long2IntMap.Entry entry = iterator1.next();
+-
+-                    final long chunkKey = entry.getLongKey();
+-                    final int expireCount = entry.getIntValue();
+-
+-                    final TicketSet tickets = this.tickets.get(chunkKey);
+-                    final Ticket firstBefore = tickets.isEmpty() ? null : tickets.first(); // Canvas - only compare ticket levels when a ticket expired
+-
+-                    if (tickets.size() > removedList.length) {
+-                        removedList = new Ticket[tickets.size()];
+-                    }
+-                    final int removed = tickets.expireAndRemoveInto(removedList);
+-                    // Canvas start - only compare ticket levels when a ticket expired
+-                    if (removed == 0) {
+-                        continue;
+-                    }
+-                    final int levelBefore = firstBefore.getTicketLevel();
+-                    // Canvas end - only compare ticket levels when a ticket expired
+-                    final int levelAfter = getTicketLevelAt(tickets);
++                final long clock = ++section.clock;
++                final List<Ticket> verifyExpired = VERIFY_TICKETS ? new ArrayList<>() : null;
++                if (clock >= section.next) {
++                    long nextInSection = Long.MAX_VALUE;
++                    for (final Iterator<Long2ObjectMap.Entry<ExpireEntry>> iterator1 = section.chunks.long2ObjectEntrySet().fastIterator(); iterator1.hasNext();) {
++                        final Long2ObjectMap.Entry<ExpireEntry> mapEntry = iterator1.next();
++                        final ExpireEntry entry = mapEntry.getValue();
++                        if (clock < entry.next) {
++                            nextInSection = Math.min(nextInSection, entry.next);
++                            continue;
++                        }
+ 
+-                    if (tickets.isEmpty()) {
+-                        this.tickets.remove(chunkKey);
+-                    }
+-                    if (levelBefore != levelAfter) {
+-                        this.updateTicketLevel(chunkKey, levelAfter);
+-                    }
++                        final long chunkKey = mapEntry.getLongKey();
++                        final TicketSet tickets = this.tickets.get(chunkKey);
++                        final Ticket firstBefore = tickets.isEmpty() ? null : tickets.first();
+ 
+-                    final int newExpireCount = expireCount - removed;
++                        if (tickets.size() > removedList.length) {
++                            removedList = new Ticket[tickets.size()];
++                        }
++                        final int removed = tickets.expireAndRemoveInto(removedList, clock);
++                        entry.next = tickets.getNextExpire();
++                        nextInSection = Math.min(nextInSection, entry.next);
++                        if (removed == 0) {
++                            continue;
++                        }
++                        if (VERIFY_TICKETS) {
++                            verifyExpired.addAll(java.util.Arrays.asList(removedList).subList(0, removed));
++                        }
++                        final int levelBefore = firstBefore.getTicketLevel();
++                        final int levelAfter = getTicketLevelAt(tickets);
+ 
+-                    if (newExpireCount == expireCount) {
+-                        continue;
+-                    }
++                        if (tickets.isEmpty()) {
++                            this.tickets.remove(chunkKey);
++                        }
++                        if (levelBefore != levelAfter) {
++                            this.updateTicketLevel(chunkKey, levelAfter);
++                        }
+ 
+-                    if (newExpireCount != 0) {
+-                        entry.setValue(newExpireCount);
+-                    } else {
+-                        iterator1.remove();
+-                    }
++                        entry.count -= removed;
++                        if (entry.count == 0) {
++                            iterator1.remove();
++                        }
+ 
+-                    for (int i = 0; i < removed; ++i) {
+-                        this.removeTicketCounter(removedList[i].getType(), chunkKey);
++                        for (int i = 0; i < removed; ++i) {
++                            this.removeTicketCounter(removedList[i].getType(), chunkKey);
++                        }
+                     }
++                    section.next = nextInSection;
++                }
++                if (VERIFY_TICKETS) {
++                    verifyExpired(section, verifyExpired);
+                 }
+ 
+-                if (chunkToExpireCount.isEmpty()) {
++                if (section.chunks.isEmpty()) {
+                     this.sectionToChunkToExpireCount.remove(sectionKey);
+                 }
++                // Canvas end - only look at tickets which expire
+ 
+                 // In order to prevent a race condition where an off-thread invokes processTicketUpdates(), we need to process ticket updates here
+                 // so that we catch any additions to the changed full status list. If an off-thread were to process tickets here, it would not be guaranteed
+@@ -1828,7 +1929,7 @@ public final class ChunkHolderManager {
+                 ticketSerialized.addProperty("type", ticket.getType().toString());
+                 ticketSerialized.addProperty("level", Integer.valueOf(ticket.getTicketLevel()));
+                 ticketSerialized.addProperty("identifier", Objects.toString(((ChunkSystemTicket<?>)(Object)ticket).moonrise$getIdentifier()));
+-                ticketSerialized.addProperty("remove_tick", Long.valueOf(((ChunkSystemTicket<?>)(Object)ticket).moonrise$getRemoveDelay()));
++                ticketSerialized.addProperty("remove_tick", Long.valueOf(this.getTicksLeft(coordinate, ticket))); // Canvas - only look at tickets which expire
+             }
+         }
+ 
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/util/stream/TicketSet.java b/ca/spottedleaf/moonrise/patches/chunk_system/util/stream/TicketSet.java
+index d8db8894324276eb3ec58b4883c5635b44c57847..899b00a5b5300436803ded0afc836616091db053 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/util/stream/TicketSet.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/util/stream/TicketSet.java
+@@ -210,6 +210,59 @@ public final class TicketSet extends AbstractSet<Ticket> {
+         return removed;
+     }
+ 
++    // Canvas start - only look at tickets which expire
++    public int expireAndRemoveInto(final Ticket[] array, final long clock) {
++        Objects.checkFromIndexSize(0, this.size, array.length);
++
++        int removed = 0;
++        int i = 0;
++        final int len = this.size;
++        final Ticket[] tickets = this.tickets;
++
++        for (;;) {
++            if (i >= len) {
++                return removed;
++            }
++
++            final Ticket ticket = tickets[i++];
++            if (!ChunkHolderManager.isExpired(ticket, clock)) {
++                continue;
++            }
++            array[removed++] = ticket;
++            break;
++        }
++
++        // we only want to write back to backingArray if we really need to
++
++        int lastIndex = i - 1; // this is where new elements are shifted to
++
++        for (; i < len; ++i) {
++            final Ticket curr = tickets[i];
++            if (!ChunkHolderManager.isExpired(curr, clock)) { // if test throws we're screwed
++                tickets[lastIndex++] = curr;
++            } else {
++                array[removed++] = curr;
++            }
++        }
++
++        // cleanup end
++        Arrays.fill(tickets, lastIndex, len, null);
++        this.size = lastIndex;
++        return removed;
++    }
++
++    public long getNextExpire() {
++        long ret = Long.MAX_VALUE;
++        for (int i = 0, len = this.size; i < len; ++i) {
++            final long expiresAt = ((ChunkSystemTicket<?>)(Object)this.tickets[i]).moonrise$getRemoveDelay();
++            if (expiresAt != Long.MIN_VALUE) { // no timeout
++                ret = Math.min(ret, expiresAt);
++            }
++        }
++        return ret;
++    }
++    // Canvas end - only look at tickets which expire
++
+     @Override
+     public Iterator<Ticket> iterator() {
+         return new Itr();
+diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+index 5bf463a2eec9226cd678c3faef0671356e734c68..517859c84c9aef6e5417e49ca972f4f3c92f15af 100644
+--- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
++++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+@@ -475,6 +475,7 @@ public final class RegionizedWorldData {
+     // From Level
+     public boolean populating;
+     public final CollectingNeighborUpdater neighborUpdater;
++    public final io.canvasmc.canvas.world.entity.SpawnPlayers canvas$spawnPlayers = new io.canvasmc.canvas.world.entity.SpawnPlayers(); // Canvas - positions of the players for natural spawning
+     public boolean captureBlockStates = false;
+     public boolean captureTreeGeneration = false;
+     public final Map<BlockPos, CraftBlockState> capturedBlockStates = new it.unimi.dsi.fastutil.objects.Object2ObjectLinkedOpenHashMap<>(); // Paper // Canvas - optimized collection
+@@ -758,6 +759,12 @@ public final class RegionizedWorldData {
+         return this.loadedEntities;
+     }
+ 
++    // Canvas start - count mobs without visiting all chunks
++    public ReferenceList<Entity> canvas$getLoadedEntityList() {
++        return this.loadedEntities;
++    }
++    // Canvas end - count mobs without visiting all chunks
++
+     public void addEntityTickingEntity(final Entity entity) {
+         if (!TickThread.isTickThreadFor(entity)) {
+             throw new IllegalArgumentException("Entity " + entity + " is not under this region's control");
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index 9b647308a1bcc3dc27b60b0cd75e9d2d00bebb18..4cf43143499907418caf5cb8359679005b6bf8a2 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -600,10 +600,12 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+             // if (!this.level.paperConfig().entities.spawning.perPlayerMobSpawns) Util.shuffle(spawningChunks, this.level.getRandom()); // Paper - Optional per player mob spawns; do not need this when per-player is enabled // Canvas - optimize collect spawning chunks
+             // Paper end - chunk tick iteration optimisation
+ 
++            regionizedWorldData.canvas$spawnPlayers.begin(); // Canvas - positions of the players for natural spawning
+             for (LevelChunk chunk : spawningChunks) {
+                 this.tickSpawningChunk(chunk, spawningCategories, spawnCookie);
+             }
+         } finally {
++            regionizedWorldData.canvas$spawnPlayers.end(); // Canvas - positions of the players for natural spawning
+             regionizedWorldData.getCanvasWorldData().natureSpawnChunkMap.clear(); // Canvas - optimize collect spawning chunks
+             spawningChunks.clear();
+         }
+@@ -615,14 +617,18 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     }
+ 
+     private void tickSpawningChunk(final LevelChunk chunk, final List<MobCategory> spawningCategories, final NaturalSpawner.SpawnState spawnCookie) {
+-        ChunkPos chunkPos = chunk.getPos();
+         chunk.incrementInhabitedTime();
+         if (true) { // Paper - rewrite chunk system
+             this.level.tickThunder(chunk);
+         }
+ 
+         if (!spawningCategories.isEmpty()) {
+-            if (this.level.getWorldBorder().isWithinBounds(chunkPos)) { // Paper - rewrite chunk system
++            // Canvas start - optimize natural spawning - no need for the position object
++            final net.minecraft.world.level.border.WorldBorder border = this.level.getWorldBorder();
++            final int minX = chunk.locX << 4;
++            final int minZ = chunk.locZ << 4;
++            if (border.isWithinBounds(minX, minZ) && border.isWithinBounds(minX + 15, minZ + 15)) { // Paper - rewrite chunk system
++            // Canvas end - optimize natural spawning
+                 NaturalSpawner.spawnForChunk(this.level, chunk, spawnCookie, spawningCategories);
+             }
+         }
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 0f40f23fc0c215605f0b445f465894829e5eccbe..26e7a0ce5be3030655265232c28e11fa4cc97647 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -1134,24 +1134,36 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         final int minSection = ca.spottedleaf.moonrise.common.util.WorldUtil.getMinSection(this);
+         final boolean doubleTickFluids = !ca.spottedleaf.moonrise.common.PlatformHooks.get().configFixMC224294();
+ 
+-        final ChunkPos cpos = chunk.getPos();
+-        final int offsetX = cpos.x() << 4;
+-        final int offsetZ = cpos.z() << 4;
++        final int offsetX = chunk.locX << 4;
++        final int offsetZ = chunk.locZ << 4;
+ 
+         final net.minecraft.util.RandomSource random = worldData.simpleUnsafeLocalRandom;
+ 
++        // Canvas start - only look at sections with randomly ticking blocks
++        final io.canvasmc.canvas.world.chunk.RandomTickSections tickingSections =
++            sections.length <= io.canvasmc.canvas.world.chunk.RandomTickSections.MAX_SECTIONS ? chunk.canvas$getRandomTickSections() : null;
++        long tickingBits = tickingSections == null ? 0L : tickingSections.get(sections);
++        // Canvas end - only look at sections with randomly ticking blocks
+         for (int sectionIndex = 0, sectionsLen = sections.length; sectionIndex < sectionsLen; sectionIndex++) {
+-            final LevelChunkSection section = sections[sectionIndex];
+-            if (!section.isRandomlyTickingBlocks()) {
+-                continue;
++            // Canvas start - only look at sections with randomly ticking blocks
++            final int tickingBlocks;
++            if (tickingSections != null) {
++                final long remaining = tickingBits & (-1L << sectionIndex);
++                if (remaining == 0L) {
++                    break;
++                }
++                sectionIndex = Long.numberOfTrailingZeros(remaining);
++                tickingBlocks = tickingSections.getCount(sectionIndex);
++            } else {
++                final LevelChunkSection section = sections[sectionIndex];
++                if (!section.isRandomlyTickingBlocks()) {
++                    continue;
++                }
++                tickingBlocks = section.canvas$getTickingBlocks().size();
++                if (tickingBlocks == 0) continue;
+             }
+-
+-            final var states = section.getStates();
+-            final var tickList = ((ca.spottedleaf.moonrise.patches.block_counting.BlockCountingChunkSection)section).moonrise$getTickingBlockList();
+-            final int tickingBlocks = tickList.size();
+-            if (tickingBlocks == 0) continue;
+-
+-            final int offsetY = (sectionIndex + minSection) << 4;
++            LevelChunkSection section = null; // looked up when a block is selected
++            // Canvas end - only look at sections with randomly ticking blocks
+ 
+             // cached rng for block selection
+             long rndCache = random.nextLong();
+@@ -1167,12 +1179,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+                 final int index = (int)((rndCache >>> bitsLeft) & 0xFFF);
+                 if (index >= tickingBlocks) continue;
+ 
+-                final int location = (int)tickList.getRaw(index) & 0xFFFF;
+-                final BlockState state = states.get(location);
++                if (section == null) section = sections[sectionIndex]; // Canvas - only look at sections with randomly ticking blocks
++                final int location = (int)section.canvas$getTickingBlocks().getRaw(index) & 0xFFFF; // Canvas - only look at sections with randomly ticking blocks
++                final BlockState state = section.getStates().get(location); // Canvas - only look at sections with randomly ticking blocks
+ 
+                 final BlockPos pos = new BlockPos(
+                     (location & 15) | offsetX,
+-                    ((location >>> 8) & 15) | offsetY,
++                    ((location >>> 8) & 15) | (sectionIndex + minSection) << 4, // Canvas - only look at sections with randomly ticking blocks
+                     ((location >>> 4) & 15) | offsetZ
+                 );
+ 
+@@ -1184,15 +1197,21 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+                     }
+                 }
+             }
++            // Canvas start - only look at sections with randomly ticking blocks
++            if (section != null && tickingSections != null) {
++                tickingBits = tickingSections.get(sections); // the blocks which ticked may have changed the sections above
++            }
++            // Canvas end - only look at sections with randomly ticking blocks
+         }
+     }
+     // Canvas end - optimize random tick
+     // Paper end - optimise random ticking
+ 
+     public void tickChunk(final LevelChunk chunk, final int tickSpeed, io.papermc.paper.threadedregions.RegionizedWorldData worldData) { // Canvas - optimize random tick
+-        ChunkPos chunkPos = chunk.getPos();
+-        int minX = chunkPos.getMinBlockX();
+-        int minZ = chunkPos.getMinBlockZ();
++        // Canvas start - only look at sections with randomly ticking blocks - no need for the position object
++        int minX = chunk.locX << 4;
++        int minZ = chunk.locZ << 4;
++        // Canvas end - only look at sections with randomly ticking blocks
+ 
+         if (!this.paperConfig().environment.disableIceAndSnow) { // Paper - Option to disable ice and snow
+         for (int i = 0; i < tickSpeed; i++) {
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index 29ac38cd5dd8d1f5b3587c4ed1b0a865ace276b7..54e10a2abe1f6b3a7246ab768f8e6a5cdd51a105 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -198,13 +198,32 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+ 
+     public final boolean canvas$isRedstoneConductor(final BlockState state, final int x, final int y, final int z) {
+         final int flags = state.tagFlag;
++        // Canvas start - do not evaluate unchanged wires again
++        if ((flags & io.canvasmc.canvas.world.block.BlockTags.STATE_ONLY_SIGNAL) == 0) {
++            this.canvas$onVariableSignal();
++        }
++        // Canvas end - do not evaluate unchanged wires again
+         return (flags & io.canvasmc.canvas.world.block.BlockTags.CONSTANT_REDSTONE_CONDUCTOR) != 0
+             ? (flags & io.canvasmc.canvas.world.block.BlockTags.REDSTONE_CONDUCTOR) != 0
+             : state.isRedstoneConductor(this, new BlockPos(x, y, z));
+     }
+ 
++    // Canvas start - do not evaluate unchanged wires again
++    private void canvas$onVariableSignal() {
++        final io.papermc.paper.threadedregions.RegionizedWorldData worldData = this.getCurrentWorldData();
++        if (worldData != null) {
++            worldData.neighborUpdater.canvas$onVariableSignal();
++        }
++    }
++    // Canvas end - do not evaluate unchanged wires again
++
+     private int canvas$getDirectSignal(final LevelChunk chunk, final int x, final int y, final int z, final Direction direction) {
+         final BlockState state = this.canvas$getSignalState(chunk, x, y, z);
++        // Canvas start - do not evaluate unchanged wires again
++        if ((state.tagFlag & io.canvasmc.canvas.world.block.BlockTags.STATE_ONLY_SIGNAL) == 0) {
++            this.canvas$onVariableSignal();
++        }
++        // Canvas end - do not evaluate unchanged wires again
+         return (state.tagFlag & io.canvasmc.canvas.world.block.BlockTags.NO_SIGNAL) != 0
+             ? net.minecraft.world.level.redstone.Redstone.SIGNAL_MIN
+             : state.getDirectSignal(this, new BlockPos(x, y, z), direction);
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index 2a1c59698bfc5e2372068651c799a525c7972131..d5433fab7374d7db04927f041829752fbdb40691 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -107,6 +107,11 @@ public final class NaturalSpawner {
+ 
+         // Canvas start - optimize natural spawning
+         final boolean perPlayerMobSpawning = worldData.world.paperConfig().entities.spawning.perPlayerMobSpawns;
++        // Canvas start - count mobs without visiting all chunks
++        if (perPlayerMobSpawning && countMobs && localMobCapCalculator == null && canvas$countMobs(level, worldData, mobCounts)) {
++            return new NaturalSpawner.SpawnState(spawnableChunkCount, mobCounts, spawnPotential, null, worldData, limits, rawLimits);
++        }
++        // Canvas end - count mobs without visiting all chunks
+         // optimized iteration path, go by chunks
+         for (LevelChunk chunk : worldData.getChunks().getRawDataUnchecked()) {
+             if (chunk == null) continue; // unlikely, but check to be sure
+@@ -168,6 +173,87 @@ public final class NaturalSpawner {
+         return new NaturalSpawner.SpawnState(spawnableChunkCount, mobCounts, spawnPotential, localMobCapCalculator, worldData, limits, rawLimits); // Canvas - optimize natural spawning
+     }
+ 
++    // Canvas start - count mobs without visiting all chunks
++    private static final boolean CANVAS$VERIFY_COUNT = Boolean.getBoolean("canvas.verify.mobcount");
++
++    /**
++     * Same as the loop over all chunks in createState for per player mob spawns, but goes through the entities of the region.
++     * The order only matters for the spawn potential, so this gives up when a mob has a spawn cost at its position.
++     *
++     * @return false if nothing was counted
++     */
++    private static boolean canvas$countMobs(
++        final ServerLevel level, final io.papermc.paper.threadedregions.RegionizedWorldData worldData, final Object2IntOpenHashMap<MobCategory> mobCounts
++    ) {
++        final ca.spottedleaf.moonrise.common.list.ReferenceList<Entity> entities = worldData.canvas$getLoadedEntityList();
++        final Entity[] raw = entities.getRawDataUnchecked();
++        final int size = entities.size();
++        final boolean countAll = level.paperConfig().entities.spawning.countAllMobsForSpawning;
++
++        final Entity[] counted = new Entity[size];
++        int countedSize = 0;
++        for (int i = 0; i < size; ++i) {
++            final Entity entity = raw[i];
++            final EntityType<?> type = entity.getType();
++            if (type.getCategory() == MobCategory.MISC) {
++                continue;
++            }
++            if (!countAll && entity.spawnReason != org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.NATURAL
++                && entity.spawnReason != org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.CHUNK_GEN) {
++                continue;
++            }
++            if (entity instanceof Mob mob && (mob.isPersistenceRequired() || mob.requiresCustomPersistence())) {
++                continue;
++            }
++            if (type.canvas$mayHaveSpawnCost
++                && level.environmentAttributes().getValue(EnvironmentAttributes.NATURAL_MOB_SPAWNS, entity.blockPosition()).getMobSpawnCost(type) != null) {
++                return false;
++            }
++            counted[countedSize++] = entity;
++        }
++
++        final int[] counts = new int[SPAWNING_CATEGORIES.length];
++        final net.minecraft.server.level.ChunkMap chunkMap = level.getChunkSource().chunkMap;
++        for (int i = 0; i < countedSize; ++i) {
++            ++counts[counted[i].getType().getCategory().ordinal()];
++            chunkMap.updatePlayerMobTypeMap(counted[i]);
++        }
++        for (final MobCategory category : SPAWNING_CATEGORIES) {
++            if (counts[category.ordinal()] != 0) {
++                mobCounts.put(category, counts[category.ordinal()]);
++            }
++        }
++
++        if (CANVAS$VERIFY_COUNT) {
++            canvas$verifyCount(worldData, counted, countedSize);
++        }
++        return true;
++    }
++
++    private static void canvas$verifyCount(final io.papermc.paper.threadedregions.RegionizedWorldData worldData, final Entity[] counted, final int countedSize) {
++        final it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<Entity> actual = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>(counted, 0, countedSize);
++        int expected = 0;
++        for (final LevelChunk chunk : worldData.getChunks()) {
++            for (final Entity entity : chunk.moonrise$getChunkHolder().getEntityChunk().getEntityArr()) {
++                if (entity == null || entity.getType().getCategory() == MobCategory.MISC
++                    || entity instanceof Mob mob && (mob.isPersistenceRequired() || mob.requiresCustomPersistence())
++                    || !worldData.world.paperConfig().entities.spawning.countAllMobsForSpawning
++                        && entity.spawnReason != org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.NATURAL
++                        && entity.spawnReason != org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.CHUNK_GEN) {
++                    continue;
++                }
++                ++expected;
++                if (!actual.contains(entity)) {
++                    LOGGER.error("VERIFY mobcount: {} was not counted", entity);
++                }
++            }
++        }
++        if (expected != countedSize) {
++            LOGGER.error("VERIFY mobcount: counted {}, expected {}", countedSize, expected);
++        }
++    }
++    // Canvas end - count mobs without visiting all chunks
++
+     public static List<MobCategory> getFilteredSpawningCategories(
+         final NaturalSpawner.SpawnState state, final boolean spawnFriendlies, final boolean spawnEnemies, final boolean spawnPersistent, final ServerLevel level // CraftBukkit - add level/spawnFriendlies
+     ) {
+@@ -201,10 +287,9 @@ public final class NaturalSpawner {
+         final ServerLevel level, final LevelChunk chunk, final NaturalSpawner.SpawnState state, final List<MobCategory> spawningCategories
+     ) {
+         // Canvas start - optimize natural spawning
+-        final ca.spottedleaf.moonrise.common.misc.NearbyPlayers.TrackedChunk nearby = level.moonrise$getNearbyPlayers().getChunk(chunk.getPos());
++        final ca.spottedleaf.moonrise.common.misc.NearbyPlayers.TrackedChunk nearby = level.moonrise$getNearbyPlayers().getChunk(chunk.locX, chunk.locZ);
+         final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.server.level.ServerPlayer> inRange =
+             nearby == null ? null : nearby.getPlayers(ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.TICK_VIEW_DISTANCE);
+-        net.minecraft.server.level.ServerPlayer closestPlayer = null;
+         // Canvas end - optimize natural spawning
+         for (MobCategory mobCategory : spawningCategories) {
+             // Paper start - Optional per player mob spawns
+@@ -223,7 +308,7 @@ public final class NaturalSpawner {
+                         int diff = limit - level.getChunkSource().chunkMap.getMobCountNear(backingSet[k], mobCategory);
+                         if (diff < minDiff) {
+                             minDiff = diff;
+-                            closestPlayer = backingSet[k];
++                            if (diff <= 0) break; // no spawns, no matter how many mobs the others have
+                         }
+                         // Canvas end - optimize natural spawning
+                     }
+@@ -281,12 +366,11 @@ public final class NaturalSpawner {
+         final io.papermc.paper.threadedregions.RegionizedWorldData regionizedWorldData = spawnState.regionizedWorldData;
+         final ServerLevel world = regionizedWorldData.world;
+ 
+-        final ChunkPos pos = chunk.getPos();
+         final RandomSource random = regionizedWorldData.simpleUnsafeLocalRandom;
+ 
+         // using the min bounds and then adding an RNG with bound of 16 means it won't escape this chunk
+-        int randomX = pos.getMinBlockX() + random.nextInt(16);
+-        int randomZ = pos.getMinBlockZ() + random.nextInt(16);
++        int randomX = (chunk.locX << 4) + random.nextInt(16);
++        int randomZ = (chunk.locZ << 4) + random.nextInt(16);
+         int surfaceY = chunk.getHeight(Heightmap.Types.WORLD_SURFACE, randomX, randomZ) + 1;
+         int randomY = Mth.randomBetweenInclusive(random, world.getMinY(), surfaceY);
+ 
+@@ -410,7 +494,7 @@ public final class NaturalSpawner {
+                     double xx = x + 0.5;
+                     double zz = z + 0.5;
+                     // Canvas start - cheaper nearest player check for spawning
+-                    double nearestPlayerDistanceSqr = io.canvasmc.canvas.world.entity.NearestPlayerLookup.distanceSqrForSpawning(level, posNearbyPlayers, xx, yStart, zz, 576.0); // see isRightDistanceToPlayerAndSpawnPoint
++                    double nearestPlayerDistanceSqr = regionizedWorldData.canvas$spawnPlayers.distanceSqr(level, regionizedWorldData, posNearbyPlayers, xx, yStart, zz, 576.0); // see isRightDistanceToPlayerAndSpawnPoint
+                     if (nearestPlayerDistanceSqr != -1.0) {
+                     // Canvas end - cheaper nearest player check for spawning
+                         if (border.isWithinBounds(pos) && isRightDistanceToPlayerAndSpawnPoint(level, chunk, pos, nearestPlayerDistanceSqr)) { // Paper - don't load chunks for mob spawn // Canvas - reduce chunk lookups
+@@ -602,7 +686,7 @@ public final class NaturalSpawner {
+     ) {
+         return isInNetherFortressBounds(pos, chunk, mobCategory, structureManager) // Canvas - pass chunk
+             ? NetherFortressStructure.FORTRESS_ENEMIES
+-            : generator.getMobsAt(chunk.getLevel(), structureManager, mobCategory, pos); // Canvas - reduce chunk lookup
++            : generator.canvas$getMobsAt(chunk.getLevel(), structureManager, mobCategory, pos, chunk); // Canvas - reduce chunk lookup
+     }
+ 
+     public static boolean isInNetherFortressBounds(
+diff --git a/net/minecraft/world/level/biome/BiomeManager.java b/net/minecraft/world/level/biome/BiomeManager.java
+index 262824d1f6a7d9d763058f8623dea35bbc65f44c..a4d389e4f53b7283f9743a0cd13ab58c59befd46 100644
+--- a/net/minecraft/world/level/biome/BiomeManager.java
++++ b/net/minecraft/world/level/biome/BiomeManager.java
+@@ -40,6 +40,58 @@ public class BiomeManager {
+         int parentX = absX >> 2;
+         int parentY = absY >> 2;
+         int parentZ = absZ >> 2;
++        // Canvas start - skip the noise where only one biome is possible
++        // the noise selects one of the 8 cells (parentX..parentX + 1, parentY..parentY + 1, parentZ..parentZ + 1)
++        if (this.noiseBiomeSource instanceof net.minecraft.server.level.ServerLevel level && level.getClass() == net.minecraft.server.level.ServerLevel.class) {
++            final net.minecraft.world.level.chunk.ChunkAccess chunk = level.getChunkIfLoaded(parentX >> 2, parentZ >> 2);
++            final Holder<Biome> single = chunk == null ? null : chunk.canvas$getSingleBiome(parentY);
++            final boolean leavesX = (parentX & 3) == 3;
++            final boolean leavesZ = (parentZ & 3) == 3;
++            if (leavesX || leavesZ) {
++                // the cells are in two or four chunks
++                if (single != null
++                    && (!leavesX || canvas$hasOnlyBiome(level, (parentX >> 2) + 1, parentZ >> 2, parentY, single))
++                    && (!leavesZ || canvas$hasOnlyBiome(level, parentX >> 2, (parentZ >> 2) + 1, parentY, single))
++                    && (!(leavesX && leavesZ) || canvas$hasOnlyBiome(level, (parentX >> 2) + 1, (parentZ >> 2) + 1, parentY, single))) {
++                    if (CANVAS$VERIFY) {
++                        final Holder<Biome> expected = this.canvas$getBiomeWithNoise(this.noiseBiomeSource, absX, absY, absZ);
++                        if (single != expected) {
++                            com.mojang.logging.LogUtils.getLogger().error("VERIFY biome: {} at {} {} {}, expected {}", single, x, y, z, expected);
++                        }
++                    }
++                    return single;
++                }
++                return this.canvas$getBiomeWithNoise(this.noiseBiomeSource, absX, absY, absZ);
++            }
++            if (CANVAS$VERIFY && chunk != null) {
++                final Holder<Biome> expected = this.canvas$getBiomeWithNoise(this.noiseBiomeSource, absX, absY, absZ);
++                final Holder<Biome> actual = single != null ? single : this.canvas$getBiomeWithNoise(chunk, absX, absY, absZ);
++                if (actual != expected) {
++                    com.mojang.logging.LogUtils.getLogger().error("VERIFY biome: {} at {} {} {}, expected {}", actual, x, y, z, expected);
++                }
++            }
++            if (single != null) {
++                return single;
++            }
++            if (chunk != null) {
++                return this.canvas$getBiomeWithNoise(chunk, absX, absY, absZ); // all cells are in this chunk
++            }
++        }
++        return this.canvas$getBiomeWithNoise(this.noiseBiomeSource, absX, absY, absZ);
++    }
++
++    private static boolean canvas$hasOnlyBiome(final net.minecraft.server.level.ServerLevel level, final int chunkX, final int chunkZ, final int quartY, final Holder<Biome> biome) {
++        final net.minecraft.world.level.chunk.ChunkAccess chunk = level.getChunkIfLoaded(chunkX, chunkZ);
++        return chunk != null && chunk.canvas$getSingleBiome(quartY) == biome;
++    }
++
++    private static final boolean CANVAS$VERIFY = Boolean.getBoolean("canvas.verify.biome");
++
++    private Holder<Biome> canvas$getBiomeWithNoise(final BiomeResolver source, final int absX, final int absY, final int absZ) {
++        int parentX = absX >> 2;
++        int parentY = absY >> 2;
++        int parentZ = absZ >> 2;
++        // Canvas end - skip the noise where only one biome is possible
+         double fractX = (absX & 3) / 4.0;
+         double fractY = (absY & 3) / 4.0;
+         double fractZ = (absZ & 3) / 4.0;
+@@ -92,7 +144,20 @@ public class BiomeManager {
+         int biomeX = (minI & 4) == 0 ? parentX : parentX + 1;
+         int biomeY = (minI & 2) == 0 ? parentY : parentY + 1;
+         int biomeZ = (minI & 1) == 0 ? parentZ : parentZ + 1;
+-        return this.noiseBiomeSource.getNoiseBiome(biomeX, biomeY, biomeZ);
++        // Canvas start - skip the noise where only one biome is possible
++        if (source instanceof net.minecraft.server.level.ServerLevel level && level.getClass() == net.minecraft.server.level.ServerLevel.class) {
++            // full chunks have a faster lookup than the one for chunks which may only have biomes
++            final net.minecraft.world.level.chunk.ChunkAccess chunk = level.getChunkIfLoaded(biomeX >> 2, biomeZ >> 2);
++            if (chunk != null) {
++                final Holder<Biome> biome = chunk.getNoiseBiome(biomeX, biomeY, biomeZ);
++                if (CANVAS$VERIFY && biome != source.getNoiseBiome(biomeX, biomeY, biomeZ)) {
++                    com.mojang.logging.LogUtils.getLogger().error("VERIFY biome: {} in cell {} {} {}, expected {}", biome, biomeX, biomeY, biomeZ, source.getNoiseBiome(biomeX, biomeY, biomeZ));
++                }
++                return biome;
++            }
++        }
++        // Canvas end - skip the noise where only one biome is possible
++        return source.getNoiseBiome(biomeX, biomeY, biomeZ);
+     }
+ 
+     public Holder<Biome> getNoiseBiomeAtPosition(final double x, final double y, final double z) {
+diff --git a/net/minecraft/world/level/chunk/ChunkAccess.java b/net/minecraft/world/level/chunk/ChunkAccess.java
+index 8be4141ccb3a3c807820a787cce239c786af2d21..adffd7963dfc37c1ad28e722924f51aebc1938aa 100644
+--- a/net/minecraft/world/level/chunk/ChunkAccess.java
++++ b/net/minecraft/world/level/chunk/ChunkAccess.java
+@@ -921,6 +921,20 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+         // Paper end - get block chunk optimisation
+     }
+ 
++    // Canvas start - skip the noise where only one biome is possible
++    /**
++     * @return the biome of the whole chunk at the heights {@code quartY} and {@code quartY + 1}, or null if there may be several
++     */
++    public final @Nullable Holder<Biome> canvas$getSingleBiome(final int quartY) {
++        final LevelChunkSection[] sections = this.sections;
++        // same limits as in getNoiseBiome
++        final int lower = Mth.clamp((quartY >> QuartPos.BITS) - this.minSection, 0, sections.length - 1);
++        final int upper = Mth.clamp((quartY + 1 >> QuartPos.BITS) - this.minSection, 0, sections.length - 1);
++        final Holder<Biome> ret = sections[lower].canvas$getSingleBiome();
++        return ret == null || lower == upper || sections[upper].canvas$getSingleBiome() == ret ? ret : null;
++    }
++    // Canvas end - skip the noise where only one biome is possible
++
+     // CraftBukkit start
+     public void setNoiseBiome(int quartX, int quartY, int quartZ, Holder<Biome> biome) {
+         try {
+diff --git a/net/minecraft/world/level/chunk/ChunkGenerator.java b/net/minecraft/world/level/chunk/ChunkGenerator.java
+index a8b55d870756b46a37ea4f79cc9677d0a4fe40b0..842edaabc9433fe827f6020791e37a6dcce3fab5 100644
+--- a/net/minecraft/world/level/chunk/ChunkGenerator.java
++++ b/net/minecraft/world/level/chunk/ChunkGenerator.java
+@@ -645,8 +645,40 @@ public abstract class ChunkGenerator {
+     public WeightedList<MobSpawnSettings.SpawnerData> getMobsAt(
+         final Level level, final StructureManager structureManager, final MobCategory mobCategory, final BlockPos pos
+     ) {
+-        Map<Structure, LongSet> structures = structureManager.getAllStructuresAt(pos);
++        // Canvas start - do not look the chunk up again for its structures
++        return canvas$getMobsAt(level, structureManager, mobCategory, pos, structureManager.getAllStructuresAt(pos));
++    }
+ 
++    private static final ClassValue<Boolean> CANVAS$DEFAULT_MOBS = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(final Class<?> type) {
++            try {
++                return type.getMethod("getMobsAt", Level.class, StructureManager.class, MobCategory.class, BlockPos.class).getDeclaringClass() == ChunkGenerator.class;
++            } catch (final ReflectiveOperationException | LinkageError ex) {
++                return Boolean.FALSE;
++            }
++        }
++    };
++    private final boolean canvas$defaultMobs = CANVAS$DEFAULT_MOBS.get(this.getClass());
++
++    /**
++     * Same as {@link #getMobsAt}
++     *
++     * @param chunk the full chunk with the position
++     */
++    public final WeightedList<MobSpawnSettings.SpawnerData> canvas$getMobsAt(
++        final Level level, final StructureManager structureManager, final MobCategory mobCategory, final BlockPos pos, final ChunkAccess chunk
++    ) {
++        if (!this.canvas$defaultMobs || structureManager.getClass() != StructureManager.class) {
++            return this.getMobsAt(level, structureManager, mobCategory, pos);
++        }
++        return canvas$getMobsAt(level, structureManager, mobCategory, pos, chunk.getAllReferences());
++    }
++
++    private static WeightedList<MobSpawnSettings.SpawnerData> canvas$getMobsAt(
++        final Level level, final StructureManager structureManager, final MobCategory mobCategory, final BlockPos pos, final Map<Structure, LongSet> structures
++    ) {
++        // Canvas end - do not look the chunk up again for its structures
+         for (Entry<Structure, LongSet> entry : structures.entrySet()) {
+             Structure structure = entry.getKey();
+             StructureSpawnOverride override = structure.spawnOverrides().get(mobCategory);
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 491e3e30129e3b9cd2485fcb232ed26f6c95dc36..17634b3d44dfd605236be02634c0436ac0a37d6c 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -158,6 +158,15 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+     }
+     // Paper end - get block chunk optimisation
+ 
++    // Canvas start - only look at sections with randomly ticking blocks
++    private io.canvasmc.canvas.world.chunk.@Nullable RandomTickSections canvas$randomTickSections; // only used by the thread which ticks this chunk
++
++    public final io.canvasmc.canvas.world.chunk.RandomTickSections canvas$getRandomTickSections() {
++        final io.canvasmc.canvas.world.chunk.RandomTickSections ret = this.canvas$randomTickSections;
++        return ret != null ? ret : (this.canvas$randomTickSections = new io.canvasmc.canvas.world.chunk.RandomTickSections(this.sections.length));
++    }
++    // Canvas end - only look at sections with randomly ticking blocks
++
+     // Canvas start - do not create codecs per chunk
+     private static PalettedContainerFactory canvas$containerFactory(final Level level) {
+         final PalettedContainerFactory factory = level.palettedContainerFactory();
+@@ -424,6 +433,12 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+             return null;
+         }
+         this.markUnsaved(); // Canvas - do not save chunks which were only loaded - the side effects below may throw
++        // Canvas start - do not evaluate unchanged wires again
++        final io.papermc.paper.threadedregions.RegionizedWorldData currentData = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegionizedWorldData();
++        if (currentData != null) {
++            currentData.neighborUpdater.canvas$forgetWireStrengths();
++        }
++        // Canvas end - do not evaluate unchanged wires again
+ 
+         Block newBlock = state.getBlock();
+         // Canvas start - optimize heightmap
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index e79fa6b5a6804ff9556d5f4d25e7277a79aa0757..bc0ad38ed1197592417a46481feb8e41f9e8cfe9 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -37,9 +37,45 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+ 
+     @Override
+     public final ca.spottedleaf.moonrise.common.list.ShortList moonrise$getTickingBlockList() {
++        // Canvas start - only look at sections with randomly ticking blocks
++        this.canvas$tickingBlocksExposed = true; // the caller may modify the list
++        this.canvas$onTickingBlocksChanged();
++        // Canvas end - only look at sections with randomly ticking blocks
+         return this.tickingBlocks;
+     }
+     // Paper end - block counting
++    // Canvas start - only look at sections with randomly ticking blocks
++    private io.canvasmc.canvas.world.chunk.@org.jspecify.annotations.Nullable RandomTickSections canvas$randomTickSections;
++    private boolean canvas$tickingBlocksExposed;
++
++    /**
++     * For reading only
++     */
++    public final ca.spottedleaf.moonrise.common.list.ShortList canvas$getTickingBlocks() {
++        return this.tickingBlocks;
++    }
++
++    /**
++     * @return whether the given instance is told about every change
++     */
++    public final boolean canvas$setRandomTickSections(final io.canvasmc.canvas.world.chunk.RandomTickSections sections) {
++        final io.canvasmc.canvas.world.chunk.RandomTickSections current = this.canvas$randomTickSections;
++        if (current != sections) {
++            this.canvas$randomTickSections = sections;
++            if (current != null) {
++                current.invalidate(); // this section was put into another chunk
++            }
++        }
++        return !this.canvas$tickingBlocksExposed;
++    }
++
++    private void canvas$onTickingBlocksChanged() {
++        final io.canvasmc.canvas.world.chunk.RandomTickSections sections = this.canvas$randomTickSections;
++        if (sections != null) {
++            sections.invalidate();
++        }
++    }
++    // Canvas end - only look at sections with randomly ticking blocks
+ 
+     private LevelChunkSection(final LevelChunkSection source) {
+         this.nonEmptyBlockCount = source.nonEmptyBlockCount;
+@@ -142,6 +178,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+             } else {
+                 tickingBlocks.add(position);
+             }
++            this.canvas$onTickingBlocksChanged(); // Canvas - only look at sections with randomly ticking blocks
+         }
+     }
+     // Paper end - block counting
+@@ -267,6 +304,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+             }
+         }
+         // Paper end - block counting
++        this.canvas$onTickingBlocksChanged(); // Canvas - only look at sections with randomly ticking blocks
+     }
+ 
+     public PalettedContainer<BlockState> getStates() {
+@@ -322,6 +360,16 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         return this.biomes.get(quartX, quartY, quartZ);
+     }
+ 
++    // Canvas start - skip the noise where only one biome is possible
++    /**
++     * @return the only biome of this section, or null if it may have several
++     */
++    public final @org.jspecify.annotations.Nullable Holder<Biome> canvas$getSingleBiome() {
++        final PalettedContainer.Data<Holder<Biome>> data = this.biomes.data;
++        return data.palette() instanceof SingleValuePalette<Holder<Biome>> palette ? palette.valueFor(0) : null;
++    }
++    // Canvas end - skip the noise where only one biome is possible
++
+     // CraftBukkit start
+     public void setNoiseBiome(int quartX, int quartY, int quartZ, Holder<Biome> biome) {
+         this.biomes.set(quartX, quartY, quartZ, biome);
+diff --git a/net/minecraft/world/level/material/FlowingFluid.java b/net/minecraft/world/level/material/FlowingFluid.java
+index 61eb5c851aae2f680e7a26d56e3a5cf83bc7d92e..20d274069f27f56132e86c68156f1a39220f6097 100644
+--- a/net/minecraft/world/level/material/FlowingFluid.java
++++ b/net/minecraft/world/level/material/FlowingFluid.java
+@@ -339,6 +339,32 @@ public abstract class FlowingFluid extends Fluid {
+     protected int getSlopeDistance(
+         final LevelReader level, final BlockPos pos, final int pass, final Direction from, final BlockState state, final FlowingFluid.SpreadContext context
+     ) {
++        // Canvas start - stop looking for a slope behind the closest one
++        return this.canvas$getSlopeDistance(level, pos, pass, from, state, context, 1000);
++    }
++
++    private static final boolean CANVAS$VERIFY_SLOPE = Boolean.getBoolean("canvas.verify.slope");
++    private static final ClassValue<Boolean> CANVAS$OVERRIDES_SLOPE_DISTANCE = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(final Class<?> type) {
++            for (Class<?> curr = type; curr != null && curr != FlowingFluid.class; curr = curr.getSuperclass()) {
++                for (final java.lang.reflect.Method method : curr.getDeclaredMethods()) {
++                    if (method.getName().equals("getSlopeDistance")) {
++                        return Boolean.TRUE;
++                    }
++                }
++            }
++            return Boolean.FALSE;
++        }
++    };
++
++    /**
++     * Same as getSlopeDistance, but may return 1000 if the distance is larger than maxDistance.
++     */
++    private int canvas$getSlopeDistance(
++        final LevelReader level, final BlockPos pos, final int pass, final Direction from, final BlockState state, final FlowingFluid.SpreadContext context, final int maxDistance
++    ) {
++        // Canvas end - stop looking for a slope behind the closest one
+         int lowest = 1000;
+         // Leaf start - optimize fluid spread
+         it.unimi.dsi.fastutil.longs.LongSet visited = ((ServerLevel) level).getCurrentWorldData().getCanvasWorldData().slopeDistanceCacheVisited;
+@@ -364,7 +390,7 @@ public abstract class FlowingFluid extends Fluid {
+             }
+         }
+ 
+-        int slopeFindDistance = this.getSlopeFindDistance(level);
++        int slopeFindDistance = Math.min(maxDistance, this.getSlopeFindDistance(level)); // Canvas - stop looking for a slope behind the closest one
+ 
+         // Process the queue
+         while (!queue.isEmpty()) {
+@@ -532,7 +558,21 @@ public abstract class FlowingFluid extends Fluid {
+                     if (context.isHole(testPos)) {
+                         distance = 0;
+                     } else {
+-                        distance = this.getSlopeDistance(level, testPos, 1, direction.getOpposite(), testState, context);
++                        // Canvas start - stop looking for a slope behind the closest one
++                        if (CANVAS$OVERRIDES_SLOPE_DISTANCE.get(this.getClass())) {
++                            distance = this.getSlopeDistance(level, testPos, 1, direction.getOpposite(), testState, context);
++                        } else if (lowest == 0) {
++                            distance = 1000; // at least 1, it is not used in this case
++                        } else {
++                            distance = this.canvas$getSlopeDistance(level, testPos, 1, direction.getOpposite(), testState, context, lowest);
++                        }
++                        if (CANVAS$VERIFY_SLOPE) {
++                            final int expected = this.getSlopeDistance(level, testPos, 1, direction.getOpposite(), testState, context);
++                            if (distance != expected && (distance <= lowest || expected <= lowest)) {
++                                com.mojang.logging.LogUtils.getClassLogger().error("VERIFY slope: distance at {} is {}, expected {}, lowest {}", testPos, distance, expected, lowest);
++                            }
++                        }
++                        // Canvas end - stop looking for a slope behind the closest one
+                     }
+ 
+                     if (distance < lowest) {
+diff --git a/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java b/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
+index 05c5bb903e97782d6a035b9b55032be0f89dc0c1..b9419bee357e87577ec3134dc34cb84b62feaeea 100644
+--- a/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
++++ b/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
+@@ -23,6 +23,72 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+     private int count = 0;
+     private @Nullable Consumer<BlockPos> debugListener;
+ 
++    // Canvas start - do not evaluate unchanged wires again
++    // Strengths of wires evaluated during the running chain of updates. A wire gets the same update several times per change,
++    // the result can only differ if a block changed in between.
++    public static final boolean CANVAS$VERIFY_WIRE = Boolean.getBoolean("canvas.verify.wire");
++    private static final int CANVAS$WIRES = 256;
++    private long @Nullable [] canvas$wirePositions;
++    private long @Nullable [] canvas$wireStrengths; // version << 4 | strength
++    private long canvas$wireVersion = 1L;
++    private boolean canvas$variableSignal;
++
++    private static int canvas$wireIndex(final long pos) {
++        return (int)((pos * 0x9E3779B97F4A7C15L) >>> 56);
++    }
++
++    /**
++     * Has to be called after every change of a block in the region.
++     */
++    public void canvas$forgetWireStrengths() {
++        ++this.canvas$wireVersion;
++    }
++
++    /**
++     * Called when a signal is read which depends on more than block states.
++     */
++    public void canvas$onVariableSignal() {
++        this.canvas$variableSignal = true;
++    }
++
++    /**
++     * Returns the strength of a wire if no block changed since it was evaluated, otherwise -1.
++     */
++    public int canvas$getWireStrength(final long pos) {
++        this.canvas$variableSignal = false;
++        if (this.count == 0 || this.canvas$wirePositions == null) {
++            return -1;
++        }
++        final int index = canvas$wireIndex(pos);
++        final long strength = this.canvas$wireStrengths[index];
++        return this.canvas$wirePositions[index] == pos && strength >>> 4 == this.canvas$wireVersion ? (int)(strength & 15L) : -1;
++    }
++
++    /**
++     * Remembers the strength of a wire, {@link #canvas$getWireStrength} has to be called before the evaluation.
++     * @param version version before the evaluation
++     */
++    public void canvas$setWireStrength(final long pos, final int strength, final long version) {
++        if (this.count == 0 || this.canvas$variableSignal || version != this.canvas$wireVersion || strength < 0 || strength > 15) {
++            return;
++        }
++        if (this.canvas$wirePositions == null) {
++            this.canvas$wirePositions = new long[CANVAS$WIRES];
++            this.canvas$wireStrengths = new long[CANVAS$WIRES];
++        }
++        final int index = canvas$wireIndex(pos);
++        this.canvas$wirePositions[index] = pos;
++        this.canvas$wireStrengths[index] = version << 4 | strength;
++    }
++
++    /**
++     * Changes with every change of a block and after every event with listeners.
++     */
++    public long canvas$getWireVersion() {
++        return this.canvas$wireVersion;
++    }
++    // Canvas end - do not evaluate unchanged wires again
++
+     public CollectingNeighborUpdater(final Level level, final int maxChainedNeighborUpdates) {
+         this.level = level;
+         this.maxChainedNeighborUpdates = maxChainedNeighborUpdates;
+@@ -69,6 +135,7 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, pos, "Adding block without owning region"); // Folia - region threading
+         boolean runningAlready = this.count > 0;
+         boolean tooManyUpdates = this.maxChainedNeighborUpdates >= 0 && this.count >= this.maxChainedNeighborUpdates;
++        if (!runningAlready) this.canvas$forgetWireStrengths(); // Canvas - do not evaluate unchanged wires again - blocks may have been written directly since the last chain
+         this.count++;
+         if (!tooManyUpdates) {
+             if (runningAlready) {
+diff --git a/net/minecraft/world/level/redstone/DefaultRedstoneWireEvaluator.java b/net/minecraft/world/level/redstone/DefaultRedstoneWireEvaluator.java
+index 9027dfa971e3d3b83d4647691e3332f1e851c760..994b35f9473b0875a1b43b0431d889b4c8f6d59b 100644
+--- a/net/minecraft/world/level/redstone/DefaultRedstoneWireEvaluator.java
++++ b/net/minecraft/world/level/redstone/DefaultRedstoneWireEvaluator.java
+@@ -44,7 +44,30 @@ public class DefaultRedstoneWireEvaluator extends RedstoneWireEvaluator {
+         }
+     }
+ 
++    // Canvas start - do not evaluate unchanged wires again
++    private static final org.slf4j.Logger CANVAS$LOGGER = com.mojang.logging.LogUtils.getLogger();
++
+     public int calculateTargetStrength(final Level level, final BlockPos pos) { // Paper - Optimize redstone
++        if (this.getClass() != DefaultRedstoneWireEvaluator.class || this.wireBlock.getClass() != RedstoneWireBlock.class || level.canvas$getSignalChunk(pos) == null) {
++            return this.canvas$evaluateTargetStrength(level, pos);
++        }
++        final CollectingNeighborUpdater updater = level.getCurrentWorldData().neighborUpdater;
++        final long key = pos.asLong();
++        final int known = updater.canvas$getWireStrength(key);
++        if (known >= 0 && !CollectingNeighborUpdater.CANVAS$VERIFY_WIRE) {
++            return known;
++        }
++        final long version = updater.canvas$getWireVersion();
++        final int strength = this.canvas$evaluateTargetStrength(level, pos);
++        if (known >= 0 && known != strength) {
++            CANVAS$LOGGER.error("VERIFY wire: strength at {} is {}, expected {}", pos, known, strength);
++        }
++        updater.canvas$setWireStrength(key, strength, version);
++        return strength;
++    }
++
++    private int canvas$evaluateTargetStrength(final Level level, final BlockPos pos) {
++        // Canvas end - do not evaluate unchanged wires again
+         int blockSignal = this.getBlockSignal(level, pos);
+         return blockSignal == Redstone.SIGNAL_MAX ? blockSignal : Math.max(blockSignal, this.getIncomingWireSignal(level, pos));
+     }

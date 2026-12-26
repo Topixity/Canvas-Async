@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:53:56 +0100
+Subject: [PATCH] Do less work per ticked chunk, spawn attempt and redstone
+ change
+
+- Only look at chunk tickets which expire
+- Only look at chunk sections with randomly ticking blocks
+- Count mobs without visiting all chunks
+- Skip the biome noise where only one biome is possible
+- Less work per natural spawn attempt
+- Do not evaluate unchanged redstone wires again
+- Stop looking for a slope behind the closest one
+- Find the nearest player of a spawn attempt without touching the players
+- Skip the biome noise at chunk borders too
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/main/java/io/papermc/paper/plugin/manager/PaperEventManager.java b/src/main/java/io/papermc/paper/plugin/manager/PaperEventManager.java
+index 1b996877c0ad1132ff5fdb1c4b938a878eec6049..fc831286924e89a74bb88584313a7d9bd7397f5f 100644
+--- a/src/main/java/io/papermc/paper/plugin/manager/PaperEventManager.java
++++ b/src/main/java/io/papermc/paper/plugin/manager/PaperEventManager.java
+@@ -74,6 +74,12 @@ class PaperEventManager {
+                 }
+             }
+         }
++        // Canvas start - do not evaluate unchanged wires again - listeners may write to chunk sections directly
++        final io.papermc.paper.threadedregions.RegionizedWorldData worldData = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegionizedWorldData();
++        if (worldData != null) {
++            worldData.neighborUpdater.canvas$forgetWireStrengths();
++        }
++        // Canvas end - do not evaluate unchanged wires again
+     }
+ 
+     public void registerEvents(@NotNull Listener listener, @NotNull Plugin plugin) {

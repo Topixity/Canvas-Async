@@ -28,6 +28,25 @@ public final class BlockTags {
     public static final int CONSTANT_REDSTONE_CONDUCTOR = 0x40;
     public static final int REDSTONE_CONDUCTOR = 0x80;
 
+    // the signal of the block and its redstone conductor predicate only depend on the block state
+    public static final int STATE_ONLY_SIGNAL = 0x200;
+
+    // these getters were checked, other classes (block entities, unknown subclasses) do not get the flag
+    private static final java.util.Set<Class<?>> STATE_ONLY_SIGNAL_CLASSES = java.util.Set.of(
+        net.minecraft.world.level.block.RedstoneWireBlock.class,
+        net.minecraft.world.level.block.RedstoneTorchBlock.class,
+        net.minecraft.world.level.block.RedstoneWallTorchBlock.class,
+        net.minecraft.world.level.block.RepeaterBlock.class,
+        net.minecraft.world.level.block.ObserverBlock.class,
+        net.minecraft.world.level.block.LeverBlock.class,
+        net.minecraft.world.level.block.ButtonBlock.class,
+        net.minecraft.world.level.block.PressurePlateBlock.class,
+        net.minecraft.world.level.block.WeightedPressurePlateBlock.class,
+        net.minecraft.world.level.block.DetectorRailBlock.class,
+        net.minecraft.world.level.block.PoweredBlock.class,
+        net.minecraft.world.level.block.TargetBlock.class
+    );
+
     private static final ClassValue<Boolean> OVERRIDES_SIGNAL = new ClassValue<>() {
         @Override
         protected Boolean computeValue(final Class<?> type) {
@@ -58,6 +77,9 @@ public final class BlockTags {
             // blocks without a dynamic shape: the predicate is one of never, always, or the cached full block shape
             i |= CONSTANT_REDSTONE_CONDUCTOR;
             i |= state.isRedstoneConductor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO) ? REDSTONE_CONDUCTOR : 0;
+        }
+        if ((i & CONSTANT_REDSTONE_CONDUCTOR) != 0 && ((i & NO_SIGNAL) != 0 || STATE_ONLY_SIGNAL_CLASSES.contains(state.getBlock().getClass()))) {
+            i |= STATE_ONLY_SIGNAL;
         }
         i |= InsideBlockScan.isInert(state) ? INERT_INSIDE : 0;
         i |= InsideBlockScan.isInertOrWater(state) ? INERT_OR_WATER_INSIDE : 0;
