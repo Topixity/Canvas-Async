@@ -1,0 +1,338 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:52:59 +0100
+Subject: [PATCH] Optimise networking
+
+- Avoid copying light arrays twice for light and chunk packets
+- Share native compression contexts per event loop
+- Cache the compressed form of packet bodies by content
+- Write the frame length in front of small packets without copying them
+- Allocate the encode buffer of chunk packets in the right size
+- Use one object per queued packet and take queued packets in one go
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/network/CompressionEncoder.java b/net/minecraft/network/CompressionEncoder.java
+index ac095f59d9f17d8239d6493d1c1e3942139b039f..ff077407d2d06cdbe34709af3ed9e2b78413507b 100644
+--- a/net/minecraft/network/CompressionEncoder.java
++++ b/net/minecraft/network/CompressionEncoder.java
+@@ -10,6 +10,7 @@ public class CompressionEncoder extends MessageToByteEncoder<ByteBuf> {
+     private final @org.jspecify.annotations.Nullable Deflater deflater; // Paper - Use Velocity cipher
+     private final com.velocitypowered.natives.compression.@org.jspecify.annotations.Nullable VelocityCompressor compressor; // Paper - Use Velocity cipher
+     private int threshold;
++    @org.jspecify.annotations.Nullable Varint21LengthFieldPrepender canvas$prepender; // Canvas - avoid copying small frames
+ 
+     // Paper start - Use Velocity cipher
+     public CompressionEncoder(final int threshold) {
+@@ -57,12 +58,31 @@ public class CompressionEncoder extends MessageToByteEncoder<ByteBuf> {
+             }
+ 
+             VarInt.write(out, uncompressedLength);
++            // Canvas start - cache compressed packet bodies
++            final io.canvasmc.canvas.network.CompressedPacketCache cache = io.canvasmc.canvas.network.CompressedPacketCache.INSTANCE;
++            final io.canvasmc.canvas.network.CompressedPacketCache.Key cacheKey = cache == null ? null : io.canvasmc.canvas.network.CompressedPacketCache.key(uncompressed);
++            if (cacheKey != null) {
++                final byte[] cached = cache.get(cacheKey);
++                if (cached != null) {
++                    out.writeBytes(cached);
++                    return;
++                }
++            }
++            final int compressedStart = out.writerIndex();
++            // Canvas end - cache compressed packet bodies
+             final ByteBuf compatibleIn = com.velocitypowered.natives.util.MoreByteBufUtils.ensureCompatible(ctx.alloc(), this.compressor, uncompressed);
+             try {
+                 this.compressor.deflate(compatibleIn, out);
+             } finally {
+                 compatibleIn.release();
+             }
++            // Canvas start - cache compressed packet bodies
++            if (cacheKey != null) {
++                final byte[] compressed = new byte[out.writerIndex() - compressedStart];
++                out.getBytes(compressedStart, compressed);
++                cache.put(cacheKey, compressed);
++            }
++            // Canvas end - cache compressed packet bodies
+             // Paper end - Use Velocity cipher
+         }
+     }
+@@ -75,10 +95,36 @@ public class CompressionEncoder extends MessageToByteEncoder<ByteBuf> {
+         this.threshold = threshold;
+     }
+ 
++    // Canvas start - avoid copying small frames
++    @Override
++    public void write(final ChannelHandlerContext ctx, final Object msg, final io.netty.channel.ChannelPromise promise) throws Exception {
++        try {
++            super.write(ctx, msg, promise);
++        } finally {
++            if (this.canvas$prepender != null) {
++                this.canvas$prepender.canvas$frameWithHeadroom = null;
++            }
++        }
++    }
++    // Canvas end - avoid copying small frames
++
+     // Paper start - Use Velocity cipher
+     @Override
+     protected ByteBuf allocateBuffer(final ChannelHandlerContext ctx, final ByteBuf msg, final boolean preferDirect) throws Exception {
+         if (this.compressor != null) {
++            // Canvas start - avoid copying small frames
++            if (msg.readableBytes() < this.threshold) {
++                // Not compressed. Leave space for the length, so that the prepender can write it without another copy
++                final Varint21LengthFieldPrepender prepender = this.canvas$prepender;
++                final int headroom = prepender == null ? 0 : Varint21LengthFieldPrepender.MAX_VARINT21_BYTES;
++                final ByteBuf frame = com.velocitypowered.natives.util.MoreByteBufUtils.preferredBuffer(ctx.alloc(), this.compressor, headroom + 1 + msg.readableBytes());
++                if (prepender != null) {
++                    frame.setIndex(headroom, headroom).markReaderIndex().markWriterIndex();
++                    prepender.canvas$frameWithHeadroom = frame;
++                }
++                return frame;
++            }
++            // Canvas end - avoid copying small frames
+             // We allocate bytes to be compressed plus 1 byte. This covers two cases:
+             //
+             // - Compression
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index 4ac24d86e4fa5f6d3e3fe5f35a93829beb563e45..374badfa7bff5d52060c3dd54987e836af02b45b 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -645,22 +645,20 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+                     for (;;) {
+                         // synchronise so that queue clears appear atomic
+                         synchronized (queue) {
+-                            holder = queue.pollIf(Connection::canWrite);
++                            // take all consecutive send and flush actions at once if not in event loop
++                            while ((holder = queue.pollIf(Connection::canWrite)) != null
++                                && !inEventLoop && (holder instanceof PacketSendAction || holder instanceof FlushAction)) {
++                                if (batch == null) {
++                                    batch = new it.unimi.dsi.fastutil.objects.ObjectArrayList<>();
++                                }
++
++                                batch.add(holder);
++                            }
+                         }
+                         if (holder == null) {
+                             break;
+                         }
+ 
+-                        if (!inEventLoop && (holder instanceof PacketSendAction || holder instanceof FlushAction)) {
+-                            if (batch == null) {
+-                                batch = new it.unimi.dsi.fastutil.objects.ObjectArrayList<>();
+-                            }
+-
+-                            // not in event loop, and is a send or flush action
+-                            batch.add(holder);
+-                            continue;
+-                        }
+-
+                         // not a send or flush action, check batch and submit
+                         if (batch != null) {
+                             this.submitBatch(batch);
+@@ -977,7 +975,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+ 
+     public void setupCompression(final int threshold, final boolean validateDecompressed) {
+         if (threshold >= 0) {
+-            com.velocitypowered.natives.compression.VelocityCompressor compressor = com.velocitypowered.natives.util.Natives.compress.get().create(io.papermc.paper.configuration.GlobalConfiguration.get().misc.compressionLevel.or(-1)); // Paper - Use Velocity cipher
++            com.velocitypowered.natives.compression.VelocityCompressor compressor = io.canvasmc.canvas.network.SharedCompressor.forLevel(io.papermc.paper.configuration.GlobalConfiguration.get().misc.compressionLevel.or(-1)); // Paper - Use Velocity cipher // Canvas - share compression contexts per event loop
+             if (this.channel.pipeline().get(HandlerNames.DECOMPRESS) instanceof CompressionDecoder compressionDecoder) {
+                 compressionDecoder.setThreshold(compressor, threshold, validateDecompressed); // Paper - Use Velocity cipher
+             } else {
+@@ -987,7 +985,11 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+             if (this.channel.pipeline().get(HandlerNames.COMPRESS) instanceof CompressionEncoder compressionEncoder) {
+                 compressionEncoder.setThreshold(threshold);
+             } else {
+-                this.channel.pipeline().addAfter(HandlerNames.PREPENDER, HandlerNames.COMPRESS, new CompressionEncoder(compressor, threshold)); // Paper - Use Velocity cipher
++                // Canvas start - avoid copying small frames
++                final CompressionEncoder compressionEncoder = new CompressionEncoder(compressor, threshold); // Paper - Use Velocity cipher
++                compressionEncoder.canvas$prepender = this.channel.pipeline().get(HandlerNames.PREPENDER) instanceof Varint21LengthFieldPrepender prepender ? prepender : null;
++                this.channel.pipeline().addAfter(HandlerNames.PREPENDER, HandlerNames.COMPRESS, compressionEncoder);
++                // Canvas end - avoid copying small frames
+             }
+             this.channel.pipeline().fireUserEventTriggered(io.papermc.paper.network.ConnectionEvent.COMPRESSION_THRESHOLD_SET); // Paper - Add Channel initialization listeners
+         } else {
+@@ -1147,10 +1149,9 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     }
+ 
+     private static class WrappedConsumer implements Consumer<Connection> {
+-        private final Consumer<Connection> delegate;
+-        private final java.util.concurrent.atomic.AtomicBoolean consumed = new java.util.concurrent.atomic.AtomicBoolean(false);
++        private final @Nullable Consumer<Connection> delegate; // Canvas - batch queued packet writes - null if accept is overridden
+ 
+-        private WrappedConsumer(final Consumer<Connection> delegate) {
++        private WrappedConsumer(final @Nullable Consumer<Connection> delegate) {
+             this.delegate = delegate;
+         }
+ 
+@@ -1158,14 +1159,6 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         public void accept(final Connection connection) {
+             this.delegate.accept(connection);
+         }
+-
+-        public boolean tryMarkConsumed() {
+-            return consumed.compareAndSet(false, true);
+-        }
+-
+-        public boolean isConsumed() {
+-            return consumed.get();
+-        }
+     }
+ 
+     // Canvas start - batch queued packet writes
+@@ -1178,11 +1171,22 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     // Canvas end - batch queued packet writes
+     private static final class PacketSendAction extends WrappedConsumer {
+         private final Packet<?> packet;
++        // Canvas start - batch queued packet writes - one object per packet
++        private final @Nullable ChannelFutureListener listener;
++        private final boolean flush;
+ 
+         private PacketSendAction(final Packet<?> packet, @Nullable final ChannelFutureListener channelFutureListener, final boolean flush) {
+-            super(connection -> connection.sendPacket(packet, channelFutureListener, flush));
++            super(null);
+             this.packet = packet;
++            this.listener = channelFutureListener;
++            this.flush = flush;
++        }
++
++        @Override
++        public void accept(final Connection connection) {
++            connection.sendPacket(this.packet, this.listener, this.flush);
+         }
++        // Canvas end - batch queued packet writes - one object per packet
+     }
+     // Paper end - Optimize network
+ }
+diff --git a/net/minecraft/network/PacketBundleUnpacker.java b/net/minecraft/network/PacketBundleUnpacker.java
+index e20531becd31cb37b0d1780630d7428ab6dd1380..24280fcf861298990bb78f61944b1ad2225e887d 100644
+--- a/net/minecraft/network/PacketBundleUnpacker.java
++++ b/net/minecraft/network/PacketBundleUnpacker.java
+@@ -13,6 +13,17 @@ public class PacketBundleUnpacker extends MessageToMessageEncoder<Packet<?>> {
+         this.bundlerInfo = bundlerInfo;
+     }
+ 
++    // Canvas start - skip the output list for packets which are not a bundle
++    @Override
++    public void write(final ChannelHandlerContext ctx, final Object msg, final io.netty.channel.ChannelPromise promise) throws Exception {
++        if (msg instanceof Packet<?> packet && !(msg instanceof net.minecraft.network.protocol.BundlePacket<?>) && !packet.isTerminal()) {
++            ctx.write(msg, promise);
++        } else {
++            super.write(ctx, msg, promise);
++        }
++    }
++    // Canvas end - skip the output list for packets which are not a bundle
++
+     @Override
+     protected void encode(final ChannelHandlerContext ctx, final Packet<?> msg, final List<Object> out) throws Exception {
+         this.bundlerInfo.unbundlePacket(msg, out::add);
+diff --git a/net/minecraft/network/PacketEncoder.java b/net/minecraft/network/PacketEncoder.java
+index 27316db9eb78660c6f54e1d1ea4dc7d584c7bb55..44f560527f3b8958533b3d51484bd9f23754ee05 100644
+--- a/net/minecraft/network/PacketEncoder.java
++++ b/net/minecraft/network/PacketEncoder.java
+@@ -17,6 +17,16 @@ public class PacketEncoder<T extends PacketListener> extends MessageToByteEncode
+         this.protocolInfo = protocolInfo;
+     }
+ 
++    // Canvas start - allocate the buffer for chunks in the right size
++    @Override
++    protected ByteBuf allocateBuffer(final ChannelHandlerContext ctx, final Packet<T> msg, final boolean preferDirect) throws Exception {
++        if ((Object) msg instanceof net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket chunkPacket) {
++            return ctx.alloc().ioBuffer(chunkPacket.canvas$estimateSize());
++        }
++        return super.allocateBuffer(ctx, msg, preferDirect);
++    }
++    // Canvas end - allocate the buffer for chunks in the right size
++
+     static final ThreadLocal<java.util.Locale> ADVENTURE_LOCALE = ThreadLocal.withInitial(() -> null); // Paper - adventure; set player's locale
+     @Override
+     protected void encode(final ChannelHandlerContext ctx, final Packet<T> packet, final ByteBuf output) throws Exception {
+diff --git a/net/minecraft/network/Varint21LengthFieldPrepender.java b/net/minecraft/network/Varint21LengthFieldPrepender.java
+index a3f3684a6f00cd0238c5f6122d449814700eab60..25b74eebb62c9adefa85c38368143ccda2c36dc7 100644
+--- a/net/minecraft/network/Varint21LengthFieldPrepender.java
++++ b/net/minecraft/network/Varint21LengthFieldPrepender.java
+@@ -9,6 +9,34 @@ import io.netty.handler.codec.MessageToByteEncoder;
+ @Sharable
+ public class Varint21LengthFieldPrepender extends MessageToByteEncoder<ByteBuf> {
+     public static final int MAX_VARINT21_BYTES = 3;
++    // Canvas start - avoid copying small frames
++    // The frame that the compression encoder is currently writing to this handler, if it left MAX_VARINT21_BYTES free
++    // bytes in front of it. Only set for the duration of the write call, on the event loop.
++    @org.jspecify.annotations.Nullable ByteBuf canvas$frameWithHeadroom;
++
++    @Override
++    public void write(final ChannelHandlerContext ctx, final Object msg, final io.netty.channel.ChannelPromise promise) throws Exception {
++        if (msg == this.canvas$frameWithHeadroom && msg instanceof ByteBuf frame && frame.refCnt() == 1) {
++            final int bodyLength = frame.readableBytes();
++            final int headerLength = VarInt.getByteSize(bodyLength);
++            final int frameStart = frame.readerIndex() - headerLength;
++            if (bodyLength > 0 && headerLength <= MAX_VARINT21_BYTES && frameStart >= 0) {
++                final int frameEnd = frame.writerIndex();
++                VarInt.write(frame.setIndex(frameStart, frameStart), bodyLength);
++                ctx.write(frame.writerIndex(frameEnd), promise);
++                return;
++            }
++        }
++
++        super.write(ctx, msg, promise);
++    }
++
++    @Override
++    protected ByteBuf allocateBuffer(final ChannelHandlerContext ctx, final ByteBuf msg, final boolean preferDirect) {
++        // queued frames hold on to this buffer, so do not make it larger than needed
++        return ctx.alloc().ioBuffer(MAX_VARINT21_BYTES + msg.readableBytes());
++    }
++    // Canvas end - avoid copying small frames
+ 
+     @Override
+     protected void encode(final ChannelHandlerContext ctx, final ByteBuf msg, final ByteBuf out) {
+diff --git a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+index f2ef35aebcfec7afc7a7798a7786c949f1c2de42..1cc877d37a271bc7fd3685afe076810cfe18fa8e 100644
+--- a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
++++ b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+@@ -103,6 +103,12 @@ public class ClientboundLevelChunkPacketData {
+         this.blockEntitiesData = blockEntitiesData;
+     }
+ 
++    // Canvas start - allocate the buffer for chunks in the right size
++    int canvas$estimateSize() {
++        return this.buffer.length + this.blockEntitiesData.size() * 48;
++    }
++    // Canvas end - allocate the buffer for chunks in the right size
++
+     private static int calculateChunkSize(final LevelChunk chunk) {
+         int total = 0;
+ 
+diff --git a/net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.java b/net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.java
+index 1b83d541378c98e3517904973e3ea4e33098a914..9d0b5db9742495478b9afd9cb2ed7317e18e60a3 100644
+--- a/net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.java
++++ b/net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.java
+@@ -80,6 +80,16 @@ public record ClientboundLevelChunkWithLightPacket(int x, int z, ClientboundLeve
+         listener.handleLevelChunkWithLight(this);
+     }
+ 
++    // Canvas start - allocate the buffer for chunks in the right size
++    /**
++     * Estimates the encoded size, exact except for the block entities
++     */
++    public int canvas$estimateSize() {
++        final int lightSections = this.lightData.skyUpdates().size() + this.lightData.blockUpdates().size();
++        return 1536 + this.chunkData.canvas$estimateSize() + lightSections * 2050;
++    }
++    // Canvas end - allocate the buffer for chunks in the right size
++
+     // Paper start - Handle oversized block entities in chunks
+     @Override
+     public java.util.List<Packet<?>> getExtraPackets() {
+diff --git a/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java b/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java
+index 53ccc1f38cba87c4eb05f37e122c3def5fd4a660..aad961c2bb6dc51a8dfe225d3edd312191031fef 100644
+--- a/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java
++++ b/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java
+@@ -67,7 +67,7 @@ public record ClientboundLightUpdatePacketData(
+                 emptyMask.set(sectionIndex);
+             } else {
+                 mask.set(sectionIndex);
+-                updates.add(data.copy().getData());
++                updates.add(data.getData()); // Canvas - optimize light packet creation - the light engine already returns a private copy
+             }
+         }
+     }
