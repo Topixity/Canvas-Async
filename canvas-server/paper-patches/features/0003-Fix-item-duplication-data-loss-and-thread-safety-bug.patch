@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:52:59 +0100
+Subject: [PATCH] Fix item duplication, data loss and thread safety bugs
+
+- Disconnect asynchronously during login
+- Bound ray traces and stop them from loading chunks
+- Count empty parts in component visitors as well
+- Apply move allowance more broadly
+- Cache hashes of large item components separately
+- Do not disconnect players with oversized items
+- Do not create snapshots for dropper and crafter item moves
+- Ignore queued packets after a kick, bound log output
+- Add sanity check before sending registries
+- Do not disconnect on out-of-order keepalive responses
+- Restrict the cached recipe check to the same input
+- Save advancements before reloading them
+- Fix NPE when the server crashes during startup
+- Only handle disconnects of players owned by the current region
+- Stop processing a player that was teleported away by a listener
+- Do not respawn a player in the middle of its own death
+- Release the end credits tickets per player and on disconnect
+- Keep a failed login from stopping the server
+- Preserve send overrides of custom connections
+- Check region ownership of the attacker in SquidFleeGoal
+- Validate ticking block entities against the block in the world
+- Keep pending saves when regions merge or split
+- Run the damage checks for chained end crystal explosions
+- Save the remaining pearls when one fails during shutdown
+- Do not run clicks of a player that was teleported away by a listener
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/main/java/io/papermc/paper/util/sanitizer/OversizedItemComponentSanitizer.java b/src/main/java/io/papermc/paper/util/sanitizer/OversizedItemComponentSanitizer.java
+index d759ebff8aba433b6e19a9c540d3b0909ec07ae4..a38b0f574a33cec640bb83aaa8083b7fd089d4b2 100644
+--- a/src/main/java/io/papermc/paper/util/sanitizer/OversizedItemComponentSanitizer.java
++++ b/src/main/java/io/papermc/paper/util/sanitizer/OversizedItemComponentSanitizer.java
+@@ -9,12 +9,16 @@ import io.papermc.paper.util.SafeAutoClosable;
+ import it.unimi.dsi.fastutil.objects.ObjectArrayList;
+ import java.util.List;
+ import java.util.Set;
++import java.util.function.Function;
+ import java.util.function.UnaryOperator;
+ import net.minecraft.core.component.DataComponentType;
+ import net.minecraft.core.component.DataComponents;
++import net.minecraft.network.Connection;
+ import net.minecraft.network.RegistryFriendlyByteBuf;
+ import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.network.protocol.Packet;
+ import net.minecraft.util.Mth;
++import net.minecraft.world.item.ItemStack;
+ import net.minecraft.world.item.ItemStackTemplate;
+ import net.minecraft.world.item.Items;
+ import net.minecraft.world.item.component.BundleContents;
+@@ -129,6 +133,26 @@ public final class OversizedItemComponentSanitizer {
+         return new BundleContents(sanitizedRepresentation);
+     }
+ 
++    /**
++     * Resends an item that is too large for its owner without its contents.
++     *
++     * @return false if there is nothing to strip
++     */
++    public static boolean resendWithoutContents(final Connection connection, final ItemStack itemStack, final Function<ItemStack, Packet<?>> packet) {
++        final ItemStack stripped = itemStack.copy();
++        if (stripped.remove(DataComponents.CONTAINER) == null & stripped.remove(DataComponents.BUNDLE_CONTENTS) == null) {
++            return false;
++        }
++        connection.send(packet.apply(stripped));
++        return true;
++    }
++
++    // Canvas start - only items that can be stripped have a fallback
++    public static boolean canvas$hasContents(final ItemStack itemStack) {
++        return itemStack.has(DataComponents.CONTAINER) || itemStack.has(DataComponents.BUNDLE_CONTENTS);
++    }
++    // Canvas end - only items that can be stripped have a fallback
++
+     // Empty marker interface for encoder cache checks
+     public interface ObfuscationDependantCodec {
+     }
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+index fc0c267e7e5e2719ca0f54a9177d5ca840805d98..eda56bdb5418b386cc7f15e4109a7012d4c251c2 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+@@ -1211,7 +1211,8 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+         // Canvas start - region threading
+         this.world.regioniser.computeForAllRegionsUnsynchronised((region) -> {
+             region.getData().canvas$saveAllTicket.propagate(
+-                new io.canvasmc.canvas.threadedregions.ticket.SaveAllTicket(() -> {}, (thrown) -> net.minecraft.server.MinecraftServer.LOGGER.error("Failed to save region", thrown), flush)
++                new io.canvasmc.canvas.threadedregions.ticket.SaveAllTicket(() -> {}, (thrown) -> net.minecraft.server.MinecraftServer.LOGGER.error("Failed to save region", thrown), flush),
++                io.canvasmc.canvas.threadedregions.ticket.SaveAllTicket::and // several saves may be requested before the region ticks
+             );
+         });
+         // Canvas end - region threading
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+index 17a9f59959e0b7df2eb778770f887954dab07c78..0af9a556573ead6efefb1d47bbf6913c74251761 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+@@ -3181,6 +3181,13 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+         @Override
+         public void respawn() {
+             if (CraftPlayer.this.getHealth() <= 0 && CraftPlayer.this.isOnline()) {
++                // Canvas start - do not respawn in the middle of dying
++                // the inventory is dropped and cleared after the event, the player has to stay in the region until then
++                if (CraftPlayer.this.getHandle().canvas$isDying) {
++                    CraftPlayer.this.taskScheduler.schedule((final ServerPlayer _) -> this.respawn(), null, 1L);
++                    return;
++                }
++                // Canvas end - do not respawn in the middle of dying
+                 CraftPlayer.this.getHandle().respawn(null, org.bukkit.event.player.PlayerRespawnEvent.RespawnReason.PLUGIN); // Folia - region threading
+             }
+         }
+diff --git a/src/main/java/org/bukkit/craftbukkit/event/CraftEventFactory.java b/src/main/java/org/bukkit/craftbukkit/event/CraftEventFactory.java
+index 3502b3a655b1113e496cb7caa1c73ea00be4fa91..1540f790f0e4f1453b67d0120d6c3b3b5a0b4790 100644
+--- a/src/main/java/org/bukkit/craftbukkit/event/CraftEventFactory.java
++++ b/src/main/java/org/bukkit/craftbukkit/event/CraftEventFactory.java
+@@ -1020,7 +1020,14 @@ public class CraftEventFactory {
+         event.setKeepInventory(keepInventory);
+         event.setKeepLevel(victim.keepLevel); // SPIGOT-2222: pre-set keepLevel
+         populateFields(victim, event); // Paper - make cancellable
+-        Bukkit.getServer().getPluginManager().callEvent(event);
++        // Canvas start - do not respawn in the middle of dying
++        victim.canvas$isDying = true;
++        try {
++            Bukkit.getServer().getPluginManager().callEvent(event);
++        } finally {
++            victim.canvas$isDying = false;
++        }
++        // Canvas end - do not respawn in the middle of dying
+         // Paper start - make cancellable
+         if (event.isCancelled()) {
+             return event;

@@ -1,0 +1,1134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:52:58 +0100
+Subject: [PATCH] Fix item duplication, data loss and thread safety bugs
+
+- Disconnect asynchronously during login
+- Bound ray traces and stop them from loading chunks
+- Count empty parts in component visitors as well
+- Apply move allowance more broadly
+- Cache hashes of large item components separately
+- Do not disconnect players with oversized items
+- Do not create snapshots for dropper and crafter item moves
+- Ignore queued packets after a kick, bound log output
+- Add sanity check before sending registries
+- Do not disconnect on out-of-order keepalive responses
+- Restrict the cached recipe check to the same input
+- Save advancements before reloading them
+- Fix NPE when the server crashes during startup
+- Only handle disconnects of players owned by the current region
+- Stop processing a player that was teleported away by a listener
+- Do not respawn a player in the middle of its own death
+- Release the end credits tickets per player and on disconnect
+- Keep a failed login from stopping the server
+- Preserve send overrides of custom connections
+- Check region ownership of the attacker in SquidFleeGoal
+- Validate ticking block entities against the block in the world
+- Keep pending saves when regions merge or split
+- Run the damage checks for chained end crystal explosions
+- Save the remaining pearls when one fails during shutdown
+- Do not run clicks of a player that was teleported away by a listener
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/io/canvasmc/canvas/threadedregions/ticket/SaveAllTicket.java b/io/canvasmc/canvas/threadedregions/ticket/SaveAllTicket.java
+index a463e62263c8eebfa447e4abf7019811080609b1..e13d15b4d4cd4daba702d464775aefaf0cf947c2 100644
+--- a/io/canvasmc/canvas/threadedregions/ticket/SaveAllTicket.java
++++ b/io/canvasmc/canvas/threadedregions/ticket/SaveAllTicket.java
+@@ -18,4 +18,21 @@ import java.util.function.Consumer;
+  * @author dueris
+  */
+ public record SaveAllTicket(Runnable callback, Consumer<Throwable> exceptionPropagator, boolean flush) {
++
++    /**
++     * Combines two tickets into one, used when the ticket holder already has a pending ticket
++     */
++    public SaveAllTicket and(final SaveAllTicket other) {
++        return new SaveAllTicket(
++            () -> {
++                this.callback.run();
++                other.callback.run();
++            },
++            (final Throwable thrown) -> {
++                this.exceptionPropagator.accept(thrown);
++                other.exceptionPropagator.accept(thrown);
++            },
++            this.flush || other.flush
++        );
++    }
+ }
+diff --git a/io/canvasmc/canvas/threadedregions/ticket/TicketHolder.java b/io/canvasmc/canvas/threadedregions/ticket/TicketHolder.java
+index 668c9433f7cbc57e1f0de49b0fa5a0dba9fdc3a7..1ba44e232b3e8e4b2daf548e0696be9a645b9fe9 100644
+--- a/io/canvasmc/canvas/threadedregions/ticket/TicketHolder.java
++++ b/io/canvasmc/canvas/threadedregions/ticket/TicketHolder.java
+@@ -1,6 +1,7 @@
+ package io.canvasmc.canvas.threadedregions.ticket;
+ 
+ import java.util.Objects;
++import java.util.function.BinaryOperator;
+ import java.util.function.Consumer;
+ import org.jspecify.annotations.Nullable;
+ 
+@@ -33,11 +34,11 @@ public class TicketHolder<T extends Record> {
+      */
+     @Nullable
+     public T pop() {
+-        final T ticket = this.ticket;
+         synchronized (this) {
++            final T ticket = this.ticket;
+             this.ticket = null;
++            return ticket;
+         }
+-        return ticket;
+     }
+ 
+     /**
+@@ -94,6 +95,20 @@ public class TicketHolder<T extends Record> {
+         }
+     }
+ 
++    /**
++     * Pushes a ticket object to the holder, combining it with the ticket already present if there is one
++     *
++     * @param ticket
++     *     the new ticket
++     * @param combiner
++     *     combines the present ticket with the new one
++     */
++    public void propagate(final T ticket, final BinaryOperator<T> combiner) {
++        synchronized (this) {
++            this.ticket = this.ticket == null ? ticket : combiner.apply(this.ticket, ticket);
++        }
++    }
++
+     /**
+      * Fetches the current ticket if present, throws otherwise
+      *
+diff --git a/io/papermc/paper/threadedregions/RegionShutdownThread.java b/io/papermc/paper/threadedregions/RegionShutdownThread.java
+index 9b7b0c83857496f51b236137b2263ca17ad380d9..ce78578653794b5864e57d6362c56dadc70122ef 100644
+--- a/io/papermc/paper/threadedregions/RegionShutdownThread.java
++++ b/io/papermc/paper/threadedregions/RegionShutdownThread.java
+@@ -261,15 +261,20 @@ public class RegionShutdownThread extends TickThread {
+                 this.shuttingDown = region;
+                 center = region.getCenterChunk();
+                 for (final Pair<UUID, ThrownEnderpearl> pair : listOfPearls) {
+-                    MinecraftServer.getServer().pearls.addPearl(pair.getFirst(), pair.getSecond());
+-
+-                    // remove the pearl or else we end up with a bug in our system
+-                    // that causes the pearl to be retained in the set until the next
+-                    // login, since the entity UUID exists so it just adds to the
+-                    // pearl set and then never gets removed so it gets caught on save
+-
+-                    pair.getSecond().setRemoved(Entity.RemovalReason.UNLOADED_WITH_PLAYER, EntityRemoveEvent.Cause.PLAYER_QUIT);
+-                    savedPearlCount.increment();
++                    try {
++                        MinecraftServer.getServer().pearls.addPearl(pair.getFirst(), pair.getSecond());
++
++                        // remove the pearl or else we end up with a bug in our system
++                        // that causes the pearl to be retained in the set until the next
++                        // login, since the entity UUID exists so it just adds to the
++                        // pearl set and then never gets removed so it gets caught on save
++
++                        pair.getSecond().setRemoved(Entity.RemovalReason.UNLOADED_WITH_PLAYER, EntityRemoveEvent.Cause.PLAYER_QUIT);
++                        savedPearlCount.increment();
++                    } catch (final Throwable thrown) {
++                        // do not lose the other pearls of this region
++                        LOGGER.error("Failed to save pearl {}", pair.getSecond().getUUID(), thrown);
++                    }
+                 }
+             } catch (final Throwable thrown) {
+                 LOGGER.error("Failed to save pearls for region around chunk {} in level '{}'", center, region.regioniser.world.getWorld().getName(), thrown);
+diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+index e2b0229548d4a5f687e25ee282f4114a93c89045..ed7770db100c5d3b0c8d2f52fcfd17b1dc23caa5 100644
+--- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
++++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+@@ -664,6 +664,14 @@ public final class RegionizedWorldData {
+         final List<Connection> connections = new ArrayList<>(Arrays.asList(Arrays.copyOf(this.connections.getRawDataUnchecked(), this.connections.size())));
+         Collections.shuffle(connections);
+         for (final Connection conn : connections) {
++            // Canvas start - only handle connections of players in this region
++            // must be checked before handling the disconnect, a connection ticked earlier in this loop may have
++            // moved this player elsewhere. whoever owns the player next will handle the disconnect
++            if (!this.connections.contains(conn)) {
++                // removed by connection tick?
++                continue;
++            }
++            // Canvas end - only handle connections of players in this region
+             if (!conn.isConnected()) {
+                 conn.handleDisconnection();
+                 // global tick thread will not remove connections not owned by it, so we need to
+@@ -672,10 +680,6 @@ public final class RegionizedWorldData {
+                 cleanUpConnection(conn);
+                 continue;
+             }
+-            if (!this.connections.contains(conn)) {
+-                // removed by connection tick?
+-                continue;
+-            }
+             // Canvas start - region threading
+ 
+             // see https://github.com/PaperMC/Paper/pull/13616, April 25th 2026
+diff --git a/io/papermc/paper/threadedregions/TickRegions.java b/io/papermc/paper/threadedregions/TickRegions.java
+index 5d4ea557bd7f68c6996e4fa573ebc7e6d64b378c..aa8cd5fc972056fda7d40deda572e542d810d9b7 100644
+--- a/io/papermc/paper/threadedregions/TickRegions.java
++++ b/io/papermc/paper/threadedregions/TickRegions.java
+@@ -137,8 +137,8 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+             // make the callback for the save-all command and such never actually
+             // complete, leaving the command execution in an incomplete state
+ 
+-            // if a region dies, it's probably saved, or being merged into a region
+-            // of which WILL save the combined data, or being split
++            // if a region dies, its chunks were saved when they unloaded. tickets of
++            // merged and split regions were handed over in preMerge and preSplit
+ 
+             ticket.callback().run();
+         });
+@@ -167,13 +167,32 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+     @Override
+     public void preMerge(final ThreadedRegionizer.ThreadedRegion<TickRegionData, TickRegionSectionData> from,
+                          final ThreadedRegionizer.ThreadedRegion<TickRegionData, TickRegionSectionData> into) {
+-
++        // Canvas start - keep pending saves on merge and split
++        final SaveAllTicket ticket = from.getData().canvas$saveAllTicket.pop();
++        if (ticket != null) {
++            into.getData().canvas$saveAllTicket.propagate(ticket, SaveAllTicket::and);
++        }
++        // Canvas end - keep pending saves on merge and split
+     }
+ 
+     @Override
+     public void preSplit(final ThreadedRegionizer.ThreadedRegion<TickRegionData, TickRegionSectionData> from,
+                          final java.util.List<ThreadedRegionizer.ThreadedRegion<TickRegionData, TickRegionSectionData>> into) {
+-
++        // Canvas start - keep pending saves on merge and split
++        final SaveAllTicket ticket = from.getData().canvas$saveAllTicket.pop();
++        if (ticket == null) {
++            return;
++        }
++        // completed once the last of the new regions has saved
++        final java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(into.size());
++        for (final ThreadedRegionizer.ThreadedRegion<TickRegionData, TickRegionSectionData> region : into) {
++            region.getData().canvas$saveAllTicket.propagate(new SaveAllTicket(() -> {
++                if (remaining.decrementAndGet() == 0) {
++                    ticket.callback().run();
++                }
++            }, ticket.exceptionPropagator(), ticket.flush()), SaveAllTicket::and);
++        }
++        // Canvas end - keep pending saves on merge and split
+     }
+ 
+     public static final class TickRegionSectionData implements ThreadedRegionizer.ThreadedRegionSectionData {}
+@@ -281,7 +300,7 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+                     future.complete(null);
+                 },
+                 future::completeExceptionally, flush
+-            ));
++            ), SaveAllTicket::and);
+             return future;
+         }
+ 
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index 844fd1d17990741202e0797f119642aacca0e475..4ac24d86e4fa5f6d3e3fe5f35a93829beb563e45 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -225,7 +225,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+                     if (player != null) player.quitReason = org.bukkit.event.player.PlayerQuitEvent.QuitReason.TIMED_OUT; // Paper - Add API for quit reason
+                     this.disconnect(Component.translatable("disconnect.timeout"));
+                 } else {
+-                    Component reason = Component.translatable("disconnect.genericReason", "Internal Exception: " + cause);
++                    Component reason = Component.translatable("disconnect.genericReason", "Internal Exception: " + org.apache.commons.lang3.StringUtils.abbreviate(cause.toString(), 512)); // Paper - limit length
+                     PacketListener listener = this.packetListener;
+                     DisconnectionDetails details;
+                     if (listener != null) {
+@@ -1003,6 +1003,14 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     }
+ 
+     public void handleDisconnection() {
++        // Canvas start - only handle disconnects of players in this region
++        // the player may have left the region while its connection was ticked (portal, teleport or respawn). marking the
++        // disconnect as handled here would lose it, the region the player arrives in has to process it instead
++        if (this.packetListener instanceof net.minecraft.server.network.ServerGamePacketListenerImpl gamePacketListener
++            && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(gamePacketListener.player)) {
++            return;
++        }
++        // Canvas end - only handle disconnects of players in this region
+         if (this.channel != null && !this.channel.isOpen()) {
+             if (!this.disconnectionHandled.compareAndSet(false, true)) { // Folia - region threading - may be called concurrently during configuration stage
+                 // LOGGER.warn("handleDisconnection() called twice"); // Paper - Don't log useless message
+diff --git a/net/minecraft/network/chat/contents/TranslatableContents.java b/net/minecraft/network/chat/contents/TranslatableContents.java
+index b6973f9b48092676029ff58485ec8b8dece7387b..c63b7a8bd1c8ce29d2867d33b473bb11fce13eda 100644
+--- a/net/minecraft/network/chat/contents/TranslatableContents.java
++++ b/net/minecraft/network/chat/contents/TranslatableContents.java
+@@ -186,6 +186,7 @@ public class TranslatableContents implements ComponentContents {
+     }
+ 
+     private <T> Optional<T> visit(TranslatableContentConsumer<T> output) {
++        output.enterNested(); // Make sure to count empty contents
+         // Paper end - Count visited parts
+         this.decompose();
+ 
+@@ -205,11 +206,21 @@ public class TranslatableContents implements ComponentContents {
+ 
+         private final FormattedText.ContentConsumer<T> visitor;
+         private int visited;
++        private int nested;
+ 
+         private TranslatableContentConsumer(final FormattedText.ContentConsumer<T> visitor) {
+             this.visitor = visitor;
+         }
+ 
++        private void enterNested() {
++            if (this.nested++ > 256) {
++                throw NESTED_TOO_LONG;
++            }
++            if (this.visitor instanceof TranslatableContentConsumer<T> parent) {
++                parent.enterNested();
++            }
++        }
++
+         @Override
+         public Optional<T> accept(final String asString) {
+             if (this.visited++ > 32) {
+diff --git a/net/minecraft/network/protocol/game/ClientboundContainerSetSlotPacket.java b/net/minecraft/network/protocol/game/ClientboundContainerSetSlotPacket.java
+index 1879ed63e5bf1d39756e69b1943a72c0769fcfe7..081a26759101eed6583cab32440e2df10ade95a0 100644
+--- a/net/minecraft/network/protocol/game/ClientboundContainerSetSlotPacket.java
++++ b/net/minecraft/network/protocol/game/ClientboundContainerSetSlotPacket.java
+@@ -36,6 +36,18 @@ public class ClientboundContainerSetSlotPacket implements Packet<ClientGamePacke
+         ItemStack.OPTIONAL_STREAM_CODEC.encode(output, this.itemStack);
+     }
+ 
++    // Paper start - Handle large packets disconnecting client
++    @Override
++    public boolean hasLargePacketFallback() {
++        return io.papermc.paper.util.sanitizer.OversizedItemComponentSanitizer.canvas$hasContents(this.itemStack); // Canvas - the limit is lower with a fallback
++    }
++
++    @Override
++    public boolean packetTooLarge(final net.minecraft.network.Connection manager) {
++        return io.papermc.paper.util.sanitizer.OversizedItemComponentSanitizer.resendWithoutContents(manager, this.itemStack, item -> new ClientboundContainerSetSlotPacket(this.containerId, this.stateId, this.slot, item));
++    }
++    // Paper end - Handle large packets disconnecting client
++
+     @Override
+     public PacketType<ClientboundContainerSetSlotPacket> type() {
+         return GamePacketTypes.CLIENTBOUND_CONTAINER_SET_SLOT;
+diff --git a/net/minecraft/network/protocol/game/ClientboundSetCursorItemPacket.java b/net/minecraft/network/protocol/game/ClientboundSetCursorItemPacket.java
+index eee8b65218eb0049c84135efb94dc57754471e84..a195750b2a7b37891902c476e94ae996f5a0e94c 100644
+--- a/net/minecraft/network/protocol/game/ClientboundSetCursorItemPacket.java
++++ b/net/minecraft/network/protocol/game/ClientboundSetCursorItemPacket.java
+@@ -11,6 +11,18 @@ public record ClientboundSetCursorItemPacket(ItemStack contents) implements Pack
+         ItemStack.OPTIONAL_STREAM_CODEC, ClientboundSetCursorItemPacket::contents, ClientboundSetCursorItemPacket::new
+     );
+ 
++    // Paper start - Handle large packets disconnecting client
++    @Override
++    public boolean hasLargePacketFallback() {
++        return io.papermc.paper.util.sanitizer.OversizedItemComponentSanitizer.canvas$hasContents(this.contents); // Canvas - the limit is lower with a fallback
++    }
++
++    @Override
++    public boolean packetTooLarge(final net.minecraft.network.Connection manager) {
++        return io.papermc.paper.util.sanitizer.OversizedItemComponentSanitizer.resendWithoutContents(manager, this.contents, ClientboundSetCursorItemPacket::new);
++    }
++    // Paper end - Handle large packets disconnecting client
++
+     @Override
+     public PacketType<ClientboundSetCursorItemPacket> type() {
+         return GamePacketTypes.CLIENTBOUND_SET_CURSOR_ITEM;
+diff --git a/net/minecraft/network/protocol/game/ClientboundSetPlayerInventoryPacket.java b/net/minecraft/network/protocol/game/ClientboundSetPlayerInventoryPacket.java
+index 9af3df39557386915525dd2645f139e1d0dfb40a..d8874fb6d1e21976a10f7b546b438e57cd3f9857 100644
+--- a/net/minecraft/network/protocol/game/ClientboundSetPlayerInventoryPacket.java
++++ b/net/minecraft/network/protocol/game/ClientboundSetPlayerInventoryPacket.java
+@@ -16,6 +16,18 @@ public record ClientboundSetPlayerInventoryPacket(int slot, ItemStack contents)
+         ClientboundSetPlayerInventoryPacket::new
+     );
+ 
++    // Paper start - Handle large packets disconnecting client
++    @Override
++    public boolean hasLargePacketFallback() {
++        return io.papermc.paper.util.sanitizer.OversizedItemComponentSanitizer.canvas$hasContents(this.contents); // Canvas - the limit is lower with a fallback
++    }
++
++    @Override
++    public boolean packetTooLarge(final net.minecraft.network.Connection manager) {
++        return io.papermc.paper.util.sanitizer.OversizedItemComponentSanitizer.resendWithoutContents(manager, this.contents, item -> new ClientboundSetPlayerInventoryPacket(this.slot, item));
++    }
++    // Paper end - Handle large packets disconnecting client
++
+     @Override
+     public PacketType<ClientboundSetPlayerInventoryPacket> type() {
+         return GamePacketTypes.CLIENTBOUND_SET_PLAYER_INVENTORY;
+diff --git a/net/minecraft/network/protocol/game/ServerPacketListener.java b/net/minecraft/network/protocol/game/ServerPacketListener.java
+index f40ff0be3494ecc7783d363709ec11f72879525b..66281a8404424301b7bf780c883d17cc063eadf9 100644
+--- a/net/minecraft/network/protocol/game/ServerPacketListener.java
++++ b/net/minecraft/network/protocol/game/ServerPacketListener.java
+@@ -11,6 +11,6 @@ public interface ServerPacketListener extends ServerboundPacketListener {
+ 
+     @Override
+     default void onPacketError(final Packet packet, final Exception e) throws ReportedException {
+-        LOGGER.error("Failed to handle packet {}, suppressing error", packet, e);
++        LOGGER.error("Failed to handle packet {}, suppressing error", packet.type(), e); // Paper
+     }
+ }
+diff --git a/net/minecraft/server/commands/SaveAllCommand.java b/net/minecraft/server/commands/SaveAllCommand.java
+index e30bc561597914df25f55907085fb21d3f79f1ac..a638e4c60c66e2ad73315132875dcf36cb6b6f0b 100644
+--- a/net/minecraft/server/commands/SaveAllCommand.java
++++ b/net/minecraft/server/commands/SaveAllCommand.java
+@@ -114,7 +114,8 @@ public class SaveAllCommand {
+                         new io.canvasmc.canvas.threadedregions.ticket.SaveAllTicket(callback, (Throwable thrown) -> {
+                             source.sendFailure(Component.literal(ERROR_FAILED.create().getMessage()));
+                             MinecraftServer.LOGGER.error(ERROR_FAILED.create().getMessage(), thrown);
+-                        }, flush)
++                        }, flush),
++                        io.canvasmc.canvas.threadedregions.ticket.SaveAllTicket::and
+                     );
+                 });
+             }
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index c6f67e45629b7fc363b3e35996bb64c9a3f42c8e..f776ab735881db363a2fa30160168e37ad51a252 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -291,6 +291,17 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     public volatile boolean canvas$isDisplayingEndCredits = false;
+     @Nullable
+     private Runnable canvas$exitEndCreditsCallback = null;
++    @Nullable
++    private Runnable canvas$releaseEndCreditsCallback = null;
++
++    // must be called when the player leaves the credits for any reason, including a disconnect
++    public void canvas$releaseEndCredits() {
++        if (this.canvas$releaseEndCreditsCallback != null) {
++            this.canvas$releaseEndCreditsCallback.run();
++            this.canvas$releaseEndCreditsCallback = null;
++        }
++    }
++    public boolean canvas$isDying; // Canvas - do not respawn in the middle of dying
+ 
+     public void sendRespawnClientbound(final boolean refresh) {
+         connection.send(new net.minecraft.network.protocol.game.ClientboundRespawnPacket(createCommonSpawnInfo(level()), net.minecraft.network.protocol.game.ClientboundRespawnPacket.KEEP_ALL_DATA));
+@@ -340,6 +351,19 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+                 }
+             );
+ 
++        // Paper start - Cache large components separately, so that small ones don't evict them
++        private static final Set<net.minecraft.core.component.DataComponentType<?>> LARGE_COMPONENTS = Set.of(
++            net.minecraft.core.component.DataComponents.CONTAINER, net.minecraft.core.component.DataComponents.BUNDLE_CONTENTS, net.minecraft.core.component.DataComponents.CHARGED_PROJECTILES,
++            net.minecraft.core.component.DataComponents.WRITABLE_BOOK_CONTENT, net.minecraft.core.component.DataComponents.WRITTEN_BOOK_CONTENT,
++            net.minecraft.core.component.DataComponents.BLOCK_ENTITY_DATA, net.minecraft.core.component.DataComponents.ENTITY_DATA, net.minecraft.core.component.DataComponents.CUSTOM_DATA
++        );
++        private final LoadingCache<TypedDataComponent<?>, Integer> largeCache = CacheBuilder.newBuilder().maximumSize(256L).build(CacheLoader.from(this.cache::getUnchecked));
++
++        private Integer hash(final TypedDataComponent<?> component) {
++            return (LARGE_COMPONENTS.contains(component.type()) ? this.largeCache : this.cache).getUnchecked(component);
++        }
++        // Paper end - Cache large components separately, so that small ones don't evict them
++
+         @Override
+         public void sendInitialData(final AbstractContainerMenu container, final List<ItemStack> slotItems, final ItemStack carriedItem, final int[] dataSlots) {
+             ServerPlayer.this.connection
+@@ -378,7 +402,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+ 
+         @Override
+         public RemoteSlot createSlot() {
+-            return new RemoteSlot.Synchronized(this.cache::getUnchecked);
++            return new RemoteSlot.Synchronized(this::hash); // Paper - Cache large components separately, so that small ones don't evict them
+         }
+     };
+     private final ContainerListener containerListener = new ContainerListener() {
+@@ -1058,6 +1082,11 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+         try {
+             if (this.valid && (!this.isSpectator() || !this.touchingUnloadedChunk())) { // Paper - don't tick dead players that are not in the world currently (pending respawn)
+                 super.tick();
++                // Canvas start - stop ticking players that left the region
++                if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this)) {
++                    return;
++                }
++                // Canvas end - stop ticking players that left the region
+                 if (!this.containerMenu.stillValid(this)) {
+                     this.closeContainer(org.bukkit.event.inventory.InventoryCloseEvent.Reason.CANT_USE); // Paper - Inventory close reason
+                     this.containerMenu = this.inventoryMenu;
+@@ -2001,7 +2030,8 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+             // this region active and ticking our connection
+ 
+             //noinspection rawtypes
+-            final Ticket ticket = new Ticket(TicketType.END_CREDITS, ChunkMap.FORCED_TICKET_LEVEL);
++            // the identifier keeps players watching the credits in the same chunk from sharing (and removing) one ticket
++            final Ticket ticket = new Ticket(TicketType.END_CREDITS, ChunkMap.FORCED_TICKET_LEVEL, Long.valueOf(this.getId()));
+ 
+             final int chunkX = chunkPosition().x();
+             final int chunkZ = chunkPosition().z();
+@@ -2020,6 +2050,16 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+                 }
+             }
+ 
++            canvas$releaseEndCreditsCallback = () -> {
++                origin.getCurrentWorldData().removeFromEndCredits(this);
++
++                for (int x = chunkX - radius; x <= chunkX + radius; x++) {
++                    for (int z = chunkZ - radius; z <= chunkZ + radius; z++) {
++                        origin.getChunkSource().ticketStorage.removeTicket(ticket, new ChunkPos(x, z));
++                    }
++                }
++            };
++
+             canvas$exitEndCreditsCallback = () -> {
+                 ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this, "Cannot complete end credits lifecycle async");
+                 LOGGER.info("Received signal to exit credits, completing respawn for {}", getScoreboardName());
+@@ -2028,13 +2068,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+                 final io.papermc.paper.threadedregions.RegionizedWorldData worldData = this.level().getCurrentWorldData();
+ 
+                 worldData.removeConnection(this);
+-                worldData.removeFromEndCredits(this);
+-
+-                for (int x = chunkX - radius; x <= chunkX + radius; x++) {
+-                    for (int z = chunkZ - radius; z <= chunkZ + radius; z++) {
+-                        origin.getChunkSource().ticketStorage.removeTicket(ticket, new ChunkPos(x, z));
+-                    }
+-                }
++                canvas$releaseEndCredits();
+ 
+                 // complete respawn part 2
+                 respawnPart2(respawnWorld, respawnArgs, spawnPosComplete, alive, respawnConfig);
+diff --git a/net/minecraft/server/level/ServerPlayerGameMode.java b/net/minecraft/server/level/ServerPlayerGameMode.java
+index e55ed042e69fc66d21a0e1ac7e7f1b2954011b9c..3909785650fbbf92bc7a0de115e06e2dd97c01b4 100644
+--- a/net/minecraft/server/level/ServerPlayerGameMode.java
++++ b/net/minecraft/server/level/ServerPlayerGameMode.java
+@@ -557,6 +557,7 @@ public class ServerPlayerGameMode {
+         this.interactPosition = pos.immutable();
+         this.interactHand = hand;
+         this.interactItemStack = itemStack.copy();
++        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) return InteractionResult.FAIL; // Canvas - teleported away by a listener, synchronised when placed
+ 
+         if (event.useInteractedBlock() == org.bukkit.event.Event.Result.DENY) {
+             // Block acks will take care of most of it, just handle some special cases here
+diff --git a/net/minecraft/server/level/TicketType.java b/net/minecraft/server/level/TicketType.java
+index 6b44d3e854b4ccc9c53ce9de05dab1c6ca1c6774..f9721eb41bec78362de6819bb9def7149922a9ce 100644
+--- a/net/minecraft/server/level/TicketType.java
++++ b/net/minecraft/server/level/TicketType.java
+@@ -75,7 +75,7 @@ public final class TicketType<T> implements ca.spottedleaf.moonrise.patches.chun
+     public static final TicketType<Long> TELEPORT_HOLD_TICKET = ca.spottedleaf.moonrise.patches.chunk_system.ticket.ChunkSystemTicketType.create("folia:teleport_hold_ticket", Long::compareTo);
+     public static final TicketType REGION_SCHEDULER_API_HOLD = register("folia:region_scheduler_api_hold", 0L, FLAG_LOADING | FLAG_SIMULATION);
+     // Canvas start - region threading
+-    public static final TicketType END_CREDITS = register("canvas:end_credits", NO_TIMEOUT, FLAG_LOADING | FLAG_SIMULATION | FLAG_KEEP_DIMENSION_ACTIVE);
++    public static final TicketType<Long> END_CREDITS = ca.spottedleaf.moonrise.patches.chunk_system.ticket.ChunkSystemTicketType.create("canvas:end_credits", Long::compareTo, NO_TIMEOUT, FLAG_LOADING | FLAG_SIMULATION | FLAG_KEEP_DIMENSION_ACTIVE);
+     public static final TicketType REGION_PROFILING_HOLD = register("canvas:region_profiler_hold", NO_TIMEOUT, FLAG_LOADING | FLAG_SIMULATION | FLAG_KEEP_DIMENSION_ACTIVE);
+     // Canvas end - region threading
+     // Folia end - region threading
+diff --git a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+index cef906f219a6e542b00d6b9c2fffa042af49af84..9301d3767507044470512a4ed5406b530f5519cf 100644
+--- a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+@@ -93,6 +93,13 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+         }
+     }
+ 
++    // Paper start - ignore queued packets after a kick
++    @Override
++    public boolean shouldHandleMessage(final Packet<?> packet) {
++        return ServerCommonPacketListener.super.shouldHandleMessage(packet) && !this.connection.handleConnectionDisconnectOnNextTick;
++    }
++    // Paper end - ignore queued packets after a kick
++
+     @Override
+     public void onPacketError(final Packet packet, final Exception e) throws ReportedException {
+         ServerCommonPacketListener.super.onPacketError(packet, e);
+@@ -131,10 +138,8 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+         for (java.util.Iterator<io.papermc.paper.util.KeepAlive.PendingKeepAlive> itr = this.keepAlive.pendingKeepAlives.iterator(); itr.hasNext();) {
+             io.papermc.paper.util.KeepAlive.PendingKeepAlive ka = itr.next();
+             if (ka.challengeId() == packet.getId()) {
++                // Clients may reply out of order (vanilla defers replies while frozen); not sampled, older pending challenges keep their deadline
+                 itr.remove();
+-
+-                LOGGER.info("Disconnecting {} for sending keepalive response ({}) out-of-order!", this.playerProfile().name(), packet.getId());
+-                this.disconnectAsync(TIMEOUT_DISCONNECTION_MESSAGE, io.papermc.paper.connection.DisconnectionReason.TIMEOUT);
+                 return;
+             }
+         }
+@@ -262,7 +267,7 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+     @Override
+     public void handleCookieResponse(final ServerboundCookieResponsePacket packet) {
+         if (this.paperConnection().handleCookieResponse(packet)) return; // Paper
+-        this.disconnect(DISCONNECT_UNEXPECTED_QUERY, io.papermc.paper.connection.DisconnectionReason.INVALID_COOKIE); // Paper - kick event cause
++        this.disconnectAsync(DISCONNECT_UNEXPECTED_QUERY, io.papermc.paper.connection.DisconnectionReason.INVALID_COOKIE); // Paper - kick event cause; don't block the event loop on main
+     }
+ 
+     protected void keepConnectionAlive() {
+@@ -397,7 +402,14 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+         // Canvas end - region threading
+ 
+         try {
+-            this.connection.send(packet, listener, flush, !flush); // Canvas - defer queue processing while flushing is suspended, resumeFlushing flushes the queue
++            // Canvas start - defer queue processing while flushing is suspended, resumeFlushing flushes the queue
++            if (this.connection.getClass() == Connection.class) {
++                this.connection.send(packet, listener, flush, !flush);
++            } else {
++                // custom connections (e.g. of NPC plugins) only override the original method
++                this.connection.send(packet, listener, flush);
++            }
++            // Canvas end - defer queue processing while flushing is suspended, resumeFlushing flushes the queue
+         } catch (Throwable t) {
+             CrashReport report = CrashReport.forThrowable(t, "Sending packet");
+             CrashReportCategory category = report.addCategory("Packet being sent");
+diff --git a/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java b/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java
+index 4431bb34a9ca2f91d6e00af0f5baccc51e002e56..940739ff3166ba478394f8ffb3bd9a4363b684ad 100644
+--- a/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java
+@@ -187,7 +187,7 @@ public class ServerConfigurationPacketListenerImpl extends ServerCommonPacketLis
+     @Override
+     public void handleSelectKnownPacks(final ServerboundSelectKnownPacks packet) {
+         PacketUtils.ensureRunningOnSameThread(packet, this, this.server.packetProcessor());
+-        if (this.synchronizeRegistriesTask == null) {
++        if (this.synchronizeRegistriesTask == null || this.currentTask != this.synchronizeRegistriesTask) { // Paper - validate before sending
+             throw new IllegalStateException("Unexpected response from client: received pack selection, but no negotiation ongoing");
+         }
+ 
+@@ -238,9 +238,17 @@ public class ServerConfigurationPacketListenerImpl extends ServerCommonPacketLis
+                         null
+                     );
+                     io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueTickTaskQueue(
+-                        world, chunkPos.x(), chunkPos.z(), () -> ServerConfigurationPacketListenerImpl.this.prepareSpawnTask.spawnPlayer(
+-                            this.connection, commonListenerCookie, serverPlayer
+-                        )
++                        // Canvas start - keep a failed login from stopping the server
++                        world, chunkPos.x(), chunkPos.z(), () -> {
++                            try {
++                                ServerConfigurationPacketListenerImpl.this.prepareSpawnTask.spawnPlayer(
++                                    this.connection, commonListenerCookie, serverPlayer
++                                );
++                            } catch (final Throwable thrown) {
++                                this.canvas$handleFailedSpawn(world, serverPlayer, thrown);
++                            }
++                        }
++                        // Canvas end - keep a failed login from stopping the server
+                     );
+                 }
+             );
+@@ -251,6 +259,27 @@ public class ServerConfigurationPacketListenerImpl extends ServerCommonPacketLis
+         }
+     }
+ 
++    // Canvas start - keep a failed login from stopping the server
++    private void canvas$handleFailedSpawn(final net.minecraft.server.level.ServerLevel world, final net.minecraft.server.level.ServerPlayer player, final Throwable thrown) {
++        LOGGER.error("Couldn't place player in world", thrown);
++        world.canvas$decrementJoiningPlayers(this.gameProfile.name());
++
++        if (this.connection.getPacketListener() != this) {
++            // the region owns the connection already, it will process the disconnect
++            player.connection.resumeFlushing();
++            player.connection.disconnect(DISCONNECT_REASON_INVALID_DATA, org.bukkit.event.player.PlayerKickEvent.Cause.UNKNOWN);
++            return;
++        }
++
++        // not placed, and nothing may be saved for this player. hand the connection back to the global tick
++        if (player.connection != null) {
++            world.getCurrentWorldData().removeConnection(player);
++        }
++        this.connection.disconnectSafely(new DisconnectionDetails(DISCONNECT_REASON_INVALID_DATA));
++        this.switchToMain = null;
++    }
++    // Canvas end - keep a failed login from stopping the server
++
+     @Override
+     public void tick() {
+         this.keepConnectionAlive();
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index 8eed8f2b6483ad307b239703e14e134b110f0374..39ecf0138f5fe18efb04931337eeb82b07a00e76 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -411,6 +411,12 @@ public class ServerGamePacketListenerImpl
+         this.player.yo = this.player.getY();
+         this.player.zo = this.player.getZ();
+         this.player.doTick();
++        // Canvas start - stop ticking players that left the region
++        // teleported or respawned by a listener during the tick, the position already is the destination
++        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.player)) {
++            return true;
++        }
++        // Canvas end - stop ticking players that left the region
+         this.player.absSnapTo(this.firstGoodX, this.firstGoodY, this.firstGoodZ, this.player.getYRot(), this.player.getXRot());
+         this.tickCount++;
+         this.knownMovePacketCount = this.receivedMovePacketCount;
+@@ -618,11 +624,12 @@ public class ServerGamePacketListenerImpl
+                 double currDeltaX = targetX - oldX;
+                 double currDeltaY = targetY - oldY;
+                 double currDeltaZ = targetZ - oldZ;
+-                movedDist = Math.max(movedDist, (currDeltaX * currDeltaX + currDeltaY * currDeltaY + currDeltaZ * currDeltaZ) - 1);
++                double singleMoveDist = (currDeltaX * currDeltaX + currDeltaY * currDeltaY + currDeltaZ * currDeltaZ) - 1;
+                 double otherFieldX = targetX - this.vehicleLastGoodX;
+                 double otherFieldY = targetY - this.vehicleLastGoodY;
+                 double otherFieldZ = targetZ - this.vehicleLastGoodZ;
+-                movedDist = Math.max(movedDist, (otherFieldX * otherFieldX + otherFieldY * otherFieldY + otherFieldZ * otherFieldZ) - 1);
++                singleMoveDist = Math.max(singleMoveDist, (otherFieldX * otherFieldX + otherFieldY * otherFieldY + otherFieldZ * otherFieldZ) - 1);
++                movedDist = Math.max(movedDist, singleMoveDist);
+                 // Paper end - fix large move vectors killing the server
+ 
+                 int currTick = (int)(Util.getMillis() / 50); // Folia - region threading
+@@ -659,7 +666,9 @@ public class ServerGamePacketListenerImpl
+                     return;
+                 }
+                 // Paper end - Prevent moving into unloaded chunks
+-                if (movedDist - expectedDist > Math.max(100.0, Mth.square(org.spigotmc.SpigotConfig.movedTooQuicklyMultiplier * (float) i * speed)) && !this.isSingleplayerOwner()) {
++                if ((movedDist - expectedDist > Math.max(100.0, Mth.square(org.spigotmc.SpigotConfig.movedTooQuicklyMultiplier * (float) i * speed))
++                    || singleMoveDist - expectedDist > Math.max(100.0, Mth.square(org.spigotmc.SpigotConfig.movedTooQuicklyMultiplier * Math.min(i, 5) * speed))) // Paper - don't scale single moves with saved up packets
++                    && !this.isSingleplayerOwner()) {
+                     // CraftBukkit end
+                     LOGGER.warn(
+                         "{} (vehicle of {}) moved too quickly! {},{},{}", vehicle.getPlainTextName(), this.player.getPlainTextName(), xDist, yDist, zDist
+@@ -678,6 +687,7 @@ public class ServerGamePacketListenerImpl
+                 }
+ 
+                 vehicle.move(MoverType.PLAYER, new Vec3(xDist, yDist, zDist));
++                if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.player)) return; // Canvas - teleported away by a listener
+                 final boolean didCollide = targetX != vehicle.getX() || targetY != vehicle.getY() || targetZ != vehicle.getZ(); // Paper - needed here as the difference in Y can be reset - also note: this is only a guess at whether collisions took place, floating point errors can make this true when it shouldn't be...
+                 double oyDist = yDist;
+                 xDist = targetX - vehicle.getX();
+@@ -746,6 +756,7 @@ public class ServerGamePacketListenerImpl
+                     Location oldTo = to.clone();
+                     PlayerMoveEvent event = new PlayerMoveEvent(player, from, to);
+                     this.cserver.getPluginManager().callEvent(event);
++                    if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.player)) return; // Canvas - teleported away by a listener
+ 
+                     // If the event is cancelled we move the player back to their old location.
+                     if (event.isCancelled()) {
+@@ -1666,11 +1677,12 @@ public class ServerGamePacketListenerImpl
+             double currDeltaX = targetX - startX;
+             double currDeltaY = targetY - startY;
+             double currDeltaZ = targetZ - startZ;
+-            movedDist = Math.max(movedDist, (currDeltaX * currDeltaX + currDeltaY * currDeltaY + currDeltaZ * currDeltaZ) - 1);
++            double singleMoveDist = (currDeltaX * currDeltaX + currDeltaY * currDeltaY + currDeltaZ * currDeltaZ) - 1;
+             double otherFieldX = targetX - this.lastGoodX;
+             double otherFieldY = targetY - this.lastGoodY;
+             double otherFieldZ = targetZ - this.lastGoodZ;
+-            movedDist = Math.max(movedDist, (otherFieldX * otherFieldX + otherFieldY * otherFieldY + otherFieldZ * otherFieldZ) - 1);
++            singleMoveDist = Math.max(singleMoveDist, (otherFieldX * otherFieldX + otherFieldY * otherFieldY + otherFieldZ * otherFieldZ) - 1);
++            movedDist = Math.max(movedDist, singleMoveDist);
+             // Paper end - fix large move vectors killing the server
+             if (this.player.isSleeping()) {
+                 if (movedDist > 1.0) {
+@@ -1720,7 +1732,8 @@ public class ServerGamePacketListenerImpl
+ 
+                     if (this.shouldCheckPlayerMovement(isFallFlying)) {
+                         float metersPerTick = isFallFlying ? 300.0F : 100.0F;
+-                        if (movedDist - expectedDist > Math.max(metersPerTick, Mth.square(org.spigotmc.SpigotConfig.movedTooQuicklyMultiplier * (float) deltaPackets * speed))) { // CraftBukkit - moved to quickly multiplier
++                        if (movedDist - expectedDist > Math.max(metersPerTick, Mth.square(org.spigotmc.SpigotConfig.movedTooQuicklyMultiplier * (float) deltaPackets * speed)) // CraftBukkit - moved to quickly multiplier
++                            || singleMoveDist - expectedDist > Math.max(metersPerTick, Mth.square(org.spigotmc.SpigotConfig.movedTooQuicklyMultiplier * Math.min(deltaPackets, 5) * speed))) { // Paper - don't scale single moves with saved up packets
+                             // Paper start - Add fail move event
+                             io.papermc.paper.event.player.PlayerFailMoveEvent event = fireFailMove(io.papermc.paper.event.player.PlayerFailMoveEvent.FailReason.MOVED_TOO_QUICKLY,
+                                 targetX, targetY, targetZ, targetYRot, targetXRot, true);
+@@ -1764,6 +1777,7 @@ public class ServerGamePacketListenerImpl
+                 }
+ 
+                 this.player.move(MoverType.PLAYER, new Vec3(xDist, yDist, zDist));
++                if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.player)) return; // Canvas - teleported away by a listener
+                 this.player.onGround = isOnGround; // CraftBukkit - SPIGOT-5810, SPIGOT-5835, SPIGOT-6828: reset by this.player.move
+                 final boolean didCollide = targetX != this.player.getX() || targetY != this.player.getY() || targetZ != this.player.getZ(); // Paper - needed here as the difference in Y can be reset - also note: this is only a guess at whether collisions took place, floating point errors can make this true when it shouldn't be...
+                 // Paper start - prevent position desync
+@@ -1849,6 +1863,7 @@ public class ServerGamePacketListenerImpl
+                         Location oldTo = to.clone();
+                         PlayerMoveEvent event = new PlayerMoveEvent(player, from, to);
+                         this.cserver.getPluginManager().callEvent(event);
++                        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.player)) return; // Canvas - teleported away by a listener
+ 
+                         // If the event is cancelled we move the player back to their old location.
+                         if (event.isCancelled()) {
+@@ -1919,6 +1934,7 @@ public class ServerGamePacketListenerImpl
+                     Vec3 clientDeltaMovement = new Vec3(this.player.getX() - startX, this.player.getY() - startY, this.player.getZ() - startZ);
+                     this.player.setOnGroundWithMovement(isOnGround, horizontalCollision, clientDeltaMovement);
+                     this.player.doCheckFallDamage(clientDeltaMovement.x, clientDeltaMovement.y, clientDeltaMovement.z, isOnGround);
++                    if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.player)) return; // Canvas - teleported away by a listener
+                     this.handlePlayerKnownMovement(clientDeltaMovement);
+                     if (movedUpwards) {
+                         this.player.resetFallDistance();
+@@ -2439,6 +2455,7 @@ public class ServerGamePacketListenerImpl
+                     }
+                     this.player.gameMode.firedInteract = false;
+                 }
++                if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.player)) return; // Canvas - teleported away by a listener, synchronised when placed
+ 
+                 if (cancelled) {
+                     this.player.resyncUsingItem(this.player); // Paper - Properly cancel usable items
+@@ -2531,6 +2548,7 @@ public class ServerGamePacketListenerImpl
+             // force chunk to be loaded so that the region is not lost
+             this.player.level().moonrise$getChunkTaskScheduler().chunkHolderManager.addTicketAtLevel(DISCONNECT_TICKET, this.disconnectPos, ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkHolderManager.MAX_TICKET_LEVEL, this.disconnectTicketId);
+         // Folia - region threading
++        this.player.canvas$releaseEndCredits(); // Canvas - release the region when leaving during the end credits
+         if ((quitMessage != null) && !quitMessage.equals(net.kyori.adventure.text.Component.empty())) {
+             this.server.getPlayerList().broadcastSystemMessage(PaperAdventure.asVanilla(quitMessage), false);
+             // Paper end - Adventure
+@@ -3621,6 +3639,12 @@ public class ServerGamePacketListenerImpl
+                         event.setCancelled(cancelled);
+                         net.minecraft.world.inventory.AbstractContainerMenu oldContainer = this.player.containerMenu; // SPIGOT-1224
+                         this.cserver.getPluginManager().callEvent(event);
++                        // Canvas start - teleported away by a listener, synchronised when placed
++                        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.player)) {
++                            oldContainer.resumeRemoteUpdates();
++                            return;
++                        }
++                        // Canvas end - teleported away by a listener, synchronised when placed
+                         if (this.player.containerMenu != oldContainer) {
+                             this.player.containerMenu.resumeRemoteUpdates();
+                             this.player.containerMenu.broadcastFullState();
+diff --git a/net/minecraft/server/network/ServerLoginPacketListenerImpl.java b/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
+index ff048f7b19e9560867eb7718d2b4eda88ddf3a21..d21217508e9506f65414fbe367c6b53505ebbe6c 100644
+--- a/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
+@@ -434,6 +434,7 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
+ 
+     @Override
+     public void handleLoginAcknowledgement(final ServerboundLoginAcknowledgedPacket packet) {
++        Validate.validState(this.state == ServerLoginPacketListenerImpl.State.PROTOCOL_SWITCHING, "Unexpected login acknowledgement packet"); // Paper - validate before handing off to main
+         net.minecraft.network.protocol.PacketUtils.ensureRunningOnSameThread(packet, this, this.server.packetProcessor()); // CraftBukkit
+         Validate.validState(this.state == ServerLoginPacketListenerImpl.State.PROTOCOL_SWITCHING, "Unexpected login acknowledgement packet");
+         this.connection.setupOutboundProtocol(ConfigurationProtocols.CLIENTBOUND);
+diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
+index 8ce8e5bb666823f5e703b9ca3f6a8eab89d0d70c..52ab2f866aaf3ac6bc5e2868f3c29451bf2c612c 100644
+--- a/net/minecraft/server/players/PlayerList.java
++++ b/net/minecraft/server/players/PlayerList.java
+@@ -1519,6 +1519,7 @@ public abstract class PlayerList {
+             // outside the region in context
+ 
+             player.getBukkitEntity().taskScheduler.scheduleOrExecute((ServerPlayer entityPlayer) -> {
++                entityPlayer.getAdvancements().save(); // Paper - save before reloading, so progress gained since the last save is not lost
+                 entityPlayer.getAdvancements().reload(this.server.getAdvancements());
+                 entityPlayer.getAdvancements().flushDirty(entityPlayer, false); // CraftBukkit - trigger immediate flush of advancements
+             });
+diff --git a/net/minecraft/util/ProblemReporter.java b/net/minecraft/util/ProblemReporter.java
+index 0221994ba2c60e514593a1d1b0c7654b1da3d037..23744bd065521f2d874623c4ccec2072411dc435 100644
+--- a/net/minecraft/util/ProblemReporter.java
++++ b/net/minecraft/util/ProblemReporter.java
+@@ -265,7 +265,7 @@ public interface ProblemReporter {
+         @Override
+         public void close() {
+             if (!this.isEmpty()) {
+-                this.logger.warn("[{}] Serialization errors:\n{}", this.logger.getName(), this.getTreeReport());
++                this.logger.warn("[{}] Serialization errors:\n{}", this.logger.getName(), org.apache.commons.lang3.StringUtils.abbreviate(this.getTreeReport(), 4096)); // Paper - limit length
+             }
+         }
+     }
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index 9a5f29abdfdaded6d544a91dfd4005abff600f7d..450e93dbcaab136b093018421499635851fa1d84 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -1569,6 +1569,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             event = this.handleEntityDamage(source, damage, this.lastHurt); // Paper - fix invulnerability reduction in EntityDamageEvent - pass lastDamage reduction
+             damage = this.computeAmountFromEntityDamageEvent(event);
+             // Paper end - only call damage event when actuallyHurt will be called - move call logic down
++            if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this)) return false; // Canvas - teleported away by the event
+ 
+             // CraftBukkit start
+             if (!this.actuallyHurt(level, source, (float)event.getFinalDamage(), event)) { // Paper - fix invulnerability reduction in EntityDamageEvent - no longer subtract lastHurt, that is part of the damage event calc now
+@@ -1583,6 +1584,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             event = this.handleEntityDamage(source, damage, 0); // Paper - fix invulnerability reduction in EntityDamageEvent - pass lastDamage reduction (none in this branch)
+             damage = this.computeAmountFromEntityDamageEvent(event);
+             // Paper end - only call damage event when actuallyHurt will be called - move call logic down
++            if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this)) return false; // Canvas - teleported away by the event
+             // CraftBukkit start
+             if (!this.actuallyHurt(level, source, (float)event.getFinalDamage(), event)) {
+                 return false;
+diff --git a/net/minecraft/world/entity/animal/squid/Squid.java b/net/minecraft/world/entity/animal/squid/Squid.java
+index 11e3b1546e97beee7d6e702441ed28763ac25763..761d747a17f4ac3b176ddbfad1f6a0f0b1a2438d 100644
+--- a/net/minecraft/world/entity/animal/squid/Squid.java
++++ b/net/minecraft/world/entity/animal/squid/Squid.java
+@@ -245,10 +245,17 @@ public class Squid extends AgeableWaterCreature {
+ 
+         @Override
+         public boolean canUse() {
+-            LivingEntity entity = Squid.this.getLastHurtByMob();
++            LivingEntity entity = this.canvas$getOwnedAttacker(); // Canvas - region threading
+             return Squid.this.isInWater() && entity != null && Squid.this.distanceToSqr(entity) < 100.0;
+         }
+ 
++        // Canvas start - region threading
++        private @Nullable LivingEntity canvas$getOwnedAttacker() {
++            final LivingEntity attacker = Squid.this.getLastHurtByMob();
++            return attacker != null && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(attacker) ? attacker : null;
++        }
++        // Canvas end - region threading
++
+         @Override
+         public void start() {
+             this.fleeTicks = 0;
+@@ -262,7 +269,7 @@ public class Squid extends AgeableWaterCreature {
+         @Override
+         public void tick() {
+             this.fleeTicks++;
+-            LivingEntity lastHurtByMob = Squid.this.getLastHurtByMob();
++            LivingEntity lastHurtByMob = this.canvas$getOwnedAttacker(); // Canvas - region threading
+             if (lastHurtByMob != null) {
+                 Vec3 fleeTo = new Vec3(
+                     Squid.this.getX() - lastHurtByMob.getX(), Squid.this.getY() - lastHurtByMob.getY(), Squid.this.getZ() - lastHurtByMob.getZ()
+diff --git a/net/minecraft/world/entity/boss/enderdragon/EndCrystal.java b/net/minecraft/world/entity/boss/enderdragon/EndCrystal.java
+index 46871fcc895799c52d27bdd71c87a7b68884303f..98a12cedc28d5fd295f21eb061c006e49f297c15 100644
+--- a/net/minecraft/world/entity/boss/enderdragon/EndCrystal.java
++++ b/net/minecraft/world/entity/boss/enderdragon/EndCrystal.java
+@@ -138,6 +138,28 @@ public class EndCrystal extends Entity {
+ 
+         return true;
+     }
++    // Canvas start - chain end crystal explosions config
++
++    // same as hurtServer, but explosions make this crystal explode as well
++    public void canvas$explodeFromChain(final ServerLevel level, final DamageSource source, final float damage) {
++        if (this.isRemoved() || this.isInvulnerableToBase(source) || source.getEntity() instanceof EnderDragon) {
++            return;
++        }
++        if (org.bukkit.craftbukkit.event.CraftEventFactory.handleNonLivingEntityDamageEvent(this, source, damage, false)) {
++            return;
++        }
++
++        final DamageSource damageSource = source.getEntity() != null ? this.damageSources().explosion(this, source.getEntity()) : null;
++        final org.bukkit.event.entity.ExplosionPrimeEvent event = org.bukkit.craftbukkit.event.CraftEventFactory.callExplosionPrimeEvent(this, 6.0F, false);
++        if (event.isCancelled()) {
++            return;
++        }
++
++        this.remove(Entity.RemovalReason.KILLED, org.bukkit.event.entity.EntityRemoveEvent.Cause.EXPLODE); // Paper - add Bukkit remove cause
++        level.explode(this, damageSource, null, this.getX(), this.getY(), this.getZ(), event.getRadius(), event.getFire(), Level.ExplosionInteraction.BLOCK);
++        this.onDestroyedBy(level, source);
++    }
++    // Canvas end - chain end crystal explosions config
+ 
+     @Override
+     public void kill(final ServerLevel level) {
+diff --git a/net/minecraft/world/item/crafting/RecipeManager.java b/net/minecraft/world/item/crafting/RecipeManager.java
+index d9ac0c84285c96df934d8649ea659ab11925cb9a..52d8b5df16b0619f9b6f1c52c77cdb2c49ddf2d0 100644
+--- a/net/minecraft/world/item/crafting/RecipeManager.java
++++ b/net/minecraft/world/item/crafting/RecipeManager.java
+@@ -205,14 +205,26 @@ public class RecipeManager implements RecipeAccess {
+     public static <I extends RecipeInput, T extends Recipe<I>> RecipeManager.CachedCheck<I, T> createCheck(final RecipeType<T> type) {
+         return new RecipeManager.CachedCheck<I, T>() {
+             private @Nullable ResourceKey<Recipe<?>> lastRecipe;
++            // Paper start - track last input for correct cache invalidation
++            private @Nullable I lastInput;
++            public boolean recipeInputEqual(final I first, final I second) {
++                if (first == null) return second == null;
++                if (first.size() != second.size()) return false;
++                for (int slot = 0; slot < first.size(); slot++) {
++                    if (!net.minecraft.world.item.ItemStack.isSameItemSameComponents(first.getItem(slot), second.getItem(slot))) return false;
++                }
++                return true;
++            }
++            // Paper end - track last input for correct cache invalidation
+ 
+             @Override
+             public Optional<RecipeHolder<T>> getRecipeFor(final I input, final ServerLevel level) {
+                 RecipeManager recipeManager = level.recipeAccess();
+-                Optional<RecipeHolder<T>> result = recipeManager.getRecipeFor(type, input, level, this.lastRecipe);
++                Optional<RecipeHolder<T>> result = recipeManager.getRecipeFor(type, input, level, recipeInputEqual(this.lastInput, input) ? this.lastRecipe : null); // Paper - only provide cached recipe if cache key matches
+                 if (result.isPresent()) {
+                     RecipeHolder<T> unpackedResult = result.get();
+                     this.lastRecipe = unpackedResult.id();
++                    this.lastInput = input; // Paper - track last input for correct cache invalidation
+                     return Optional.of(unpackedResult);
+                 } else {
+                     return Optional.empty();
+diff --git a/net/minecraft/world/level/BlockGetter.java b/net/minecraft/world/level/BlockGetter.java
+index 2a4c928281c7e455d6f210aeb599881855d328f8..e47675ec89e0b6bbea7cdc1d8aab34ba50ec1945 100644
+--- a/net/minecraft/world/level/BlockGetter.java
++++ b/net/minecraft/world/level/BlockGetter.java
+@@ -173,9 +173,9 @@ public interface BlockGetter extends LevelHeightAccessor {
+         int signX = Mth.sign(dx);
+         int signY = Mth.sign(dy);
+         int signZ = Mth.sign(dz);
+-        double tDeltaX = signX == 0 ? Double.MAX_VALUE : signX / dx;
+-        double tDeltaY = signY == 0 ? Double.MAX_VALUE : signY / dy;
+-        double tDeltaZ = signZ == 0 ? Double.MAX_VALUE : signZ / dz;
++        double tDeltaX = signX == 0 ? Double.MAX_VALUE : Math.min(signX / dx, Double.MAX_VALUE); // Paper - prevent infinity
++        double tDeltaY = signY == 0 ? Double.MAX_VALUE : Math.min(signY / dy, Double.MAX_VALUE); // Paper - prevent infinity
++        double tDeltaZ = signZ == 0 ? Double.MAX_VALUE : Math.min(signZ / dz, Double.MAX_VALUE); // Paper - prevent infinity
+         double tX = tDeltaX * (signX > 0 ? 1.0 - Mth.frac(fromX) : Mth.frac(fromX));
+         double tY = tDeltaY * (signY > 0 ? 1.0 - Mth.frac(fromY) : Mth.frac(fromY));
+         double tZ = tDeltaZ * (signZ > 0 ? 1.0 - Mth.frac(fromZ) : Mth.frac(fromZ));
+@@ -262,9 +262,9 @@ public interface BlockGetter extends LevelHeightAccessor {
+         int signX = Mth.sign(deltaMove.x);
+         int signY = Mth.sign(deltaMove.y);
+         int signZ = Mth.sign(deltaMove.z);
+-        double tDeltaX = signX == 0 ? Double.MAX_VALUE : signX / deltaMove.x;
+-        double tDeltaY = signY == 0 ? Double.MAX_VALUE : signY / deltaMove.y;
+-        double tDeltaZ = signZ == 0 ? Double.MAX_VALUE : signZ / deltaMove.z;
++        double tDeltaX = signX == 0 ? Double.MAX_VALUE : Math.min(signX / deltaMove.x, Double.MAX_VALUE); // Canvas - prevent infinity
++        double tDeltaY = signY == 0 ? Double.MAX_VALUE : Math.min(signY / deltaMove.y, Double.MAX_VALUE); // Canvas - prevent infinity
++        double tDeltaZ = signZ == 0 ? Double.MAX_VALUE : Math.min(signZ / deltaMove.z, Double.MAX_VALUE); // Canvas - prevent infinity
+         double tX = tDeltaX * (signX > 0 ? 1.0 - Mth.frac(fromCorner.x) : Mth.frac(fromCorner.x));
+         double tY = tDeltaY * (signY > 0 ? 1.0 - Mth.frac(fromCorner.y) : Mth.frac(fromCorner.y));
+         double tZ = tDeltaZ * (signZ > 0 ? 1.0 - Mth.frac(fromCorner.z) : Mth.frac(fromCorner.z));
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index efd96233c38aead140fefe8b1596d291485dc6a7..fd6be5d7e456f30720827461735d95f51613e49c 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -412,9 +412,9 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         final int dy = (int)dyDouble;
+         final int dz = (int)dzDouble;
+ 
+-        final double normalizedDiffX = diffX == 0.0 ? Double.MAX_VALUE : dxDouble / diffX;
+-        final double normalizedDiffY = diffY == 0.0 ? Double.MAX_VALUE : dyDouble / diffY;
+-        final double normalizedDiffZ = diffZ == 0.0 ? Double.MAX_VALUE : dzDouble / diffZ;
++        final double normalizedDiffX = diffX == 0.0 ? Double.MAX_VALUE : Math.min(dxDouble / diffX, Double.MAX_VALUE); // Paper - prevent infinity
++        final double normalizedDiffY = diffY == 0.0 ? Double.MAX_VALUE : Math.min(dyDouble / diffY, Double.MAX_VALUE); // Paper - prevent infinity
++        final double normalizedDiffZ = diffZ == 0.0 ? Double.MAX_VALUE : Math.min(dzDouble / diffZ, Double.MAX_VALUE); // Paper - prevent infinity
+ 
+         double normalizedCurrX = normalizedDiffX * (diffX > 0.0 ? (1.0 - Mth.frac(fromXAdj)) : Mth.frac(fromXAdj));
+         double normalizedCurrY = normalizedDiffY * (diffY > 0.0 ? (1.0 - Mth.frac(fromYAdj)) : Mth.frac(fromYAdj));
+@@ -440,7 +440,13 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+ 
+             if ((chunkDiff | chunkYDiff) != 0) {
+                 if (chunkDiff != 0) {
+-                    lastChunk = level.getChunk(newChunkX, newChunkZ).getSections();
++                    // Paper start - Prevent raytraces from loading chunks
++                    final net.minecraft.world.level.chunk.LevelChunk chunk = level.getChunkIfLoaded(newChunkX, newChunkZ);
++                    if (chunk == null) {
++                        return miss(clipContext);
++                    }
++                    lastChunk = chunk.getSections();
++                    // Paper end - Prevent raytraces from loading chunks
+                 }
+                 final int sectionY = newChunkY - minSection;
+                 lastSection = sectionY >= 0 && sectionY < lastChunk.length ? lastChunk[sectionY].getStates() : null;
+diff --git a/net/minecraft/world/level/ServerExplosion.java b/net/minecraft/world/level/ServerExplosion.java
+index 2b39cb191025a9519c8995613d136bbd94038fe8..2c14a0467b5ec6a5b22fcbc166aa07531b5016c7 100644
+--- a/net/minecraft/world/level/ServerExplosion.java
++++ b/net/minecraft/world/level/ServerExplosion.java
+@@ -172,9 +172,9 @@ public class ServerExplosion implements Explosion {
+         final int dy = (int)dyDouble;
+         final int dz = (int)dzDouble;
+ 
+-        final double normalizedDiffX = diffX == 0.0 ? Double.MAX_VALUE : dxDouble / diffX;
+-        final double normalizedDiffY = diffY == 0.0 ? Double.MAX_VALUE : dyDouble / diffY;
+-        final double normalizedDiffZ = diffZ == 0.0 ? Double.MAX_VALUE : dzDouble / diffZ;
++        final double normalizedDiffX = diffX == 0.0 ? Double.MAX_VALUE : Math.min(dxDouble / diffX, Double.MAX_VALUE); // Paper - prevent infinity
++        final double normalizedDiffY = diffY == 0.0 ? Double.MAX_VALUE : Math.min(dyDouble / diffY, Double.MAX_VALUE); // Paper - prevent infinity
++        final double normalizedDiffZ = diffZ == 0.0 ? Double.MAX_VALUE : Math.min(dzDouble / diffZ, Double.MAX_VALUE); // Paper - prevent infinity
+ 
+         double normalizedCurrX = normalizedDiffX * (diffX > 0.0 ? (1.0 - Mth.frac(fromXAdj)) : Mth.frac(fromXAdj));
+         double normalizedCurrY = normalizedDiffY * (diffY > 0.0 ? (1.0 - Mth.frac(fromYAdj)) : Mth.frac(fromYAdj));
+@@ -511,22 +511,15 @@ public class ServerExplosion implements Explosion {
+                                 }
+                             // Canvas start - chain end crystal explosions config
+                             } else if (level().canvasConfig().chainEndCrystalExplosions && entity instanceof net.minecraft.world.entity.boss.enderdragon.EndCrystal endCrystal) {
++                                // we don't let EndCrystal#hurtServer explode, because the chain would execute *instantly* which we do *NOT* want
++                                // as this can cause major lag spikes given how large the chain is, so spreading this out over multiple ticks is a more efficient idea
++                                final float crystalDamage = this.damageCalculator.getEntityDamageAmount(this, endCrystal, exposure);
+                                 int chunkX = endCrystal.chunkPosition().x();
+                                 int chunkZ = endCrystal.chunkPosition().z();
+                                 io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueTickTaskQueue(
+                                     (ServerLevel) endCrystal.level(),
+                                     chunkX, chunkZ, () -> {
+-                                        // copied from EndCrystal#hurtServer
+-                                        // we don't modify the method directly in EndCrystal#hurtServer, because the chain would execute *instantly* which we do *NOT* want
+-                                        // as this can cause major lag spikes given how large the chain is, so spreading this out over multiple ticks is a more efficient idea
+-                                        DamageSource damageSource1 = damageSource.getEntity() != null ? endCrystal.damageSources().explosion(endCrystal, damageSource.getEntity()) : null;
+-                                        org.bukkit.event.entity.ExplosionPrimeEvent event = org.bukkit.craftbukkit.event.CraftEventFactory.callExplosionPrimeEvent(endCrystal, 6.0F, false);
+-                                        if (event.isCancelled()) {
+-                                            return;
+-                                        }
+-
+-                                        endCrystal.remove(Entity.RemovalReason.KILLED, org.bukkit.event.entity.EntityRemoveEvent.Cause.EXPLODE); // Paper - add Bukkit remove cause
+-                                        level.explode(endCrystal, damageSource1, null, endCrystal.getX(), endCrystal.getY(), endCrystal.getZ(), event.getRadius(), event.getFire(), Level.ExplosionInteraction.BLOCK);
++                                        endCrystal.canvas$explodeFromChain((ServerLevel) endCrystal.level(), damageSource, crystalDamage);
+                                     }
+                                 );
+                             // Canvas end - chain end crystal explosions config
+diff --git a/net/minecraft/world/level/block/CrafterBlock.java b/net/minecraft/world/level/block/CrafterBlock.java
+index 35aafd51eb16a317c0fda06a7186d59cb263de30..5cce922f60e8a732f1f2b30a32ca2422e1fd2d56 100644
+--- a/net/minecraft/world/level/block/CrafterBlock.java
++++ b/net/minecraft/world/level/block/CrafterBlock.java
+@@ -200,15 +200,9 @@ public class CrafterBlock extends BaseEntityBlock {
+             // CraftBukkit start - InventoryMoveItemEvent
+             org.bukkit.inventory.ItemStack oitemstack = org.bukkit.craftbukkit.inventory.CraftItemStack.asBukkitMirror(remaining);
+ 
+-            org.bukkit.inventory.Inventory destinationInventory;
+-            // Have to special case large chests as they work oddly
+-            if (into instanceof net.minecraft.world.CompoundContainer compoundContainer) {
+-                destinationInventory = new org.bukkit.craftbukkit.inventory.CraftInventoryDoubleChest(compoundContainer);
+-            } else {
+-                destinationInventory = into.getOwner().getInventory();
+-            }
++            org.bukkit.inventory.Inventory destinationInventory = HopperBlockEntity.getInventory(into); // Paper - don't create snapshots
+ 
+-            org.bukkit.event.inventory.InventoryMoveItemEvent event = new org.bukkit.event.inventory.InventoryMoveItemEvent(blockEntity.getOwner().getInventory(), oitemstack, destinationInventory, true);
++            org.bukkit.event.inventory.InventoryMoveItemEvent event = new org.bukkit.event.inventory.InventoryMoveItemEvent(HopperBlockEntity.getInventory(blockEntity), oitemstack, destinationInventory, true);
+             level.getCraftServer().getPluginManager().callEvent(event);
+             remaining = org.bukkit.craftbukkit.inventory.CraftItemStack.asNMSCopy(event.getItem());
+             while (!remaining.isEmpty()) {
+@@ -228,15 +222,9 @@ public class CrafterBlock extends BaseEntityBlock {
+             // CraftBukkit start - InventoryMoveItemEvent
+             org.bukkit.inventory.ItemStack oitemstack = org.bukkit.craftbukkit.inventory.CraftItemStack.asBukkitMirror(remaining);
+ 
+-            org.bukkit.inventory.Inventory destinationInventory;
+-            // Have to special case large chests as they work oddly
+-            if (into instanceof net.minecraft.world.CompoundContainer compoundContainer) {
+-                destinationInventory = new org.bukkit.craftbukkit.inventory.CraftInventoryDoubleChest(compoundContainer);
+-            } else {
+-                destinationInventory = into.getOwner().getInventory();
+-            }
++            org.bukkit.inventory.Inventory destinationInventory = HopperBlockEntity.getInventory(into); // Paper - don't create snapshots
+ 
+-            org.bukkit.event.inventory.InventoryMoveItemEvent event = new org.bukkit.event.inventory.InventoryMoveItemEvent(blockEntity.getOwner().getInventory(), oitemstack, destinationInventory, true);
++            org.bukkit.event.inventory.InventoryMoveItemEvent event = new org.bukkit.event.inventory.InventoryMoveItemEvent(HopperBlockEntity.getInventory(blockEntity), oitemstack, destinationInventory, true);
+             level.getCraftServer().getPluginManager().callEvent(event);
+             remaining = org.bukkit.craftbukkit.inventory.CraftItemStack.asNMSCopy(event.getItem());
+             while (!remaining.isEmpty()) {
+diff --git a/net/minecraft/world/level/block/DropperBlock.java b/net/minecraft/world/level/block/DropperBlock.java
+index 7804dba356f58583c21d63408c24390057493b49..445af675c63b63792bcb4a2916f5155f0e8343c6 100644
+--- a/net/minecraft/world/level/block/DropperBlock.java
++++ b/net/minecraft/world/level/block/DropperBlock.java
+@@ -61,15 +61,9 @@ public class DropperBlock extends DispenserBlock {
+                         // CraftBukkit start - Fire event when pushing items into other inventories
+                         org.bukkit.inventory.ItemStack oitemstack = org.bukkit.craftbukkit.inventory.CraftItemStack.asBukkitMirror(itemStack.copyWithCount(1));
+ 
+-                        org.bukkit.inventory.Inventory destinationInventory;
+-                        // Have to special case large chests as they work oddly
+-                        if (into instanceof net.minecraft.world.CompoundContainer compoundContainer) {
+-                            destinationInventory = new org.bukkit.craftbukkit.inventory.CraftInventoryDoubleChest(compoundContainer);
+-                        } else {
+-                            destinationInventory = into.getOwner().getInventory();
+-                        }
++                        org.bukkit.inventory.Inventory destinationInventory = HopperBlockEntity.getInventory(into); // Paper - don't create snapshots
+ 
+-                        org.bukkit.event.inventory.InventoryMoveItemEvent event = new org.bukkit.event.inventory.InventoryMoveItemEvent(blockEntity.getOwner().getInventory(), oitemstack, destinationInventory, true);
++                        org.bukkit.event.inventory.InventoryMoveItemEvent event = new org.bukkit.event.inventory.InventoryMoveItemEvent(HopperBlockEntity.getInventory(blockEntity), oitemstack, destinationInventory, true);
+                         if (!event.callEvent()) {
+                             return;
+                         }
+diff --git a/net/minecraft/world/level/block/entity/HopperBlockEntity.java b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+index 9ca168628c7f52dac026a0f228c3c03c480911fc..e925de839e9095e23035289447aa9a62ea6175c2 100644
+--- a/net/minecraft/world/level/block/entity/HopperBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+@@ -479,7 +479,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+         return (disallowedSlots & (1L << slot)) != 0;
+     }
+ 
+-    private static org.bukkit.inventory.Inventory getInventory(final Container container) {
++    public static org.bukkit.inventory.Inventory getInventory(final Container container) {
+         final org.bukkit.inventory.Inventory sourceInventory;
+         if (container instanceof net.minecraft.world.CompoundContainer compoundContainer) {
+             // Have to special-case large chests as they work oddly
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index ad9b79adec2352c75ff7a1ce6940a787f190a160..81204b324e175ec150c370e20456454f6c044eb6 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -1083,7 +1083,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+                 if (canvas$isTicking()) { // Canvas - optimize block entities
+                     try {
+                         BlockState blockState = LevelChunk.this.getBlockState(pos);
+-                        if (this.blockEntity.canvas$isValid) { // Canvas - optimize block entities
++                        if (blockState == this.blockEntity.getBlockState() ? this.blockEntity.canvas$isValid : this.blockEntity.getType().isValid(blockState)) { // Canvas - optimize block entities
+                             this.ticker.tick(LevelChunk.this.level, this.blockEntity.getBlockPos(), blockState, this.blockEntity);
+                             this.loggedInvalidBlockState = false;
+                             // Paper start - Remove the Block Entity if it's invalid
+diff --git a/net/minecraft/world/level/storage/PrimaryLevelData.java b/net/minecraft/world/level/storage/PrimaryLevelData.java
+index 5e59c1566d4262c80a8bf1f4b33c1311adec52b9..c2eef36dd5acb4d50163f67423a4ee0d5205df52 100644
+--- a/net/minecraft/world/level/storage/PrimaryLevelData.java
++++ b/net/minecraft/world/level/storage/PrimaryLevelData.java
+@@ -160,7 +160,10 @@ public class PrimaryLevelData implements ServerLevelData, WorldData {
+         }
+ 
+         tag.store(WorldDataConfiguration.MAP_CODEC, this.settings.dataConfiguration());
+-        tag.putString("Bukkit.Version", org.bukkit.Bukkit.getName() + "/" + org.bukkit.Bukkit.getVersion() + "/" + org.bukkit.Bukkit.getBukkitVersion()); // CraftBukkit
++        // Paper start - store the bukkit version in the level data
++        org.bukkit.Server server = org.bukkit.Bukkit.getServer(); // can be null during a crash immediately after startup
++        if (server != null) tag.putString("Bukkit.Version", server.getName() + "/" + server.getVersion() + "/" + server.getBukkitVersion());
++        // Paper end
+     }
+ 
+     public static void writeLastPlayed(final CompoundTag tag) {
