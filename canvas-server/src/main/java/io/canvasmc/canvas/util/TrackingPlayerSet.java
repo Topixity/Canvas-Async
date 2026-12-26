@@ -6,6 +6,7 @@ import it.unimi.dsi.fastutil.objects.AbstractReferenceSet;
 import it.unimi.dsi.fastutil.objects.ObjectIterator;
 import java.util.Arrays;
 import java.util.NoSuchElementException;
+import java.util.concurrent.atomic.AtomicLong;
 import net.minecraft.server.network.ServerPlayerConnection;
 
 /**
@@ -22,11 +23,20 @@ public final class TrackingPlayerSet extends AbstractReferenceSet<ServerPlayerCo
     private static final ServerPlayerConnection[] EMPTY = new ServerPlayerConnection[0];
 
     private static final long[] NO_SLOTS = new long[0];
+    private static final AtomicLong NEXT_VERSION = new AtomicLong(1L);
 
     private final ReferenceList<ServerPlayerConnection> list = new ReferenceList<>(EMPTY);
+    private long version = NEXT_VERSION.getAndIncrement() << 32;
     // the same connections as a bit set, see ConnectionSlots
     private long[] slots = NO_SLOTS;
     private int membersWithoutSlot;
+
+    /**
+     * Changes with every modification. No two sets have the same value, and it is never zero or negative.
+     */
+    public long version() {
+        return this.version;
+    }
 
     /**
      * Returns the connections as a bit set of their slots. Must not be modified or retained.
@@ -81,6 +91,7 @@ public final class TrackingPlayerSet extends AbstractReferenceSet<ServerPlayerCo
         if (!this.list.add(connection)) {
             return false;
         }
+        ++this.version;
         final int slot = ConnectionSlots.of(connection);
         if (slot == ConnectionSlots.NONE) {
             ++this.membersWithoutSlot;
@@ -99,6 +110,7 @@ public final class TrackingPlayerSet extends AbstractReferenceSet<ServerPlayerCo
         if (!(obj instanceof final ServerPlayerConnection connection) || !this.list.remove(connection)) {
             return false;
         }
+        ++this.version;
         final int slot = ConnectionSlots.of(connection);
         if (slot == ConnectionSlots.NONE) {
             --this.membersWithoutSlot;
@@ -111,6 +123,7 @@ public final class TrackingPlayerSet extends AbstractReferenceSet<ServerPlayerCo
     @Override
     public void clear() {
         this.list.clear();
+        ++this.version;
         this.slots = NO_SLOTS;
         this.membersWithoutSlot = 0;
     }

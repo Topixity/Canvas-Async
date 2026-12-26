@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:53:56 +0100
+Subject: [PATCH] Only look at who sees whom when it can have changed
+
+Tracking, the locator bar and the activation range compared every player with every other one in every tick.
+
+- Record once per tick what changed about the players of a region
+- Only evaluate who sees an entity when it may have changed
+- Look at the waypoints of a crowd without touching the transmitters
+- Activate the entities around a crowd with one lookup per chunk
+- Do not look for hidden entities when a player hides none
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+index 84ccf4eb50094669f286d91fcb7bbbe97a2df47f..eb28cf40c22a1c408f61e0c1724ca28d61fb2554 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+@@ -242,6 +242,28 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+     private boolean hasPlayedBefore = false;
+     private final ConversationTracker conversationTracker = new ConversationTracker();
+     private final Map<UUID, it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<WeakReference<Plugin>>> invertedVisibilityEntities = new java.util.concurrent.ConcurrentHashMap<>(); // Canvas - fix folia visibility api
++    // Canvas start - only evaluate the visibility of entities when it may have changed
++    private final java.util.concurrent.atomic.AtomicInteger canvas$visibilityVersion = new java.util.concurrent.atomic.AtomicInteger();
++
++    /** Changes after every change of {@link #canSeeChunkMapUpdatePlayer} which was caused by this player. */
++    public final int canvas$getVisibilityVersion() {
++        return this.canvas$visibilityVersion.get();
++    }
++
++    public final int canvas$getInvertedVisibilityCount() {
++        return this.invertedVisibilityEntities.isEmpty() ? 0 : this.invertedVisibilityEntities.size();
++    }
++
++    /** Whether this player can see every entity which is visible by default. False if a subclass decides about that. */
++    public final boolean canvas$hidesNothing() {
++        return this.invertedVisibilityEntities.isEmpty() && this.getClass() == CraftPlayer.class;
++    }
++
++    private void canvas$onVisibilityChange() {
++        this.canvas$visibilityVersion.getAndIncrement();
++        this.getHandle().canvas$viewerState.markMoved();
++    }
++    // Canvas end - only evaluate the visibility of entities when it may have changed
+     private final Set<UUID> unlistedEntities = java.util.concurrent.ConcurrentHashMap.newKeySet(); // Paper - Add Listing API for Player // Canvas - fix folia visibility api
+     private static final Map<Plugin, WeakReference<Plugin>> pluginWeakReferences = java.util.Collections.synchronizedMap(new WeakHashMap<>()); // Canvas - fix folia visibility api
+     private int hash = 0;
+@@ -1969,6 +1991,7 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+             return false;
+         }
+         // Canvas end - fix folia visibility api
++        this.canvas$onVisibilityChange(); // Canvas - only evaluate the visibility of entities when it may have changed
+         this.getHandle().canvas$waypoints.refresh(); // Canvas - look at waypoints once per tick
+ 
+         return true;
+@@ -2007,7 +2030,7 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+ 
+         if (this.invertedVisibilityEntities.remove(entity.getUniqueId()) == null) {
+             this.untrackAndHideEntity(entity);
+-        }
++        } else this.canvas$onVisibilityChange(); // Canvas - only evaluate the visibility of entities when it may have changed
+     }
+ 
+     @Override
+@@ -2060,6 +2083,7 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+ 
+         invertedVisibilityEntities.remove(uuid, set);
+         // Canvas end - fix folia visibility api
++        this.canvas$onVisibilityChange(); // Canvas - only evaluate the visibility of entities when it may have changed
+         this.getHandle().canvas$waypoints.refresh(); // Canvas - look at waypoints once per tick
+         return true;
+     }
+@@ -2132,7 +2156,7 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+ 
+         if (this.invertedVisibilityEntities.remove(entity.getUniqueId()) == null) {
+             this.trackAndShowEntity(entity);
+-        }
++        } else this.canvas$onVisibilityChange(); // Canvas - only evaluate the visibility of entities when it may have changed
+     }
+     // Paper start
+     public com.destroystokyo.paper.profile.PlayerProfile getPlayerProfile() {
+@@ -2165,7 +2189,7 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+ 
+     public void onEntityRemove(Entity entity) {
+         if (this.invertedVisibilityEntities.isEmpty()) return; // Canvas - called for every online player and removed entity
+-        this.invertedVisibilityEntities.remove(entity.getUUID());
++        if (this.invertedVisibilityEntities.remove(entity.getUUID()) != null) this.canvas$onVisibilityChange(); // Canvas - only evaluate the visibility of entities when it may have changed
+     }
+ 
+     // Canvas start - region threading

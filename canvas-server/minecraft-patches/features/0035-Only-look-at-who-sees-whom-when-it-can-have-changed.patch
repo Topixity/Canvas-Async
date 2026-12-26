@@ -1,0 +1,1408 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:53:56 +0100
+Subject: [PATCH] Only look at who sees whom when it can have changed
+
+Tracking, the locator bar and the activation range compared every player with every other one in every tick.
+
+- Record once per tick what changed about the players of a region
+- Only evaluate who sees an entity when it may have changed
+- Look at the waypoints of a crowd without touching the transmitters
+- Activate the entities around a crowd with one lookup per chunk
+- Do not look for hidden entities when a player hides none
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+index 868ed0dac38fb1c3e2ca6e9aefdd007150054b73..062c48d9bd76d547db20bd50bffa541a15151a09 100644
+--- a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
++++ b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+@@ -94,6 +94,20 @@ public final class NearbyPlayers {
+         }
+     }
+ 
++    // Canvas start - only evaluate the visibility of entities when it may have changed
++    private final io.canvasmc.canvas.threadedregions.world.tracking.RegionViewers canvas$viewers = new io.canvasmc.canvas.threadedregions.world.tracking.RegionViewers();
++
++    public io.canvasmc.canvas.threadedregions.world.tracking.RegionViewers canvas$getViewers() {
++        return this.canvas$viewers;
++    }
++
++    /** A chunk was sent to a player or unloaded for a player. */
++    public void canvas$onSentChunkChange(final ServerPlayer player, final int chunkX, final int chunkZ) {
++        final TrackedChunk chunk = this.getChunk(chunkX, chunkZ);
++        if (chunk != null) chunk.canvas$onVisibilityChange(player);
++    }
++    // Canvas end - only evaluate the visibility of entities when it may have changed
++
+     public NearbyPlayers(final ServerLevel world) {
+         this.world = world;
+     }
+@@ -103,6 +117,7 @@ public final class NearbyPlayers {
+         if (this.players.putIfAbsent(player, newTrackers) != null) {
+             throw new IllegalStateException("Already have player " + player);
+         }
++        this.canvas$viewers.addPlayer(player); // Canvas - only evaluate the visibility of entities when it may have changed
+ 
+         final ChunkPos chunk = player.chunkPosition();
+ 
+@@ -121,6 +136,7 @@ public final class NearbyPlayers {
+         if (players == null) {
+             return; // May be called during teleportation before the player is actually placed
+         }
++        this.canvas$viewers.removePlayer(player); // Canvas - only evaluate the visibility of entities when it may have changed
+ 
+         for (final TrackedPlayer tracker : players) {
+             if (tracker == null) continue; // Canvas - only maintain the general maps on demand
+@@ -205,6 +221,11 @@ public final class NearbyPlayers {
+         private int nonEmptyLists;
+         private long updateCount;
+         private long canvas$viewRemovals; // Canvas - only purge viewers when one left the view distance map
++        // Canvas start - only evaluate the visibility of entities when it may have changed
++        public static final int CANVAS$REMEMBERED_CHANGES = 8;
++        private final io.canvasmc.canvas.threadedregions.world.tracking.RegionViewers.ViewerState[] canvas$changes = new io.canvasmc.canvas.threadedregions.world.tracking.RegionViewers.ViewerState[CANVAS$REMEMBERED_CHANGES];
++        private long canvas$visibilityVersion;
++        // Canvas end - only evaluate the visibility of entities when it may have changed
+ 
+         public TrackedChunk(final long chunkKey, final NearbyPlayers nearbyPlayers) {
+             this.chunkKey = chunkKey;
+@@ -226,6 +247,26 @@ public final class NearbyPlayers {
+         }
+         // Canvas end - only purge viewers when one left the view distance map
+ 
++        // Canvas start - only evaluate the visibility of entities when it may have changed
++        /** Changes whenever the {@link NearbyMapType#VIEW_DISTANCE} list of this chunk or the players which were sent this chunk change. */
++        public long canvas$getVisibilityVersion() {
++            return this.canvas$visibilityVersion;
++        }
++
++        /** The player whose change increased the version from the given one. Only the last {@link #CANVAS$REMEMBERED_CHANGES} are known. */
++        public io.canvasmc.canvas.threadedregions.world.tracking.RegionViewers.ViewerState canvas$getVisibilityChange(final long version) {
++            return this.canvas$changes[(int) version & (CANVAS$REMEMBERED_CHANGES - 1)];
++        }
++
++        private void canvas$onVisibilityChange(final ServerPlayer player) {
++            this.canvas$changes[(int) this.canvas$visibilityVersion++ & (CANVAS$REMEMBERED_CHANGES - 1)] = player.canvas$viewerState;
++        }
++
++        public io.canvasmc.canvas.threadedregions.world.tracking.RegionViewers canvas$getViewers() {
++            return this.nearbyPlayers.canvas$viewers;
++        }
++        // Canvas end - only evaluate the visibility of entities when it may have changed
++
+         public ReferenceList<ServerPlayer> getPlayers(final NearbyMapType type) {
+             // Canvas start - only maintain the general maps on demand
+             final int idx = type.ordinal();
+@@ -236,6 +277,7 @@ public final class NearbyPlayers {
+ 
+         public void addPlayer(final ServerPlayer player, final NearbyMapType type) {
+             ++this.updateCount;
++            if (type == NearbyMapType.VIEW_DISTANCE) this.canvas$onVisibilityChange(player); // Canvas - only evaluate the visibility of entities when it may have changed
+ 
+             final int idx = type.ordinal();
+             final ReferenceList<ServerPlayer> list = this.players[idx];
+@@ -254,6 +296,7 @@ public final class NearbyPlayers {
+ 
+         public void removePlayer(final ServerPlayer player, final NearbyMapType type) {
+             ++this.updateCount;
++            if (type == NearbyMapType.VIEW_DISTANCE) this.canvas$onVisibilityChange(player); // Canvas - only evaluate the visibility of entities when it may have changed
+ 
+             final int idx = type.ordinal();
+             final ReferenceList<ServerPlayer> list = this.players[idx];
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 58f3102eb965edf116eb2e0a4425dac361405357..1c745c2225fdadfe7fade7c6c048c76d6f051f22 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -377,10 +377,27 @@ public final class RegionizedPlayerChunkLoader {
+             if (this.canvas$knownSent[index] == chunk) {
+                 this.canvas$knownSent[index] = NO_CHUNK;
+             }
+-            return this.sentChunks.remove(chunk);
++            // Canvas start - only evaluate the visibility of entities when it may have changed
++            if (!this.sentChunks.remove(chunk)) {
++                return false;
++            }
++            this.canvas$onSentChunkChange(chunkX, chunkZ);
++            return true;
++            // Canvas end - only evaluate the visibility of entities when it may have changed
+         }
+         // Canvas end - find the sent chunks of crowds faster
+ 
++        // Canvas start - only evaluate the visibility of entities when it may have changed
++        private void canvas$onSentChunkChange(final int chunkX, final int chunkZ) {
++            final io.papermc.paper.threadedregions.RegionizedWorldData worldData = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegionizedWorldData();
++            if (worldData != null && worldData.world == this.world) {
++                worldData.getNearbyPlayers().canvas$onSentChunkChange(this.player, chunkX, chunkZ);
++            } else {
++                this.player.canvas$viewerState.markChanged();
++            }
++        }
++        // Canvas end - only evaluate the visibility of entities when it may have changed
++
+         private static final byte CHUNK_TICKET_STAGE_NONE           = 0;
+         private static final byte CHUNK_TICKET_STAGE_LOADING        = 1;
+         private static final byte CHUNK_TICKET_STAGE_LOADED         = 2;
+@@ -468,6 +485,7 @@ public final class RegionizedPlayerChunkLoader {
+ 
+         private void sendChunk(final int chunkX, final int chunkZ) {
+             if (this.sentChunks.add(CoordinateUtils.getChunkKey(chunkX, chunkZ))) {
++                this.canvas$onSentChunkChange(chunkX, chunkZ); // Canvas - only evaluate the visibility of entities when it may have changed
+                 ((ChunkSystemChunkHolder)((ChunkSystemServerLevel)this.world).moonrise$getChunkTaskScheduler().chunkHolderManager
+                         .getChunkHolder(chunkX, chunkZ).vanillaChunkHolder).moonrise$addReceivedChunk(this.player);
+ 
+@@ -1023,6 +1041,7 @@ public final class RegionizedPlayerChunkLoader {
+             this.lastChunkX = currentChunkX;
+             this.lastChunkZ = currentChunkZ;
+             this.lastSendDistance = sendViewDistance;
++            this.player.canvas$viewerState.markMoved(); // Canvas - only evaluate the visibility of entities when it may have changed
+             this.lastLoadDistance = loadViewDistance;
+             this.lastTickDistance = tickViewDistance;
+             this.canGenerateChunks = canGenerateChunks;
+diff --git a/io/canvasmc/canvas/threadedregions/world/waypoints/PlayerWaypoints.java b/io/canvasmc/canvas/threadedregions/world/waypoints/PlayerWaypoints.java
+index 5f80a69386ed484e60408bda71060272e3191fa8..22f8be0c1ebe9a411d7ba9aac906380600c33493 100644
+--- a/io/canvasmc/canvas/threadedregions/world/waypoints/PlayerWaypoints.java
++++ b/io/canvasmc/canvas/threadedregions/world/waypoints/PlayerWaypoints.java
+@@ -2,6 +2,7 @@ package io.canvasmc.canvas.threadedregions.world.waypoints;
+ 
+ import ca.spottedleaf.moonrise.common.util.TickThread;
+ import ca.spottedleaf.moonrise.patches.chunk_system.player.RegionizedPlayerChunkLoader;
++import com.mojang.logging.LogUtils;
+ import java.util.Arrays;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.server.level.ServerPlayer;
+@@ -10,6 +11,7 @@ import net.minecraft.world.phys.Vec3;
+ import net.minecraft.world.waypoints.WaypointTransmitter;
+ import org.jspecify.annotations.NullMarked;
+ import org.jspecify.annotations.Nullable;
++import org.slf4j.Logger;
+ 
+ /**
+  * The waypoint connections of one receiving player, see {@link RegionizedWaypointManager}.
+@@ -35,6 +37,14 @@ public final class PlayerWaypoints {
+     private static final double SQRT_OF_TWO = 1.4142135623730951;
+ 
+     private static final int NO_BLOCK = -1;
++    private static final int KNOWN_BLOCK = 0;
++    private static final int OTHER_BLOCK = 1; // made by a plugin
++
++    /**
++     * Evaluates the shortcuts in the original way as well and logs an error if a result differs.
++     */
++    private static final boolean VERIFY = Boolean.getBoolean("canvas.verify.waypoints");
++    private static final Logger LOGGER = LogUtils.getClassLogger();
+ 
+     private static final RegionizedWaypointManager.@Nullable Transmitter[] NO_TRANSMITTERS = new RegionizedWaypointManager.Transmitter[0];
+ 
+@@ -57,14 +67,28 @@ public final class PlayerWaypoints {
+      */
+     private float[] slack = new float[0];
+     /**
+-     * Of a block connection: x, y, z of the position the client was sent last, and the index the player had in the players
+-     * tracking the transmitter when this was looked at last. The index is {@link #NO_BLOCK} for everything else.
++     * Of a block connection: x, y, z of the position the client was sent last, and {@link #KNOWN_BLOCK} or {@link #OTHER_BLOCK}.
++     * {@link #NO_BLOCK} for everything else.
+      */
+     private int[] sent = new int[0];
++    /**
++     * The {@link TransmitterSnapshot#trackingVersion(int)} the player is known to track the transmitter in.
++     */
++    private long[] trackedVersion = new long[0];
++    /**
++     * Of a block connection: where the transmitter was at the last periodic look, if that was not sent.
++     */
++    private @Nullable BlockPos[] unsent = new BlockPos[0];
+     private boolean[] remake = new boolean[0];
+     private @Nullable Vec3 position;
+     private int ticks;
+ 
++    // the state of the player in the current tick
++    private boolean spectator;
++    private boolean passenger;
++    private boolean hides;
++    private double range;
++
+     public PlayerWaypoints(final ServerPlayer player) {
+         this.player = player;
+     }
+@@ -105,9 +129,10 @@ public final class PlayerWaypoints {
+             }
+         }
+         Arrays.fill(this.seen, null);
++        Arrays.fill(this.unsent, null);
+     }
+ 
+-    void tick(final RegionizedWaypointManager.@Nullable Transmitter[] transmitters, final double scale) {
++    void tick(final RegionizedWaypointManager.@Nullable Transmitter[] transmitters, final TransmitterSnapshot snapshot, final double scale) {
+         final ServerPlayer player = this.player;
+         if (transmitters != this.transmitters) {
+             this.align(transmitters);
+@@ -122,80 +147,226 @@ public final class PlayerWaypoints {
+             this.refresh = false;
+         }
+ 
++        this.spectator = player.isSpectator();
++        this.passenger = player.isPassenger();
++        this.hides = player.getBukkitEntity().canvas$getInvertedVisibilityCount() != 0;
++        this.range = player.waypointReceiveRangeCached;
++
+         final int ticks = ++this.ticks;
+         final @Nullable Object[] seen = this.seen;
+         final float[] slack = this.slack;
++        final @Nullable LivingEntity[] sources = snapshot.sources;
++        final @Nullable Vec3[] positions = snapshot.positions;
++        final @Nullable BlockPos[] blocks = snapshot.blocks;
++        final double[] x = snapshot.x;
++        final double[] y = snapshot.y;
++        final double[] z = snapshot.z;
+         final double ownX = own.x;
+         final double ownY = own.y;
+         final double ownZ = own.z;
+ 
+         for (int i = 0; i < transmitters.length; ++i) {
+-            final RegionizedWaypointManager.Transmitter transmitter = transmitters[i];
+-            if (transmitter == null || transmitter.entity == player) {
++            final LivingEntity source = sources[i];
++            if (source == null || source == player) {
+                 continue;
+             }
+-            final LivingEntity source = transmitter.entity;
+-            final Vec3 position = source.position();
+-            final Object last = seen[i];
+ 
+             final boolean periodic = ((ticks + i) & (REFRESH_INTERVAL - 1)) == 0;
+             if (!refresh && !periodic) {
++                final Object last = seen[i];
+                 final int base = i << 2;
+                 final float allowed = slack[base + 3];
+                 if (allowed > 0.0F) {
+-                    if (last == null || last == source.blockPosition() || this.isCurrent(i, source)) {
+-                        final double dx = position.x - ownX - slack[base];
+-                        final double dy = position.y - ownY - slack[base + 1];
+-                        final double dz = position.z - ownZ - slack[base + 2];
++                    if (last == null || last == blocks[i] || this.isCurrent(i, snapshot)) {
++                        final double dx = x[i] - ownX - slack[base];
++                        final double dy = y[i] - ownY - slack[base + 1];
++                        final double dz = z[i] - ownZ - slack[base + 2];
+                         if (dx * dx + dy * dy + dz * dz < allowed) {
+                             continue;
+                         }
+-                        if (!moved && last == null && !this.shouldUpdate(position, own, scale)) {
++                        if (!moved && last == null && !this.shouldUpdate(positions[i], own, scale)) {
+                             continue;
+                         }
+                     }
+-                } else if (!moved && last == position) {
++                } else if (!moved && last == positions[i]) {
+                     continue;
+                 }
+             }
+ 
+-            this.evaluate(i, source, position, own);
++            if (this.evaluateKnown(i, snapshot, ownX, ownY, ownZ, periodic)) {
++                continue;
++            }
++            final WaypointTransmitter.Connection previous = this.connections[i];
++            this.evaluate(i, source, positions[i], own);
++            if (this.connections[i] != previous) {
++                this.unsent[i] = null;
++            }
+             if (periodic && this.connections[i] instanceof WaypointTransmitter.EntityBlockConnection connection) {
+-                connection.canvas$settle(source.blockPosition());
++                this.settle(i, connection, source.blockPosition());
+             }
+             this.rememberSent(i);
+         }
+     }
+ 
+     /**
+-     * Whether the transmitter left the block it was seen in, but the client does not need to know.
++     * Sends the exact position when the source is still where it was at the last call. A tracked entity can be missing on
++     * the client (a plugin cancelled the tracking event or removed it by packet), then the last position sent is what is shown.
+      */
+-    private boolean isCurrent(final int index, final LivingEntity source) {
++    private void settle(final int index, final WaypointTransmitter.EntityBlockConnection connection, final BlockPos position) {
++        if (position.equals(connection.canvas$lastPosition())) {
++            this.unsent[index] = null;
++        } else if (position.equals(this.unsent[index])) {
++            connection.canvas$send(position);
++            this.unsent[index] = null;
++        } else {
++            this.unsent[index] = position;
++        }
++    }
++
++    private int distanceToSent(final int index, final BlockPos block) {
+         final int[] sent = this.sent;
+         final int base = index << 2;
+-        final int expected = sent[base + 3];
+-        if (expected == NO_BLOCK) {
++        return Math.abs(block.getX() - sent[base]) + Math.abs(block.getY() - sent[base + 1]) + Math.abs(block.getZ() - sent[base + 2]);
++    }
++
++    /**
++     * Same as canvas$isTracked of the connection, without touching the connection: in a crowd this is asked for nearly every pair
++     * several times per second.
++     */
++    private boolean isTracked(final int index, final TransmitterSnapshot snapshot) {
++        final long version = snapshot.trackingVersion(index);
++        if (version != TransmitterSnapshot.UNKNOWN_VERSION && this.trackedVersion[index] == version) {
++            // nobody started or stopped tracking the transmitter since the last look
++            if (VERIFY && WaypointTransmitter.EntityBlockConnection.canvas$indexInTracking(snapshot.sources[index], this.player, 0) < 0) {
++                LOGGER.error("VERIFY waypoints: {} does not track {}", this.player, snapshot.sources[index]);
++            }
++            return true;
++        }
++        if (WaypointTransmitter.EntityBlockConnection.canvas$indexInTracking(snapshot.sources[index], this.player, 0) < 0) {
+             return false;
+         }
++        this.trackedVersion[index] = version;
++        return true;
++    }
+ 
+-        // Same as canvas$isCurrent of the connection, without touching the connection: in a crowd this is asked for nearly every pair
+-        // several times per second.
+-        final BlockPos block = source.blockPosition();
+-        final int distance = Math.abs(block.getX() - sent[base]) + Math.abs(block.getY() - sent[base + 1]) + Math.abs(block.getZ() - sent[base + 2]);
+-        if (distance != 0) {
+-            if (distance > WaypointTransmitter.EntityBlockConnection.TRACKED_DISTANCE) {
++    /**
++     * Whether the transmitter left the block it was seen in, but the client does not need to know.
++     */
++    private boolean isCurrent(final int index, final TransmitterSnapshot snapshot) {
++        if (this.sent[(index << 2) + 3] == NO_BLOCK) {
++            return false;
++        }
++
++        final BlockPos block = snapshot.blocks[index];
++        final int distance = this.distanceToSent(index, block);
++        if (distance != 0 && (distance > WaypointTransmitter.EntityBlockConnection.TRACKED_DISTANCE || !this.isTracked(index, snapshot))) {
++            return false;
++        }
++        this.seen[index] = block;
++        return true;
++    }
++
++    /**
++     * Same as {@link #evaluate} (and what follows it in {@link #tick}) for the two outcomes a connection to a block has nearly always:
++     * there is nothing to do, or it is broken because the transmitter moved too far and is replaced with a new one of the same kind.
++     *
++     * @return false if this is another case, then nothing was done
++     */
++    private boolean evaluateKnown(final int index, final TransmitterSnapshot snapshot, final double ownX, final double ownY, final double ownZ, final boolean periodic) {
++        final int base = index << 2;
++        final WaypointTransmitter.Connection connection = this.connections[index];
++        if (this.sent[base + 3] != KNOWN_BLOCK || connection == null || this.remake[index]) {
++            return false;
++        }
++
++        // doesSourceIgnoreReceiver
++        if (!(this.hides ? this.player.getBukkitEntity().canSeeNMS(snapshot.sources[index]) : snapshot.isVisibleByDefault(index))) {
++            return false;
++        }
++        final double dx = snapshot.x[index] - ownX;
++        final double dy = snapshot.y[index] - ownY;
++        final double dz = snapshot.z[index] - ownZ;
++        final double horizontalSquared = dx * dx + dz * dz;
++        final double horizontal = Math.sqrt(horizontalSquared);
++        final double distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
++        final double range = Math.min(snapshot.range(index), this.range);
++        if (!this.spectator) {
++            if (snapshot.isSpectator(index)
++                || (this.passenger && !(horizontal > RIDING_DISTANCE + 0.01))
++                || !(distance < range * 0.9999 - 0.01)) { // the exact comparison uses floats
++                return false;
++            }
++        }
++
++        final BlockPos block = snapshot.blocks[index];
++        final int blocks = this.distanceToSent(index, block);
++        final boolean firstTick = snapshot.isFirstTick(index);
++        if (blocks == 0 || blocks <= WaypointTransmitter.EntityBlockConnection.TRACKED_DISTANCE && this.isTracked(index, snapshot)) {
++            if (VERIFY) {
++                this.verifyUnchanged(index, snapshot, (WaypointTransmitter.EntityBlockConnection) connection);
++            }
++            if (periodic) {
++                // settle, without touching the connection
++                if (blocks == 0) {
++                    this.unsent[index] = null;
++                } else if (!block.equals(this.unsent[index])) {
++                    this.unsent[index] = block;
++                } else {
++                    this.settle(index, (WaypointTransmitter.EntityBlockConnection) connection, block);
++                    this.sent[base] = block.getX();
++                    this.sent[base + 1] = block.getY();
++                    this.sent[base + 2] = block.getZ();
++                }
++            }
++        } else {
++            if (blocks <= 1 || firstTick || !snapshot.makesDefaultConnections(index) || !(distance < WaypointTransmitter.REALLY_FAR_DISTANCE - 1)) {
+                 return false;
+             }
+-            final int found = WaypointTransmitter.EntityBlockConnection.canvas$indexInTracking(source, this.player, expected);
+-            if (found < 0) {
++            final RegionizedPlayerChunkLoader.PlayerChunkLoaderData loader = this.player.moonrise$getChunkLoader();
++            if (loader == null || !loader.canvas$isChunkSent(block.getX() >> 4, block.getZ() >> 4)) {
+                 return false;
+             }
+-            sent[base + 3] = found;
++            if (VERIFY) {
++                this.verifyReconnect(index, snapshot, (WaypointTransmitter.EntityBlockConnection) connection);
++            }
++            ((WaypointTransmitter.EntityBlockConnection) connection).canvas$reconnect(snapshot.icon(index), block, snapshot.connectPacket(index));
++            this.unsent[index] = null; // it was just sent, a periodic look has nothing to add
++            this.sent[base] = block.getX();
++            this.sent[base + 1] = block.getY();
++            this.sent[base + 2] = block.getZ();
+         }
+-        this.seen[index] = block;
++
++        this.remember(index, dx, dy, dz, distance, Math.min(horizontal - RIDING_DISTANCE, range - distance), block, firstTick, snapshot.positions[index]);
+         return true;
+     }
+ 
++    private void verifyUnchanged(final int index, final TransmitterSnapshot snapshot, final WaypointTransmitter.EntityBlockConnection connection) {
++        final LivingEntity source = snapshot.sources[index];
++        if (!TickThread.isTickThreadFor(source)) {
++            return; // moves while this is looking
++        }
++        if (connection.isBroken() || !connection.canvas$isCurrent(source.blockPosition()) || !connection.canvas$lastPosition().equals(this.sentPosition(index))) {
++            LOGGER.error("VERIFY waypoints: {} for {}: {}, sent {}, broken {}", source, this.player, connection.canvas$lastPosition(), this.sentPosition(index), connection.isBroken());
++        }
++    }
++
++    private void verifyReconnect(final int index, final TransmitterSnapshot snapshot, final WaypointTransmitter.EntityBlockConnection connection) {
++        final LivingEntity source = snapshot.sources[index];
++        if (!TickThread.isTickThreadFor(source)) {
++            return; // moves while this is looking
++        }
++        final WaypointTransmitter.Connection expected = source.makeWaypointConnectionWith(this.player).orElse(null);
++        if (!connection.isBroken() || expected == null || expected.getClass() != connection.getClass()
++            || !((WaypointTransmitter.EntityBlockConnection) expected).canvas$connectsLike(snapshot.connectPacket(index))) {
++            LOGGER.error("VERIFY waypoints: {} for {}: made {}, broken {}, packet {}", source, this.player, expected, connection.isBroken(), snapshot.connectPacket(index));
++        }
++    }
++
++    private BlockPos sentPosition(final int index) {
++        final int base = index << 2;
++        return new BlockPos(this.sent[base], this.sent[base + 1], this.sent[base + 2]);
++    }
++
+     private void rememberSent(final int index) {
+         final int[] sent = this.sent;
+         final int base = index << 2;
+@@ -204,9 +375,7 @@ public final class PlayerWaypoints {
+             sent[base] = position.getX();
+             sent[base + 1] = position.getY();
+             sent[base + 2] = position.getZ();
+-            if (sent[base + 3] == NO_BLOCK) {
+-                sent[base + 3] = 0;
+-            }
++            sent[base + 3] = connection.getClass() == WaypointTransmitter.EntityBlockConnection.class ? KNOWN_BLOCK : OTHER_BLOCK;
+         } else {
+             sent[base + 3] = NO_BLOCK;
+         }
+@@ -234,6 +403,8 @@ public final class PlayerWaypoints {
+             }
+             this.slack[(i << 2) + 3] = 0.0F;
+             this.seen[i] = null;
++            this.unsent[i] = null;
++            this.trackedVersion[i] = 0L;
+             if (now != null && now.entity == before.entity) {
+                 this.remake[i] = true;
+                 continue;
+@@ -252,6 +423,8 @@ public final class PlayerWaypoints {
+             this.seen = Arrays.copyOf(this.seen, size);
+             this.slack = Arrays.copyOf(this.slack, size << 2);
+             this.sent = Arrays.copyOf(this.sent, size << 2);
++            this.trackedVersion = Arrays.copyOf(this.trackedVersion, size);
++            this.unsent = Arrays.copyOf(this.unsent, size);
+             this.remake = Arrays.copyOf(this.remake, size);
+         }
+         for (int i = 0; i < length; ++i) {
+@@ -313,6 +486,11 @@ public final class PlayerWaypoints {
+                 allowed = Double.MAX_VALUE; // not visible, this does not depend on the positions
+             }
+         }
++        this.remember(index, dx, dy, dz, distance, allowed, leaves, firstTick, position);
++    }
++
++    private void remember(final int index, final double dx, final double dy, final double dz, final double distance, double allowed,
++                          final @Nullable BlockPos leaves, final boolean firstTick, final Vec3 position) {
+         allowed = allowed * 0.999 - distance * 0x1.0p-22; // the relative position is stored as float
+ 
+         final int base = index << 2;
+diff --git a/io/canvasmc/canvas/threadedregions/world/waypoints/RegionizedWaypointManager.java b/io/canvasmc/canvas/threadedregions/world/waypoints/RegionizedWaypointManager.java
+index 6f7314b85279689c6ceaa5ce477c1efa5426edb4..cd58d16ab0ee4d1e2d3c801a75c960f0d64bf229 100644
+--- a/io/canvasmc/canvas/threadedregions/world/waypoints/RegionizedWaypointManager.java
++++ b/io/canvasmc/canvas/threadedregions/world/waypoints/RegionizedWaypointManager.java
+@@ -90,15 +90,25 @@ public class RegionizedWaypointManager extends ServerWaypointManager {
+     public void tick(final Iterable<ServerPlayer> players) {
+         final boolean disabled = this.isLocatorBarDisabled();
+         final @Nullable Transmitter[] transmitters = this.transmitters;
+-        for (final ServerPlayer player : players) {
+-            final PlayerWaypoints waypoints = player.canvas$waypoints;
+-            if (waypoints.manager() != this || player.connection == null) {
+-                continue;
++        TransmitterSnapshot snapshot = null;
++        try {
++            for (final ServerPlayer player : players) {
++                final PlayerWaypoints waypoints = player.canvas$waypoints;
++                if (waypoints.manager() != this || player.connection == null) {
++                    continue;
++                }
++                if (disabled) {
++                    waypoints.disconnectAll();
++                    continue;
++                }
++                if (snapshot == null) {
++                    snapshot = TransmitterSnapshot.take(transmitters);
++                }
++                waypoints.tick(transmitters, snapshot, this.scale);
+             }
+-            if (disabled) {
+-                waypoints.disconnectAll();
+-            } else {
+-                waypoints.tick(transmitters, this.scale);
++        } finally {
++            if (snapshot != null) {
++                snapshot.release();
+             }
+         }
+     }
+diff --git a/io/canvasmc/canvas/threadedregions/world/waypoints/TransmitterSnapshot.java b/io/canvasmc/canvas/threadedregions/world/waypoints/TransmitterSnapshot.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5ea0149ef6e155a56612c552ada47c0eb1aad7e6
+--- /dev/null
++++ b/io/canvasmc/canvas/threadedregions/world/waypoints/TransmitterSnapshot.java
+@@ -0,0 +1,200 @@
++package io.canvasmc.canvas.threadedregions.world.waypoints;
++
++import ca.spottedleaf.moonrise.common.util.TickThread;
++import io.canvasmc.canvas.util.TrackingPlayerSet;
++import java.util.Arrays;
++import net.minecraft.core.BlockPos;
++import net.minecraft.network.protocol.game.ClientboundTrackedWaypointPacket;
++import net.minecraft.server.level.ChunkMap;
++import net.minecraft.server.level.ServerPlayer;
++import net.minecraft.world.entity.LivingEntity;
++import net.minecraft.world.phys.Vec3;
++import net.minecraft.world.waypoints.Waypoint;
++import org.jspecify.annotations.NullMarked;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * The transmitters of a level as seen by one region in one tick, in arrays: every receiver of the region looks at all of them.
++ * <p>
++ * While the receivers of a region are updated nothing else happens in the region, so nothing in here can become outdated. Entities of
++ * other regions change at any time, for these it does not matter when exactly they are read.
++ * <p>
++ * Reused by the thread. What only a few pairs need is read when it is needed for the first time.
++ */
++@NullMarked
++final class TransmitterSnapshot {
++
++    private static final ThreadLocal<TransmitterSnapshot> CACHED = ThreadLocal.withInitial(TransmitterSnapshot::new);
++
++    /**
++     * Value of {@link #trackingVersion} if the players tracking the transmitter are not known.
++     */
++    static final long UNKNOWN_VERSION = -1L;
++
++    private static final byte DETAILS = 1;
++    private static final byte SPECTATOR = 2;
++    private static final byte VISIBLE_BY_DEFAULT = 4;
++    private static final byte FIRST_TICK = 8;
++    private static final byte DEFAULT_CONNECTIONS = 16;
++
++    private static final ClassValue<Boolean> MAKES_DEFAULT_CONNECTIONS = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(final Class<?> type) {
++            try {
++                return type.getMethod("makeWaypointConnectionWith", ServerPlayer.class).getDeclaringClass() == LivingEntity.class;
++            } catch (final NoSuchMethodException ex) {
++                return Boolean.FALSE;
++            }
++        }
++    };
++
++    private int length;
++    // free slots are null
++    @Nullable LivingEntity[] sources = new LivingEntity[0];
++    @Nullable Vec3[] positions = new Vec3[0];
++    @Nullable BlockPos[] blocks = new BlockPos[0];
++    double[] x = new double[0];
++    double[] y = new double[0];
++    double[] z = new double[0];
++
++    // details
++    private byte[] flags = new byte[0];
++    private double[] range = new double[0];
++    private long[] trackingVersion = new long[0];
++    private Waypoint.@Nullable Icon[] icons = new Waypoint.Icon[0];
++    private @Nullable ClientboundTrackedWaypointPacket[] packets = new ClientboundTrackedWaypointPacket[0];
++
++    static TransmitterSnapshot take(final RegionizedWaypointManager.@Nullable Transmitter[] transmitters) {
++        final TransmitterSnapshot ret = CACHED.get();
++        final int length = transmitters.length;
++        if (ret.sources.length < length) {
++            ret.resize(Math.max(16, length + (length >> 1)));
++        }
++        ret.length = length;
++        for (int i = 0; i < length; ++i) {
++            final RegionizedWaypointManager.Transmitter transmitter = transmitters[i];
++            if (transmitter == null) {
++                continue;
++            }
++            final LivingEntity source = transmitter.entity;
++            final Vec3 position = source.position();
++            ret.sources[i] = source;
++            ret.positions[i] = position;
++            ret.blocks[i] = source.blockPosition();
++            ret.x[i] = position.x;
++            ret.y[i] = position.y;
++            ret.z[i] = position.z;
++        }
++        return ret;
++    }
++
++    private void resize(final int size) {
++        this.sources = new LivingEntity[size];
++        this.positions = new Vec3[size];
++        this.blocks = new BlockPos[size];
++        this.x = new double[size];
++        this.y = new double[size];
++        this.z = new double[size];
++        this.flags = new byte[size];
++        this.range = new double[size];
++        this.trackingVersion = new long[size];
++        this.icons = new Waypoint.Icon[size];
++        this.packets = new ClientboundTrackedWaypointPacket[size];
++    }
++
++    /**
++     * Must be called after use, entities must not be kept.
++     */
++    void release() {
++        final int length = this.length;
++        Arrays.fill(this.sources, 0, length, null);
++        Arrays.fill(this.positions, 0, length, null);
++        Arrays.fill(this.blocks, 0, length, null);
++        Arrays.fill(this.flags, 0, length, (byte) 0);
++        Arrays.fill(this.icons, 0, length, null);
++        Arrays.fill(this.packets, 0, length, null);
++        this.length = 0;
++    }
++
++    private int details(final int index) {
++        final int flags = this.flags[index];
++        return flags != 0 ? flags : this.readDetails(index);
++    }
++
++    private int readDetails(final int index) {
++        final LivingEntity source = this.sources[index];
++        int flags = DETAILS;
++        if (source.isSpectator()) {
++            flags |= SPECTATOR;
++        }
++        if (source.visibleByDefault) {
++            flags |= VISIBLE_BY_DEFAULT;
++        }
++        if (source.canvas$isFirstTick()) {
++            flags |= FIRST_TICK;
++        }
++        if (MAKES_DEFAULT_CONNECTIONS.get(source.getClass())) {
++            flags |= DEFAULT_CONNECTIONS;
++        }
++        this.range[index] = source.waypointTransmitRangeCached;
++        long version = UNKNOWN_VERSION;
++        final ChunkMap.TrackedEntity tracked = source.moonrise$getTrackedEntity();
++        if (tracked != null && tracked.seenBy instanceof TrackingPlayerSet seenBy && TickThread.isTickThreadFor(source)) {
++            version = seenBy.version();
++        }
++        this.trackingVersion[index] = version;
++        this.flags[index] = (byte) flags;
++        return flags;
++    }
++
++    boolean isSpectator(final int index) {
++        return (this.details(index) & SPECTATOR) != 0;
++    }
++
++    boolean isVisibleByDefault(final int index) {
++        return (this.details(index) & VISIBLE_BY_DEFAULT) != 0;
++    }
++
++    boolean isFirstTick(final int index) {
++        return (this.details(index) & FIRST_TICK) != 0;
++    }
++
++    /**
++     * Whether the transmitter decides about its connections like {@link LivingEntity#makeWaypointConnectionWith}.
++     */
++    boolean makesDefaultConnections(final int index) {
++        return (this.details(index) & DEFAULT_CONNECTIONS) != 0;
++    }
++
++    double range(final int index) {
++        this.details(index);
++        return this.range[index];
++    }
++
++    /**
++     * Another value than before means that the players tracking the transmitter may have changed, {@link TrackingPlayerSet#version()}.
++     */
++    long trackingVersion(final int index) {
++        this.details(index);
++        return this.trackingVersion[index];
++    }
++
++    /**
++     * The icon and the packet of a connection to the block of the transmitter made in this tick are the same for every receiver.
++     */
++    Waypoint.Icon icon(final int index) {
++        Waypoint.Icon icon = this.icons[index];
++        if (icon == null) {
++            this.icons[index] = icon = this.sources[index].canvas$createLocatorBarIcon();
++        }
++        return icon;
++    }
++
++    ClientboundTrackedWaypointPacket connectPacket(final int index) {
++        ClientboundTrackedWaypointPacket packet = this.packets[index];
++        if (packet == null) {
++            this.packets[index] = packet = ClientboundTrackedWaypointPacket.addWaypointPosition(this.sources[index].getUUID(), this.icon(index), this.blocks[index]);
++        }
++        return packet;
++    }
++}
+diff --git a/io/papermc/paper/entity/activation/ActivationRange.java b/io/papermc/paper/entity/activation/ActivationRange.java
+index 441f1dd79c81e94b40b76dd418101cd0e4a6f74c..b138958785226008dfee57bf46812c75fa8328dd 100644
+--- a/io/papermc/paper/entity/activation/ActivationRange.java
++++ b/io/papermc/paper/entity/activation/ActivationRange.java
+@@ -147,35 +147,54 @@ public final class ActivationRange {
+         maxRange = Math.max(maxRange, villagerActivationRange);
+         maxRange = Math.min((world.spigotConfig.simulationDistance << 4) - 8, maxRange);
+ 
++        // Canvas start - look at the entities around a crowd once
++        // Players in the same chunk are close enough together to share one lookup of the entities around them. After that every entity
++        // needs only one of these players to be in range.
++        final int[] ranges = new int[ActivationType.values().length];
++        ranges[ActivationType.MISC.ordinal()] = miscActivationRange;
++        ranges[ActivationType.RAIDER.ordinal()] = raiderActivationRange;
++        ranges[ActivationType.ANIMAL.ordinal()] = animalActivationRange;
++        ranges[ActivationType.MONSTER.ordinal()] = monsterActivationRange;
++        ranges[ActivationType.WATER.ordinal()] = waterActivationRange;
++        ranges[ActivationType.FLYING_MONSTER.ordinal()] = flyingActivationRange;
++        ranges[ActivationType.VILLAGER.ordinal()] = villagerActivationRange;
++
++        final it.unimi.dsi.fastutil.longs.Long2ReferenceLinkedOpenHashMap<List<AABB>> playersByChunk = new it.unimi.dsi.fastutil.longs.Long2ReferenceLinkedOpenHashMap<>();
+         for (final Player player : world.getLocalPlayers()) { // Folia - region threading
+             player.activatedTick = currentTick; // Folia & Canvas - region threading
+             if (world.spigotConfig.ignoreSpectatorActivation && player.isSpectator()) {
+                 continue;
+             }
++            final long chunk = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(player.chunkPosition());
++            List<AABB> boxes = playersByChunk.get(chunk);
++            if (boxes == null) {
++                playersByChunk.put(chunk, boxes = new java.util.ArrayList<>());
++            }
++            boxes.add(player.getBoundingBox());
++        }
++        if (playersByChunk.isEmpty()) {
++            return;
++        }
+ 
+-            final int worldHeight = world.getHeight();
+-            // Folia start - region threading
+-            final AABB maxBB = player.getBoundingBox().inflate(maxRange, worldHeight, maxRange);
+-            final AABB[] bbByType = new AABB[ActivationType.values().length];
+-            bbByType[ActivationType.MISC.ordinal()] = player.getBoundingBox().inflate(miscActivationRange, worldHeight, miscActivationRange);
+-            bbByType[ActivationType.RAIDER.ordinal()] = player.getBoundingBox().inflate(raiderActivationRange, worldHeight, raiderActivationRange);
+-            bbByType[ActivationType.ANIMAL.ordinal()] = player.getBoundingBox().inflate(animalActivationRange, worldHeight, animalActivationRange);
+-            bbByType[ActivationType.MONSTER.ordinal()] = player.getBoundingBox().inflate(monsterActivationRange, worldHeight, monsterActivationRange);
+-            bbByType[ActivationType.WATER.ordinal()] = player.getBoundingBox().inflate(waterActivationRange, worldHeight, waterActivationRange);
+-            bbByType[ActivationType.FLYING_MONSTER.ordinal()] = player.getBoundingBox().inflate(flyingActivationRange, worldHeight, flyingActivationRange);
+-            bbByType[ActivationType.VILLAGER.ordinal()] = player.getBoundingBox().inflate(villagerActivationRange, worldHeight, villagerActivationRange);
+-            // Folia end - region threading
++        final int worldHeight = world.getHeight();
++        final boolean tickMarkers = world.paperConfig().entities.markers.tick;
++        final Set<Entity> expected = VERIFY ? verifyBefore((net.minecraft.server.level.ServerLevel) world, playersByChunk.values(), ranges, maxRange, tickMarkers, currentTick) : null;
++        final java.util.ArrayList<Entity> entities = new java.util.ArrayList<>(); // Folia - region threading - bypass getEntities thread check, we perform a check on the entities later
++        for (final List<AABB> players : playersByChunk.values()) {
++            AABB all = players.get(0);
++            for (int i = 1, len = players.size(); i < len; ++i) {
++                all = all.minmax(players.get(i));
++            }
+ 
+-            final java.util.List<Entity> entities = new java.util.ArrayList<>();  // Folia - region threading - bypass getEntities thread check, we perform a check on the entities later
+-            ((net.minecraft.server.level.ServerLevel)world).moonrise$getEntityLookup().getEntities((Entity)null, maxBB, entities, null); // Folia - region threading - bypass getEntities thread check, we perform a check on the entities later
+-            final boolean tickMarkers = world.paperConfig().entities.markers.tick;
+-            for (final Entity entity : entities) {
+-                // Canvas start - skip entities another player has already activated
++            entities.clear();
++            ((net.minecraft.server.level.ServerLevel)world).moonrise$getEntityLookup().getEntities((Entity)null, all.inflate(maxRange, worldHeight, maxRange), entities, null); // Folia - region threading - bypass getEntities thread check, we perform a check on the entities later
++            for (int i = 0, len = entities.size(); i < len; ++i) {
++                final Entity entity = entities.get(i);
++                // skip entities another player has already activated
+                 // for entities of other regions this may be a stale value, but these are skipped either way
+                 if (currentTick <= entity.activatedTick) {
+                     continue;
+                 }
+-                // Canvas end - skip entities another player has already activated
+                 // Folia start - region threading
+                 if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(entity)) {
+                     continue;
+@@ -185,27 +204,90 @@ public final class ActivationRange {
+                     continue;
+                 }
+ 
+-                ActivationRange.activateEntity(entity, bbByType, currentTick); // Folia & Canvas - region threading
++                // an entity which is always active only has to be found
++                final int range = entity.defaultActivationState ? maxRange : Math.min(maxRange, ranges[entity.activationType.ordinal()]);
++                final AABB box = entity.getBoundingBox();
++                if (!isInRange(all, box, range, worldHeight)) {
++                    continue;
++                }
++                for (int k = 0, players0 = players.size(); k < players0; ++k) {
++                    final AABB player = players.get(k);
++                    if (isInRange(player, box, range, worldHeight) && isLookedUp(player, entity, maxRange, worldHeight)) {
++                        entity.activatedTick = currentTick; // Folia & Canvas - region threading
++                        break;
++                    }
++                }
+             }
+         }
++        if (VERIFY) {
++            verifyAfter((net.minecraft.server.level.ServerLevel) world, expected, currentTick);
++        }
++    }
++
++    // same as player.inflate(range, height, range).intersects(entity)
++    private static boolean isInRange(final AABB player, final AABB entity, final int range, final int height) {
++        return player.minX - range < entity.maxX && player.maxX + range > entity.minX
++            && player.minZ - range < entity.maxZ && player.maxZ + range > entity.minZ
++            && player.minY - height < entity.maxY && player.maxY + height > entity.minY;
+     }
+ 
+     /**
+-     * Tries to activate an entity.
+-     *
+-     * @param entity
++     * Whether a lookup of the entities around the player alone finds the entity, given that the bounding boxes intersect. A lookup only
++     * covers the sections around the box, which leaves out entities that extend far out of the section they are in.
+      */
+-    private static void activateEntity(final Entity entity, final AABB[] bbByType, final long currentTick) { // Folia & Canvas - region threading
+-        if (currentTick > entity.activatedTick) { // Folia & Canvas - region threading
+-            if (entity.defaultActivationState) {
+-                entity.activatedTick = currentTick; // Folia & Canvas - region threading
+-                return;
++    private static boolean isLookedUp(final AABB player, final Entity entity, final int range, final int height) {
++        if (entity instanceof EnderDragonPart) {
++            return true; // is not in a section on its own
++        }
++        final Level world = entity.level();
++        final int sectionX = entity.moonrise$getSectionX();
++        final int sectionY = entity.moonrise$getSectionY();
++        final int sectionZ = entity.moonrise$getSectionZ();
++        final int minSection = ca.spottedleaf.moonrise.common.util.WorldUtil.getMinSection(world);
++        final int maxSection = ca.spottedleaf.moonrise.common.util.WorldUtil.getMaxSection(world);
++        return sectionX >= (net.minecraft.util.Mth.floor(player.minX - range) - 2) >> 4
++            && sectionX <= (net.minecraft.util.Mth.floor(player.maxX + range) + 2) >> 4
++            && sectionZ >= (net.minecraft.util.Mth.floor(player.minZ - range) - 2) >> 4
++            && sectionZ <= (net.minecraft.util.Mth.floor(player.maxZ + range) + 2) >> 4
++            && sectionY >= net.minecraft.util.Mth.clamp(net.minecraft.util.Mth.floor(player.minY - height - 4.0) >> 4, minSection, maxSection)
++            && sectionY <= net.minecraft.util.Mth.clamp(net.minecraft.util.Mth.floor(player.maxY + height) >> 4, minSection, maxSection);
++    }
++
++    private static final boolean VERIFY = Boolean.getBoolean("canvas.verify.activation");
++
++    // the entities every player would activate on its own
++    private static Set<Entity> verifyBefore(final net.minecraft.server.level.ServerLevel world, final java.util.Collection<List<AABB>> players, final int[] ranges, final int maxRange, final boolean tickMarkers, final long currentTick) {
++        final Set<Entity> ret = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>();
++        final int worldHeight = world.getHeight();
++        for (final Entity entity : world.getCurrentWorldData().getLocalEntities()) {
++            if (currentTick <= entity.activatedTick) ret.add(entity);
++        }
++        for (final List<AABB> list : players) {
++            for (final AABB player : list) {
++                final List<Entity> entities = new java.util.ArrayList<>();
++                world.moonrise$getEntityLookup().getEntities((Entity)null, player.inflate(maxRange, worldHeight, maxRange), entities, null);
++                for (final Entity entity : entities) {
++                    if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(entity) || (!tickMarkers && entity instanceof Marker)) {
++                        continue;
++                    }
++                    final int range = ranges[entity.activationType.ordinal()];
++                    if (entity.defaultActivationState || player.inflate(range, worldHeight, range).intersects(entity.getBoundingBox())) {
++                        ret.add(entity);
++                    }
++                }
+             }
+-            if (bbByType[entity.activationType.ordinal()].intersects(entity.getBoundingBox())) { // Folia - region threading
+-                entity.activatedTick = currentTick; // Folia & Canvas - region threading
++        }
++        return ret;
++    }
++
++    private static void verifyAfter(final net.minecraft.server.level.ServerLevel world, final Set<Entity> expected, final long currentTick) {
++        for (final Entity entity : world.getCurrentWorldData().getLocalEntities()) {
++            if (currentTick <= entity.activatedTick != expected.contains(entity)) {
++                com.mojang.logging.LogUtils.getClassLogger().error("VERIFY activation: {} active {}", entity, currentTick <= entity.activatedTick);
+             }
+         }
+     }
++    // Canvas end - look at the entities around a crowd once
+ 
+     /**
+      * If an entity is not in range, do some more checks to see if we should
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index da4eca0ab845cc3bf2a8a487c188380a2f9832e3..394edd7233e6cd6d1c78ac621fcc23d81b3048c7 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1097,6 +1097,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         // Folia & Canvas start - region threading
+         final io.papermc.paper.threadedregions.RegionizedWorldData worldData = this.level.getCurrentWorldData();
+         final ca.spottedleaf.moonrise.common.misc.NearbyPlayers nearbyPlayers = worldData.getNearbyPlayers();
++        nearbyPlayers.canvas$getViewers().sample(this.level.paperConfig().entities.trackingRangeY.enabled); // Canvas - only evaluate the visibility of entities when it may have changed
+         worldData.iteratingTrackerEntities = true;
+         // Folia & Canvas end - region threading
+         try {
+@@ -1258,6 +1259,12 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                 return;
+             }
+ 
++            // Canvas start - only evaluate the visibility of entities when it may have changed
++            if (this.getClass() == ChunkMap.TrackedEntity.class && this.canvas$isVisibilityUnchanged(chunk, players)) {
++                return;
++            }
++            // Canvas end - only evaluate the visibility of entities when it may have changed
++
+             final long lastChunkUpdate = this.lastChunkUpdate;
+             final long currChunkUpdate = chunk.canvas$getViewRemovals(); // Canvas - only purge viewers when one left the view distance map
+             final ca.spottedleaf.moonrise.common.misc.NearbyPlayers.TrackedChunk lastTrackedChunk = this.lastTrackedChunk;
+@@ -1268,7 +1275,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+ 
+             // Canvas start - only run the full update for players whose visibility changed
+             if (this.getClass() == ChunkMap.TrackedEntity.class && this.seenBy instanceof io.canvasmc.canvas.util.TrackingPlayerSet seenBy) {
+-                this.canvas$updateChangedPlayers(playersRaw, players.size(), seenBy);
++                this.canvas$updateChangedPlayers(chunk, playersRaw, players.size(), seenBy); // Canvas - only evaluate the visibility of entities when it may have changed
+             } else {
+             // plugins may replace the tracker of an entity and expect updatePlayer to be called every tick
+             for (int i = 0, len = players.size(); i < len; ++i) {
+@@ -1318,10 +1325,20 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+          * <p>
+          * Diff on change: {@link #updatePlayer(ServerPlayer)}
+          */
+-        private void canvas$updateChangedPlayers(final ServerPlayer[] players, final int len, final io.canvasmc.canvas.util.TrackingPlayerSet seenBy) {
++        private void canvas$updateChangedPlayers(final ca.spottedleaf.moonrise.common.misc.NearbyPlayers.TrackedChunk trackedChunk, final ServerPlayer[] players, final int len, final io.canvasmc.canvas.util.TrackingPlayerSet seenBy) {
+             final Entity entity = this.entity;
+-            final ServerLevel level = ChunkMap.this.level;
+-            final ca.spottedleaf.moonrise.common.PlatformHooks platformHooks = ca.spottedleaf.moonrise.common.PlatformHooks.get();
++
++            // Canvas start - only evaluate the visibility of entities when it may have changed
++            final io.canvasmc.canvas.threadedregions.world.tracking.RegionViewers viewers = trackedChunk.canvas$getViewers();
++            io.canvasmc.canvas.threadedregions.world.tracking.TrackedVisibility remember = null;
++            if (viewers.isStale() || !io.canvasmc.canvas.threadedregions.world.tracking.TrackedVisibility.isKnown(entity)) {
++                if (this.canvas$visibility != null) this.canvas$visibility.invalidate();
++            } else {
++                remember = this.canvas$visibility;
++                if (remember == null) this.canvas$visibility = remember = new io.canvasmc.canvas.threadedregions.world.tracking.TrackedVisibility();
++                remember.begin();
++            }
++            // Canvas end - only evaluate the visibility of entities when it may have changed
+ 
+             int expected = 0; // players usually are in the same order in both lists
+ 
+@@ -1333,9 +1350,13 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                 final int chunkX = entity.chunkPosition().x();
+                 final int chunkZ = entity.chunkPosition().z();
+                 final org.bukkit.entity.Entity bukkitEntity = entity.getBukkitEntity();
+-                final boolean canBeSeen = !(entity instanceof ServerPlayer thisEntity)
+-                    || (!level.canvasConfig().visuals.dontTrackPlayersInEntityTracking && !thisEntity.broadcastedDeath);
+-                final double rangeY = level.paperConfig().entities.trackingRangeY.enabled ? level.paperConfig().entities.trackingRangeY.get(entity, -1) : -1;
++                final boolean canBeSeen = this.canvas$canBeSeen();
++                final double rangeY = this.canvas$getRangeY();
++                // Canvas start - only evaluate the visibility of entities when it may have changed
++                final long chunkVersion = trackedChunk.canvas$getVisibilityVersion();
++                final java.util.UUID uuid = entity.getUUID();
++                final int flags = remember == null ? 0 : io.canvasmc.canvas.threadedregions.world.tracking.TrackedVisibility.flags(entity, canBeSeen);
++                // Canvas end - only evaluate the visibility of entities when it may have changed
+ 
+                 while (i < len) {
+                     final ServerPlayer player = players[i++];
+@@ -1343,31 +1364,205 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                         continue;
+                     }
+ 
+-                    boolean visible = false;
+-                    if (canBeSeen) {
+-                        final double dx = player.getX() - entityX;
+-                        final double dz = player.getZ() - entityZ;
+-                        final double visibleRange = Math.min(range, platformHooks.getSendViewDistance(player) * 16);
+-                        if (dx * dx + dz * dz <= visibleRange * visibleRange) {
+-                            final double dy = player.getY() - entityY;
+-                            visible = (rangeY == -1 || dy * dy <= rangeY * rangeY)
+-                                && entity.broadcastToPlayer(player)
+-                                && canvas$isChunkSent(player, chunkX, chunkZ)
+-                                && player.getBukkitEntity().canSeeChunkMapUpdatePlayer(bukkitEntity);
+-                        }
+-                    }
++                    // Canvas start - only evaluate the visibility of entities when it may have changed
++                    final double slack = canBeSeen ? canvas$getSlack(player, entityX, entityY, entityZ, range, rangeY) : Double.NEGATIVE_INFINITY;
++                    final boolean visible = slack >= 0.0 && canvas$isVisibleInRange(entity, bukkitEntity, player, chunkX, chunkZ);
++                    // Canvas end - only evaluate the visibility of entities when it may have changed
+ 
+                     final int index = seenBy.indexOf(player.connection, expected);
+                     if (index >= 0) {
+                         expected = index + 1;
+                     }
+                     if (visible != (index >= 0)) {
++                        // Canvas start - only evaluate the visibility of entities when it may have changed
++                        final long seenVersion = seenBy.version();
+                         this.updatePlayer(player);
++                        // The evaluations before this one only stay valid if that did nothing but add or remove the player. Events can do more.
++                        if (remember != null) {
++                            if (seenBy.version() == seenVersion + 1L && seenBy.contains(player.connection) == visible
++                                && !viewers.isStale() && player.canvas$viewerState.isCurrent(viewers)
++                                && entity.getX() == entityX && entity.getY() == entityY && entity.getZ() == entityZ
++                                && trackedChunk.canvas$getVisibilityVersion() == chunkVersion && entity.getUUID() == uuid
++                                && this.getEffectiveRange() == range && this.canvas$getRangeY() == rangeY
++                                && io.canvasmc.canvas.threadedregions.world.tracking.TrackedVisibility.flags(entity, this.canvas$canBeSeen()) == flags) {
++                                remember.add(player, visible, Math.abs(slack));
++                            } else {
++                                remember = null;
++                            }
++                        }
++                        // Canvas end - only evaluate the visibility of entities when it may have changed
+                         break; // read the entity state again
+                     }
++                    // Canvas start - only evaluate the visibility of entities when it may have changed
++                    if (remember != null) {
++                        if (player.canvas$viewerState.isCurrent(viewers)) {
++                            remember.add(player, visible, Math.abs(slack));
++                        } else {
++                            remember = null;
++                        }
++                    }
++                    // Canvas end - only evaluate the visibility of entities when it may have changed
++                }
++
++                // Canvas start - only evaluate the visibility of entities when it may have changed
++                if (remember != null && i >= len) {
++                    remember.finish(viewers, trackedChunk, chunkVersion, seenBy.version(), uuid, flags, range, rangeY, entityX, entityY, entityZ);
++                    return;
+                 }
++                // Canvas end - only evaluate the visibility of entities when it may have changed
++            }
++            if (this.canvas$visibility != null) this.canvas$visibility.invalidate(); // Canvas - only evaluate the visibility of entities when it may have changed
++        }
++
++        // Canvas start - only evaluate the visibility of entities when it may have changed
++        private io.canvasmc.canvas.threadedregions.world.tracking.TrackedVisibility canvas$visibility;
++
++        private boolean canvas$canBeSeen() {
++            return !(this.entity instanceof ServerPlayer thisEntity)
++                || (!ChunkMap.this.level.canvasConfig().visuals.dontTrackPlayersInEntityTracking && !thisEntity.broadcastedDeath);
++        }
++
++        private double canvas$getRangeY() {
++            final var trackingRangeY = ChunkMap.this.level.paperConfig().entities.trackingRangeY;
++            return trackingRangeY.enabled ? trackingRangeY.get(this.entity, -1) : -1;
++        }
++
++        /**
++         * @return not negative if the player is in range, and then the distance both have to move until it no longer is. Negative
++         * if the player is not in range, and then the negated distance both have to move until it is.
++         */
++        private static double canvas$getSlack(final ServerPlayer player, final double entityX, final double entityY, final double entityZ, final int range, final double rangeY) {
++            final double dx = player.getX() - entityX;
++            final double dz = player.getZ() - entityZ;
++            final double visibleRange = Math.min(range, ca.spottedleaf.moonrise.common.PlatformHooks.get().getSendViewDistance(player) * 16);
++            final double distanceSquared = dx * dx + dz * dz;
++            final double slack = Math.abs(visibleRange) - Math.sqrt(distanceSquared);
++            // the exact comparison is the one of updatePlayer, without the square root
++            final boolean inRange = distanceSquared <= visibleRange * visibleRange;
++            if (rangeY == -1) {
++                return inRange ? Math.max(0.0, slack) : Math.min(-Double.MIN_VALUE, slack);
++            }
++            final double dy = player.getY() - entityY;
++            final double slackY = Math.min(slack, Math.abs(rangeY) - Math.abs(dy));
++            return inRange && dy * dy <= rangeY * rangeY ? Math.max(0.0, slackY) : Math.min(-Double.MIN_VALUE, slackY);
++        }
++
++        private static boolean canvas$isVisibleInRange(final Entity entity, final org.bukkit.entity.Entity bukkitEntity, final ServerPlayer player, final int chunkX, final int chunkZ) {
++            return entity.broadcastToPlayer(player)
++                && canvas$isChunkSent(player, chunkX, chunkZ)
++                && player.getBukkitEntity().canSeeChunkMapUpdatePlayer(bukkitEntity);
++        }
++
++        /**
++         * Whether evaluating all players would not change anything. Movements are compared with how far the entity and the players can
++         * move until the next pair may change, everything else that decides about the visibility either has a version (the players near
++         * the chunk, the players which were sent the chunk, the players seeing the entity), is compared (the state of the entity)
++         * or puts the player on the list of changed players.
++         */
++        private boolean canvas$isVisibilityUnchanged(final ca.spottedleaf.moonrise.common.misc.NearbyPlayers.TrackedChunk chunk, final ca.spottedleaf.moonrise.common.list.ReferenceList<ServerPlayer> players) {
++            final io.canvasmc.canvas.threadedregions.world.tracking.TrackedVisibility visibility = this.canvas$visibility;
++            if (visibility == null || !(this.seenBy instanceof io.canvasmc.canvas.util.TrackingPlayerSet seenBy)) {
++                return false;
++            }
++            final io.canvasmc.canvas.threadedregions.world.tracking.RegionViewers viewers = chunk.canvas$getViewers();
++            if (viewers.isStale()) {
++                viewers.sample(ChunkMap.this.level.paperConfig().entities.trackingRangeY.enabled);
++            }
++
++            final Entity entity = this.entity;
++            final double x = entity.getX();
++            final double y = entity.getY();
++            final double z = entity.getZ();
++            final int range = this.getEffectiveRange();
++            final double rangeY = this.canvas$getRangeY();
++            final boolean canBeSeen = this.canvas$canBeSeen();
++            if (!visibility.isWithinLimit(viewers, x, y, z)
++                || !visibility.isValid(viewers, chunk, seenBy.version(), entity.getUUID(),
++                    io.canvasmc.canvas.threadedregions.world.tracking.TrackedVisibility.flags(entity, canBeSeen), range, rangeY)) {
++                return false;
++            }
++            final long chunkVersion = chunk.canvas$getVisibilityVersion();
++            final int chunkChanges = (int) Math.min(chunkVersion - visibility.getChunkVersion(), Integer.MAX_VALUE);
++            if (chunkChanges > ca.spottedleaf.moonrise.common.misc.NearbyPlayers.TrackedChunk.CANVAS$REMEMBERED_CHANGES) {
++                return false;
++            }
++            for (int i = 1; i <= chunkChanges; ++i) {
++                final ServerPlayer player = chunk.canvas$getVisibilityChange(chunkVersion - i).getPlayer(viewers);
++                if (player == null) {
++                    return false; // left the region
++                }
++                if (player == entity) {
++                    continue;
++                }
++                boolean visible = false;
++                if (canBeSeen && players.contains(player)) {
++                    final double slack = canvas$getSlack(player, x, y, z, range, rangeY);
++                    visible = slack >= 0.0 && canvas$isVisibleInRange(entity, entity.getBukkitEntity(), player, entity.chunkPosition().x(), entity.chunkPosition().z());
++                    visibility.lower(viewers, Math.abs(slack), x, y, z);
++                }
++                if (visible != seenBy.contains(player.connection)) {
++                    return false;
++                }
++            }
++
++            if (canBeSeen) {
++                final org.bukkit.entity.Entity bukkitEntity = entity.getBukkitEntity();
++                final int chunkX = entity.chunkPosition().x();
++                final int chunkZ = entity.chunkPosition().z();
++                for (int i = 0, len = visibility.getCloseCount(); i < len; ++i) {
++                    final ServerPlayer player = visibility.getClose(i);
++                    final boolean visible = canvas$getSlack(player, x, y, z, range, rangeY) >= 0.0 && canvas$isVisibleInRange(entity, bukkitEntity, player, chunkX, chunkZ);
++                    if (visible != visibility.isCloseSeen(i)) {
++                        return false;
++                    }
++                }
++                for (int i = 0, len = viewers.getChangedCount(); i < len; ++i) {
++                    final ServerPlayer player = viewers.getChanged(i);
++                    if (player == entity) {
++                        continue;
++                    }
++                    final double slack = canvas$getSlack(player, x, y, z, range, rangeY);
++                    final boolean visible = slack >= 0.0 && canvas$isVisibleInRange(entity, bukkitEntity, player, chunkX, chunkZ);
++                    if (visible != seenBy.contains(player.connection)) {
++                        return false;
++                    }
++                    visibility.lower(viewers, Math.abs(slack), x, y, z);
++                }
++            }
++            visibility.checked(viewers, chunkVersion);
++            this.lastChunkUpdate = chunk.canvas$getViewRemovals(); // players which left the list were looked at above
++
++            if (io.canvasmc.canvas.threadedregions.world.tracking.RegionViewers.VERIFY) {
++                this.canvas$verifyUnchanged(chunk, players);
++            }
++            return true;
++        }
++
++        private void canvas$verifyUnchanged(final ca.spottedleaf.moonrise.common.misc.NearbyPlayers.TrackedChunk chunk, final ca.spottedleaf.moonrise.common.list.ReferenceList<ServerPlayer> players) {
++            final Entity entity = this.entity;
++            for (final ServerPlayer player : players) {
++                if (player == entity) {
++                    continue;
++                }
++                final boolean visible = this.canvas$canBeSeen()
++                    && canvas$getSlack(player, entity.getX(), entity.getY(), entity.getZ(), this.getEffectiveRange(), this.canvas$getRangeY()) >= 0.0
++                    && entity.broadcastToPlayer(player)
++                    && ChunkMap.this.isChunkTracked(player, entity.chunkPosition().x(), entity.chunkPosition().z())
++                    && player.getBukkitEntity().canSeeChunkMapUpdatePlayer(entity.getBukkitEntity());
++                if (visible != this.seenBy.contains(player.connection)) {
++                    LOGGER.error("VERIFY tracker: {} seen by {}: visible {}", entity, player, visible);
++                }
++            }
++            for (final ServerPlayerConnection connection : this.seenBy) {
++                if (!players.contains(connection.getPlayer())) {
++                    LOGGER.error("VERIFY tracker: {} still seen by {}", entity, connection.getPlayer());
++                }
++            }
++            if (this.lastTrackedChunk != chunk || this.lastChunkUpdate != chunk.canvas$getViewRemovals()) {
++                LOGGER.error("VERIFY tracker: {} was not purged", entity);
+             }
+         }
++        // Canvas end - only evaluate the visibility of entities when it may have changed
+ 
+         // isChunkTracked for players of the current region
+         private static boolean canvas$isChunkSent(final ServerPlayer player, final int chunkX, final int chunkZ) {
+@@ -1402,6 +1597,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         public final void moonrise$clearPlayers() {
+             this.lastChunkUpdate = -1;
+             this.lastTrackedChunk = null;
++            if (this.canvas$visibility != null) this.canvas$visibility.invalidate(); // Canvas - only evaluate the visibility of entities when it may have changed
+             if (this.seenBy.isEmpty()) {
+                 return;
+             }
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index 06ce188ee619ad9a0e76bab67d5564af660a9a30..bc728a379b2df029e5b995f1960ffcb6c60511af 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -285,6 +285,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     public final it.unimi.dsi.fastutil.objects.Object2ObjectMap<net.minecraft.world.waypoints.WaypointTransmitter, net.minecraft.world.waypoints.WaypointTransmitter.Connection>
+         canvas$activeWaypoints = it.unimi.dsi.fastutil.objects.Object2ObjectMaps.emptyMap();
+     public final io.canvasmc.canvas.threadedregions.world.waypoints.PlayerWaypoints canvas$waypoints = new io.canvasmc.canvas.threadedregions.world.waypoints.PlayerWaypoints(this);
++    public final io.canvasmc.canvas.threadedregions.world.tracking.RegionViewers.ViewerState canvas$viewerState = new io.canvasmc.canvas.threadedregions.world.tracking.RegionViewers.ViewerState(); // Canvas - only evaluate the visibility of entities when it may have changed
+     public volatile double waypointReceiveRangeCached = Attributes.WAYPOINT_RECEIVE_RANGE.value().getDefaultValue();
+ 
+     public void updateWaypointCache() {
+diff --git a/net/minecraft/server/level/ServerPlayerGameMode.java b/net/minecraft/server/level/ServerPlayerGameMode.java
+index fe3d71d6b26676463623c3e1f001914afc6c173a..d292e588607dc1cf3fff10c29a24e23003037c8e 100644
+--- a/net/minecraft/server/level/ServerPlayerGameMode.java
++++ b/net/minecraft/server/level/ServerPlayerGameMode.java
+@@ -108,6 +108,7 @@ public class ServerPlayerGameMode {
+         // Canvas start - look at waypoints once per tick
+         boolean spectatorChanged = this.gameModeForPlayer != gameModeForPlayer && (this.gameModeForPlayer == GameType.SPECTATOR || gameModeForPlayer == GameType.SPECTATOR);
+         this.gameModeForPlayer = gameModeForPlayer;
++        if (spectatorChanged) this.player.canvas$viewerState.markMoved(); // Canvas - only evaluate the visibility of entities when it may have changed
+         if (spectatorChanged && this.level != null) {
+             this.level.getWaypointManager().updatePlayer(this.player);
+             this.level.getWaypointManager().remakeConnections(this.player);
+diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
+index efca04fc75be38f275743009fa64bef1fae0c590..b52ca4a3f7853fb403fa01d1c0d7c8091936e709 100644
+--- a/net/minecraft/server/players/PlayerList.java
++++ b/net/minecraft/server/players/PlayerList.java
+@@ -1160,9 +1160,14 @@ public abstract class PlayerList {
+                 if (xd * xd + yd * yd + zd * zd < range * range) {
+                     // Canvas start - from above
+                     // CraftBukkit start - Test if player receiving packet can see the source of the packet
+-                    if (except != null && !player.getBukkitEntity().canSee(except.getBukkitEntity())) {
+-                        continue;
++                    // Canvas start - nobody is hidden from most players, do not look for the entity then
++                    if (except != null) {
++                        final org.bukkit.craftbukkit.entity.CraftPlayer bukkitPlayer = player.getBukkitEntity();
++                        if (!(except.visibleByDefault && bukkitPlayer.canvas$hidesNothing()) && !bukkitPlayer.canSee(except.getBukkitEntity())) {
++                            continue;
++                        }
+                     }
++                    // Canvas end - nobody is hidden from most players, do not look for the entity then
+                     // CraftBukkit end
+                     // Canvas end - from above
+                     player.connection.send(packet);
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index c0269498bce367f7e1e2eb44484a6a9efb730a03..58aaaea1ef94166d3fb61609e86b03e4874b4930 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -6886,6 +6886,7 @@ public abstract class Entity
+         if (posChanged) {
+         // Folia end - region threading
+             this.position = new Vec3(x, y, z);
++            if (this instanceof ServerPlayer player && player.canvas$viewerState != null) player.canvas$viewerState.markMoved(); // Canvas - only evaluate the visibility of entities when it may have changed
+             int fx = Mth.floor(x);
+             int fy = Mth.floor(y);
+             int fz = Mth.floor(z);
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index ef6bb1fae14f69766a0715d5794d1208003b4462..33f60c4e151a7037ff84662bbd838bdc7561fe4f 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -5090,7 +5090,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     }
+ 
+     @Override
+-    public Optional<WaypointTransmitter.Connection> makeWaypointConnectionWith(final ServerPlayer player) {
++    public Optional<WaypointTransmitter.Connection> makeWaypointConnectionWith(final ServerPlayer player) { // Canvas - diff on change: PlayerWaypoints#evaluateKnown
+         if (this.firstTick || player == this) {
+             return Optional.empty();
+         } else if (WaypointTransmitter.doesSourceIgnoreReceiver(this, player)) {
+@@ -5107,6 +5107,13 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         }
+     }
+ 
++    // Canvas start - look at waypoints once per tick
++    /** The icon of a new connection, see {@link #makeWaypointConnectionWith(ServerPlayer)}. */
++    public final Waypoint.Icon canvas$createLocatorBarIcon() {
++        return this.locatorBarIcon.cloneAndAssignStyle(this);
++    }
++    // Canvas end - look at waypoints once per tick
++
+     @Override
+     public Waypoint.Icon waypointIcon() {
+         return this.locatorBarIcon;
+diff --git a/net/minecraft/world/waypoints/WaypointTransmitter.java b/net/minecraft/world/waypoints/WaypointTransmitter.java
+index 58a9f5e13ba05aa993e0f63d48050f214354e81a..53c11bf1e817916dd98e118dd73c548496a79d0c 100644
+--- a/net/minecraft/world/waypoints/WaypointTransmitter.java
++++ b/net/minecraft/world/waypoints/WaypointTransmitter.java
+@@ -19,7 +19,7 @@ public interface WaypointTransmitter extends Waypoint {
+ 
+     Waypoint.Icon waypointIcon();
+ 
+-    static boolean doesSourceIgnoreReceiver(final LivingEntity source, final ServerPlayer receiver) {
++    static boolean doesSourceIgnoreReceiver(final LivingEntity source, final ServerPlayer receiver) { // Canvas - diff on change: PlayerWaypoints#evaluateKnown
+         // Canvas start - region threading
+         if (!receiver.getBukkitEntity().canSeeNMS(source)) return true; // Paper - ignore if entity is hidden from player
+         if (receiver.isSpectator()) {
+@@ -144,7 +144,7 @@ public interface WaypointTransmitter extends Waypoint {
+ 
+     class EntityBlockConnection implements WaypointTransmitter.BlockConnection {
+         private final LivingEntity source;
+-        private final Waypoint.Icon icon;
++        private Waypoint.Icon icon; // Canvas - look at waypoints once per tick - not final
+         private final ServerPlayer receiver;
+         private BlockPos lastPosition;
+ 
+@@ -194,22 +194,30 @@ public interface WaypointTransmitter extends Waypoint {
+             return distance == 0 || distance <= TRACKED_DISTANCE && this.canvas$isTracked();
+         }
+ 
+-        private @org.jspecify.annotations.Nullable BlockPos canvas$unsent;
++        public void canvas$send(final BlockPos position) {
++            this.receiver.connection.send(ClientboundTrackedWaypointPacket.updateWaypointPosition(this.source.getUUID(), this.icon, position));
++            this.lastPosition = position;
++        }
+ 
+         /**
+-         * Sends the exact position when the source is still where it was at the last call. A tracked entity can be missing on
+-         * the client (a plugin cancelled the tracking event or removed it by packet), then the last position sent is what is shown.
++         * @return whether {@link #connect()} would send the same
+          */
+-        public void canvas$settle(final BlockPos position) {
+-            if (position.equals(this.lastPosition)) {
+-                this.canvas$unsent = null;
+-            } else if (position.equals(this.canvas$unsent)) {
+-                this.receiver.connection.send(ClientboundTrackedWaypointPacket.updateWaypointPosition(this.source.getUUID(), this.icon, position));
+-                this.lastPosition = position;
+-                this.canvas$unsent = null;
+-            } else {
+-                this.canvas$unsent = position;
+-            }
++        public boolean canvas$connectsLike(final ClientboundTrackedWaypointPacket packet) {
++            final ClientboundTrackedWaypointPacket own = ClientboundTrackedWaypointPacket.addWaypointPosition(this.source.getUUID(), this.icon, this.lastPosition);
++            final io.netty.buffer.ByteBuf expected = io.netty.buffer.Unpooled.buffer();
++            own.waypoint().write(expected);
++            final io.netty.buffer.ByteBuf actual = io.netty.buffer.Unpooled.buffer();
++            packet.waypoint().write(actual);
++            return own.operation() == packet.operation() && expected.equals(actual);
++        }
++
++        /**
++         * Same as replacing this connection with a new one, which was connected with the packet.
++         */
++        public void canvas$reconnect(final Waypoint.Icon icon, final BlockPos position, final ClientboundTrackedWaypointPacket packet) {
++            this.icon = icon;
++            this.lastPosition = position;
++            this.receiver.connection.send(packet);
+         }
+ 
+         private boolean canvas$isTracked() {
