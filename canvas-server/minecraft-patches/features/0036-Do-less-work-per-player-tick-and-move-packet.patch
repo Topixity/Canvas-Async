@@ -1,0 +1,800 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:53:56 +0100
+Subject: [PATCH] Do less work per player tick and move packet
+
+- Skip the equipment passes of entities without equipment
+- Increment player statistics with one lookup
+- Check unchanged menus without visiting every slot object
+- Look for the supporting block only once per move packet
+- Do not move a player back and forth to send waypoint updates
+- Look up the biome once per criterion trigger
+- Read movement attributes only when they matter
+- Only compare the items of a menu which can have changed
+- Do not poll the empty queue of deferred effect updates
+- Ask menu slots with their own index for their item every time
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/advancements/predicates/LocationPredicate.java b/net/minecraft/advancements/predicates/LocationPredicate.java
+index 7e619958c539f28c79bc1466dcd634273b6e8742..8b430f856eced5bf54ed884ac75afe3963598651 100644
+--- a/net/minecraft/advancements/predicates/LocationPredicate.java
++++ b/net/minecraft/advancements/predicates/LocationPredicate.java
+@@ -42,6 +42,12 @@ public record LocationPredicate(
+     );
+ 
+     public boolean matches(final ServerLevel level, final double x, final double y, final double z) {
++        // Canvas start - look up the biome once per criterion trigger
++        return this.canvas$matches(level, x, y, z, null);
++    }
++
++    public boolean canvas$matches(final ServerLevel level, final double x, final double y, final double z, final net.minecraft.server.level.@org.jspecify.annotations.Nullable ServerPlayer player) {
++        // Canvas end - look up the biome once per criterion trigger
+         if (this.position.isPresent() && !this.position.get().matches(x, y, z)) {
+             return false;
+         }
+@@ -52,7 +58,7 @@ public record LocationPredicate(
+ 
+         BlockPos pos = BlockPos.containing(x, y, z);
+         boolean loaded = level.isLoaded(pos);
+-        return (!this.biomes.isPresent() || loaded && this.biomes.get().contains(level.getBiome(pos)))
++        return (!this.biomes.isPresent() || loaded && this.biomes.get().contains(player == null ? level.getBiome(pos) : player.canvas$getCriteriaBiome(level, pos))) // Canvas - look up the biome once per criterion trigger
+             && (!this.structures.isPresent() || loaded && level.structureManager().getStructureWithPieceAt(pos, this.structures.get()).isValid())
+             && (!this.smokey.isPresent() || loaded && this.smokey.get() == CampfireBlock.isSmokeyPos(level, pos))
+             && (!this.light.isPresent() || this.light.get().matches(level, pos))
+diff --git a/net/minecraft/advancements/predicates/entity/EntityLocationPredicate.java b/net/minecraft/advancements/predicates/entity/EntityLocationPredicate.java
+index 1718153a240f2b898dac3ec42abaa4e038ebca57..9c6bbcd1977de836ca09d645ff01c7f36bc0d065 100644
+--- a/net/minecraft/advancements/predicates/entity/EntityLocationPredicate.java
++++ b/net/minecraft/advancements/predicates/entity/EntityLocationPredicate.java
+@@ -12,6 +12,6 @@ public record EntityLocationPredicate(LocationPredicate predicate) implements En
+ 
+     @Override
+     public boolean matches(final Entity entity, final ServerLevel level, final @Nullable Vec3 position) {
+-        return this.predicate.matches(level, entity.getX(), entity.getY(), entity.getZ());
++        return this.predicate.canvas$matches(level, entity.getX(), entity.getY(), entity.getZ(), entity instanceof net.minecraft.server.level.ServerPlayer player ? player : null); // Canvas - look up the biome once per criterion trigger
+     }
+ }
+diff --git a/net/minecraft/advancements/triggers/SimpleCriterionTrigger.java b/net/minecraft/advancements/triggers/SimpleCriterionTrigger.java
+index 576fa5beee5aba2922bbd10db2d70d87657c7bdd..2e6d1d78e2db826f0ebaffed15e3b25708c5cf3f 100644
+--- a/net/minecraft/advancements/triggers/SimpleCriterionTrigger.java
++++ b/net/minecraft/advancements/triggers/SimpleCriterionTrigger.java
+@@ -52,6 +52,8 @@ public abstract class SimpleCriterionTrigger<T extends SimpleCriterionTrigger.Si
+             LootContext playerContext = null; // EntityPredicate.createContext(player, player); // Paper - Perf: lazily create LootContext for criterions
+             List<PlayerAdvancements.TriggerInstanceKey> matchedConditions = null;
+ 
++            player.canvas$beginTestingCriteria(); // Canvas - look up the biome once per criterion trigger
++            try { // Canvas - look up the biome once per criterion trigger
+             for (Entry<PlayerAdvancements.TriggerInstanceKey, T> entry : listeners) { // Canvas - only visit listeners that can match
+                 T value = entry.getValue();
+                 if (matcher.test(value)) {
+@@ -65,6 +67,7 @@ public abstract class SimpleCriterionTrigger<T extends SimpleCriterionTrigger.Si
+                     }
+                 }
+             }
++            } finally { player.canvas$endTestingCriteria(); } // Canvas - look up the biome once per criterion trigger
+ 
+             if (matchedConditions != null) {
+                 for (PlayerAdvancements.TriggerInstanceKey criterion : matchedConditions) {
+diff --git a/net/minecraft/core/NonNullList.java b/net/minecraft/core/NonNullList.java
+index 0393b698840eb99f9c14a49bf2d7b3b05f35cecf..2735f211bcc4c4eef587b735674fcd866c8dde94 100644
+--- a/net/minecraft/core/NonNullList.java
++++ b/net/minecraft/core/NonNullList.java
+@@ -10,6 +10,7 @@ import org.jspecify.annotations.Nullable;
+ public class NonNullList<E> extends AbstractList<E> {
+     private final List<E> list;
+     private final @Nullable E defaultValue;
++    public int canvas$changes; // Canvas - faster check of unchanged menus - advances with every write to this list
+ 
+     public static <E> NonNullList<E> create() {
+         return new NonNullList<>(new it.unimi.dsi.fastutil.objects.ObjectArrayList<>(), null); // Canvas - optimized collection
+@@ -44,17 +45,20 @@ public class NonNullList<E> extends AbstractList<E> {
+     @Override
+     public E set(final int index, final E element) {
+         Objects.requireNonNull(element);
++        this.canvas$changes++; // Canvas - faster check of unchanged menus
+         return this.list.set(index, element);
+     }
+ 
+     @Override
+     public void add(final int index, final E element) {
+         Objects.requireNonNull(element);
++        this.canvas$changes++; // Canvas - faster check of unchanged menus
+         this.list.add(index, element);
+     }
+ 
+     @Override
+     public E remove(final int index) {
++        this.canvas$changes++; // Canvas - faster check of unchanged menus
+         return this.list.remove(index);
+     }
+ 
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index bc728a379b2df029e5b995f1960ffcb6c60511af..1ae12771a6c762c695215c6ff972838b10fceb04 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -342,6 +342,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     private CompoundTag shoulderEntityLeft = new CompoundTag();
+     private CompoundTag shoulderEntityRight = new CompoundTag();
+     public final ContainerSynchronizer containerSynchronizer = new ContainerSynchronizer() {
++        private final io.canvasmc.canvas.world.inventory.CleanSlots.RemoteChanges canvas$remoteChanges = new io.canvasmc.canvas.world.inventory.CleanSlots.RemoteChanges(); // Canvas - faster check of unchanged menus
+         private final LoadingCache<TypedDataComponent<?>, Integer> cache = CacheBuilder.newBuilder()
+             .maximumSize(256L)
+             .build(
+@@ -408,7 +409,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+ 
+         @Override
+         public RemoteSlot createSlot() {
+-            return new RemoteSlot.Synchronized(this::hash); // Paper - Cache large components separately, so that small ones don't evict them
++            return new RemoteSlot.Synchronized(this::hash, this.canvas$remoteChanges); // Canvas - faster check of unchanged menus // Paper - Cache large components separately, so that small ones don't evict them
+         }
+     };
+     private final ContainerListener containerListener = new ContainerListener() {
+@@ -1055,6 +1056,39 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+         }
+     }
+ 
++    // Canvas start - look up the biome once per criterion trigger
++    private static final boolean canvas$VERIFY_CRITERIA_BIOME = Boolean.getBoolean("canvas.verify.criteriaBiome");
++    private boolean canvas$testingCriteria;
++    private net.minecraft.core.@Nullable Holder<net.minecraft.world.level.biome.Biome> canvas$criteriaBiome;
++    private @Nullable BlockPos canvas$criteriaBiomePos;
++
++    /**
++     * Between both calls only conditions are tested, nothing can change the position, the world or its biomes.
++     */
++    public void canvas$beginTestingCriteria() {
++        this.canvas$criteriaBiome = null;
++        this.canvas$testingCriteria = true;
++    }
++
++    public void canvas$endTestingCriteria() {
++        this.canvas$testingCriteria = false;
++    }
++
++    public net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome> canvas$getCriteriaBiome(final ServerLevel level, final BlockPos pos) {
++        if (!this.canvas$testingCriteria || level != this.level()) {
++            return level.getBiome(pos);
++        }
++        net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome> biome = this.canvas$criteriaBiome;
++        if (biome == null || !pos.equals(this.canvas$criteriaBiomePos)) {
++            this.canvas$criteriaBiome = biome = level.getBiome(pos);
++            this.canvas$criteriaBiomePos = pos;
++        } else if (canvas$VERIFY_CRITERIA_BIOME && biome != level.getBiome(pos)) {
++            LOGGER.error("VERIFY criteriaBiome: {} instead of {} at {}", biome, level.getBiome(pos), pos);
++        }
++        return biome;
++    }
++    // Canvas end - look up the biome once per criterion trigger
++
+     private void updatePlayerAttributes() {
+         AttributeInstance blockInteractionRange = this.getAttribute(Attributes.BLOCK_INTERACTION_RANGE);
+         if (blockInteractionRange != null) {
+@@ -2968,6 +3002,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     @Override
+     public void awardStat(final Stat<?> stat, final int count) {
+         this.stats.increment(this, stat, count);
++        if (stat.canvas$hasObjectives) // Canvas - cheaper statistic increments - nothing to visit otherwise
+         this.level().getCraftServer().getScoreboardManager().forAllObjectives(stat, this, score -> score.add(count)); // CraftBukkit - Get our scores instead
+     }
+ 
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index ba2c7b009ccee3c672d8783a57431ba9652d3b21..d6fcd98ad64f94811baafa326a2f5d806b41f488 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -1859,9 +1859,8 @@ public class ServerGamePacketListenerImpl
+                         this.lastXRot = targetXRot;
+                     }
+                     // The player is at the target already, unless a handler of the fail move event moved it. Going back to the old
+-                    // location is only observable by the event and, when the locator bar is enabled, by the waypoint updates sent for
+-                    // the block position.
+-                    final boolean resetPosition = callEvent || firedFailMove || !canvas$isSameBlockOrNoLocatorBar(level, startX, startY, startZ, targetX, targetY, targetZ);
++                    // location is only observable by the event, waypoints only look at the position once per tick.
++                    final boolean resetPosition = callEvent || firedFailMove;
+                     if (resetPosition) {
+                         // Reset to old location first
+                         this.player.absSnapTo(startX, startY, startZ, startYRot, startXRot);
+@@ -1951,7 +1950,7 @@ public class ServerGamePacketListenerImpl
+                     this.player.level().getChunkSource().move(this.player);
+                     Vec3 clientDeltaMovement = new Vec3(this.player.getX() - startX, this.player.getY() - startY, this.player.getZ() - startZ);
+                     this.player.setOnGroundWithMovement(isOnGround, horizontalCollision, clientDeltaMovement);
+-                    this.player.doCheckFallDamage(clientDeltaMovement.x, clientDeltaMovement.y, clientDeltaMovement.z, isOnGround);
++                    this.player.canvas$doCheckFallDamage(clientDeltaMovement.x, clientDeltaMovement.y, clientDeltaMovement.z, isOnGround, this.player.getClass() == ServerPlayer.class); // Canvas - look for the supporting block only once
+                     if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.player)) return; // Canvas - teleported away by a listener
+                     this.handlePlayerKnownMovement(clientDeltaMovement);
+                     if (movedUpwards) {
+@@ -1980,16 +1979,6 @@ public class ServerGamePacketListenerImpl
+         }
+     }
+ 
+-    // Canvas start - only set up the move event when it is going to be called
+-    private static boolean canvas$isSameBlockOrNoLocatorBar(
+-        final ServerLevel level, final double fromX, final double fromY, final double fromZ, final double toX, final double toY, final double toZ
+-    ) {
+-        return Mth.floor(fromX) == Mth.floor(toX) && Mth.floor(fromY) == Mth.floor(toY) && Mth.floor(fromZ) == Mth.floor(toZ)
+-            || level.getWaypointManager() instanceof io.canvasmc.canvas.threadedregions.world.waypoints.RegionizedWaypointManager waypointManager
+-                && waypointManager.isLocatorBarDisabled();
+-    }
+-    // Canvas end - only set up the move event when it is going to be called
+-
+     private boolean shouldCheckPlayerMovement(final boolean isFallFlying) {
+         if (this.isSingleplayerOwner()) {
+             return false;
+diff --git a/net/minecraft/stats/ServerStatsCounter.java b/net/minecraft/stats/ServerStatsCounter.java
+index d1fcfb6a58b25d797189b32179f4e4559d085b71..ad3b289f0d3ba680b51abc85067f2b718d6131f8 100644
+--- a/net/minecraft/stats/ServerStatsCounter.java
++++ b/net/minecraft/stats/ServerStatsCounter.java
+@@ -138,16 +138,63 @@ public class ServerStatsCounter extends StatsCounter {
+     }
+     // Canvas end - write player files off the tick threads
+ 
++    // Canvas start - cheaper statistic increments
++    private static final boolean canvas$VERIFY_STATS = Boolean.getBoolean("canvas.verify.stats");
++    private final boolean canvas$plain = this.getClass() == ServerStatsCounter.class;
++    // Statistics which are in the dirty set for sure. A few ones are incremented every tick, but they are only sent on request.
++    private final Stat<?>[] canvas$knownDirty = new Stat<?>[8];
++    private int canvas$nextKnownDirty;
++
++    private void canvas$markDirty(final Stat<?> stat) {
++        for (final Stat<?> known : this.canvas$knownDirty) {
++            if (known == stat) {
++                if (canvas$VERIFY_STATS && !this.dirty.contains(stat)) {
++                    LOGGER.error("VERIFY stats: {} is not dirty", stat);
++                }
++                return;
++            }
++        }
++        this.dirty.add(stat);
++        this.canvas$knownDirty[this.canvas$nextKnownDirty++ & 7] = stat;
++    }
++
++    @Override
++    public void increment(final Player player, final Stat<?> stat, final int count) {
++        // a listener needs the current value and can cancel the change
++        if (!this.canvas$plain || org.bukkit.event.player.PlayerStatisticIncrementEvent.getHandlerList().getRegisteredListeners().length != 0) {
++            super.increment(player, stat, count);
++            return;
++        }
++        if (this.canvas$isFixed(stat)) return;
++        if (canvas$VERIFY_STATS) {
++            final int expected = (int)Math.min((long)this.getValue(stat) + count, 2147483647L);
++            this.canvas$add(stat, count);
++            if (this.getValue(stat) != expected) {
++                LOGGER.error("VERIFY stats: {} is {} instead of {}", stat, this.getValue(stat), expected);
++            }
++        } else {
++            this.canvas$add(stat, count);
++        }
++        this.canvas$markDirty(stat);
++    }
++
++    private boolean canvas$isFixed(final Stat<?> stat) {
++        if (org.spigotmc.SpigotConfig.disableStatSaving) return true; // Spigot
++        return !org.spigotmc.SpigotConfig.forcedStats.isEmpty()
++            && stat.getType() == Stats.CUSTOM && stat.getValue() instanceof final net.minecraft.resources.Identifier key && org.spigotmc.SpigotConfig.forcedStats.get(key) != null; // Paper - disable saving forced stats
++    }
++    // Canvas end - cheaper statistic increments
++
+     @Override
+     public void setValue(final Player player, final Stat<?> stat, final int count) {
+-        if (org.spigotmc.SpigotConfig.disableStatSaving) return; // Spigot
+-        if (stat.getType() == Stats.CUSTOM && stat.getValue() instanceof final net.minecraft.resources.Identifier key && org.spigotmc.SpigotConfig.forcedStats.get(key) != null) return; // Paper - disable saving forced stats
++        if (this.canvas$isFixed(stat)) return; // Canvas - cheaper statistic increments
+         super.setValue(player, stat, count);
+-        this.dirty.add(stat);
++        this.canvas$markDirty(stat); // Canvas - cheaper statistic increments
+     }
+ 
+     private Set<Stat<?>> getDirty() {
+         Set<Stat<?>> result = Sets.newHashSet(this.dirty);
++        java.util.Arrays.fill(this.canvas$knownDirty, null); // Canvas - cheaper statistic increments
+         this.dirty.clear();
+         return result;
+     }
+diff --git a/net/minecraft/stats/StatsCounter.java b/net/minecraft/stats/StatsCounter.java
+index ca61b1c3d492621e2ea0804e7771c483f300ed73..bd99ae773bc439ba3bab45a3e2a6c2b309aa8b9a 100644
+--- a/net/minecraft/stats/StatsCounter.java
++++ b/net/minecraft/stats/StatsCounter.java
+@@ -6,7 +6,22 @@ import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
+ import net.minecraft.world.entity.player.Player;
+ 
+ public class StatsCounter {
+-    protected final Object2IntMap<Stat<?>> stats = Object2IntMaps.synchronize(new Object2IntOpenHashMap<>());
++    // Canvas start - cheaper statistic increments
++    private final Object2IntOpenHashMap<Stat<?>> canvas$rawStats = new Object2IntOpenHashMap<>();
++    protected final Object2IntMap<Stat<?>> stats = Object2IntMaps.synchronize(this.canvas$rawStats);
++
++    /**
++     * Same as reading the value and putting the result of {@link #increment}, with a single lookup.
++     */
++    protected final void canvas$add(final Stat<?> stat, final int count) {
++        synchronized (this.stats) { // the lock of the synchronized map
++            final int previous = this.canvas$rawStats.addTo(stat, count);
++            if ((long)previous + count > 2147483647L) {
++                this.canvas$rawStats.put(stat, 2147483647);
++            }
++        }
++    }
++    // Canvas end - cheaper statistic increments
+ 
+     public StatsCounter() {
+         this.stats.defaultReturnValue(0);
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 58aaaea1ef94166d3fb61609e86b03e4874b4930..bc0a36f91099e8506c8e427ad00925a9c96ec88f 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -2233,7 +2233,27 @@ public abstract class Entity
+     }
+ 
+     public final void doCheckFallDamage(final double xa, final double ya, final double za, final boolean onGround) {
++        // Canvas start - look for the supporting block only once
++        this.canvas$doCheckFallDamage(xa, ya, za, onGround, false);
++    }
++
++    private static final boolean canvas$VERIFY_SUPPORT = Boolean.getBoolean("canvas.verify.support");
++
++    /**
++     * @param supportingBlockChecked true if {@link #checkSupportingBlock} was called with the same arguments and nothing happened since then
++     */
++    public final void canvas$doCheckFallDamage(final double xa, final double ya, final double za, final boolean onGround, final boolean supportingBlockChecked) {
+         if (!this.touchingUnloadedChunk()) {
++            if (canvas$VERIFY_SUPPORT && supportingBlockChecked) {
++                final Optional<BlockPos> pos = this.mainSupportingBlockPos;
++                final boolean noBlocks = this.onGroundNoBlocks;
++                this.checkSupportingBlock(onGround, new Vec3(xa, ya, za));
++                if (!pos.equals(this.mainSupportingBlockPos) || noBlocks != this.onGroundNoBlocks) {
++                    LOGGER.error("VERIFY support: {} stands on {} instead of {}", this, pos, this.mainSupportingBlockPos);
++                }
++            }
++            if (!supportingBlockChecked)
++            // Canvas end - look for the supporting block only once
+             this.checkSupportingBlock(onGround, new Vec3(xa, ya, za));
+             BlockPos pos = this.getOnPosLegacy();
+             BlockState state = this.level().getBlockState(pos);
+diff --git a/net/minecraft/world/entity/EntityEquipment.java b/net/minecraft/world/entity/EntityEquipment.java
+index 6720f05635a0339a9d25443a8e47ec1340419bbd..404f249b1c8d13980c5b74f967868de0a2878891 100644
+--- a/net/minecraft/world/entity/EntityEquipment.java
++++ b/net/minecraft/world/entity/EntityEquipment.java
+@@ -19,9 +19,42 @@ public class EntityEquipment {
+         return items;
+     });
+     private final EnumMap<EquipmentSlot, ItemStack> items;
++    // Canvas start - skip entities without equipment
++    // true if there is nothing but ItemStack.EMPTY in the map. An item that became empty does not count, it can be refilled in place.
++    private boolean canvas$bare;
++    private final boolean canvas$known = this.getClass() == EntityEquipment.class || this.getClass() == net.minecraft.world.entity.player.PlayerEquipment.class;
++
++    private boolean canvas$computeBare() {
++        for (final ItemStack item : this.items.values()) {
++            if (item != ItemStack.EMPTY) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    // faster check of unchanged menus, advances with every write
++    private int canvas$changes;
++
++    public final int canvas$getChanges() {
++        return this.canvas$changes;
++    }
++
++    public final boolean canvas$countsChanges() {
++        return this.canvas$known;
++    }
++
++    /**
++     * @return true if {@link #get} is known to return {@link ItemStack#EMPTY} for every slot, false if that is not known
++     */
++    public boolean canvas$isBare() {
++        return this.canvas$bare && this.canvas$known;
++    }
++    // Canvas end - skip entities without equipment
+ 
+     private EntityEquipment(final EnumMap<EquipmentSlot, ItemStack> items) {
+         this.items = items;
++        this.canvas$bare = this.canvas$computeBare(); // Canvas - skip entities without equipment
+     }
+ 
+     public EntityEquipment() {
+@@ -29,7 +62,16 @@ public class EntityEquipment {
+     }
+ 
+     public ItemStack set(final EquipmentSlot slot, final ItemStack itemStack) {
+-        return Objects.requireNonNullElse(this.items.put(slot, itemStack), ItemStack.EMPTY);
++        // Canvas start - skip entities without equipment
++        this.canvas$changes++;
++        final ItemStack previous = this.items.put(slot, itemStack);
++        if (itemStack != ItemStack.EMPTY) {
++            this.canvas$bare = false;
++        } else if (!this.canvas$bare) {
++            this.canvas$bare = this.canvas$computeBare();
++        }
++        return Objects.requireNonNullElse(previous, ItemStack.EMPTY);
++        // Canvas end - skip entities without equipment
+     }
+ 
+     public ItemStack get(final EquipmentSlot slot) {
+@@ -47,7 +89,7 @@ public class EntityEquipment {
+     }
+ 
+     public void tick(final Entity owner) {
+-        if (this.items.isEmpty()) return; // Canvas - nothing to iterate over for most entities
++        if (this.canvas$bare) return; // Canvas - nothing to iterate over for most entities
+         for (Entry<EquipmentSlot, ItemStack> entry : this.items.entrySet()) {
+             ItemStack item = entry.getValue();
+             if (!item.isEmpty()) {
+@@ -57,8 +99,10 @@ public class EntityEquipment {
+     }
+ 
+     public void setAll(final EntityEquipment equipment) {
++        this.canvas$changes++; // Canvas - faster check of unchanged menus
+         this.items.clear();
+         this.items.putAll(equipment.items);
++        this.canvas$bare = this.canvas$computeBare(); // Canvas - skip entities without equipment
+     }
+ 
+     public void dropAll(final LivingEntity dropper) {
+@@ -73,7 +117,9 @@ public class EntityEquipment {
+     }
+ 
+     public void clear() {
++        this.canvas$changes++; // Canvas - faster check of unchanged menus
+         this.items.replaceAll((s, v) -> ItemStack.EMPTY);
++        this.canvas$bare = true; // Canvas - skip entities without equipment
+     }
+ 
+     // Paper start - EntityDeathEvent
+diff --git a/net/minecraft/world/entity/EquipmentSlot.java b/net/minecraft/world/entity/EquipmentSlot.java
+index ffb5f07697e9f1fb07f83ea4739c6b9d5a622892..8a22720761aceb245c7024602f1ab43a5124ca6a 100644
+--- a/net/minecraft/world/entity/EquipmentSlot.java
++++ b/net/minecraft/world/entity/EquipmentSlot.java
+@@ -21,6 +21,7 @@ public enum EquipmentSlot implements StringRepresentable {
+ 
+     public static final int NO_COUNT_LIMIT = 0;
+     public static final List<EquipmentSlot> VALUES = List.of(values());
++    public static final EquipmentSlot[] canvas$VALUES = values(); // Canvas - no list iterator in hot loops, must not be modified
+     public static final IntFunction<EquipmentSlot> BY_ID = ByIdMap.continuous(s -> s.id, values(), ByIdMap.OutOfBoundsStrategy.ZERO);
+     public static final StringRepresentable.EnumCodec<EquipmentSlot> CODEC = StringRepresentable.fromEnum(EquipmentSlot::values);
+     public static final StreamCodec<ByteBuf, EquipmentSlot> STREAM_CODEC = ByteBufCodecs.idMapper(BY_ID, s -> s.id);
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index 33f60c4e151a7037ff84662bbd838bdc7561fe4f..76fad565da05f744130b33d4b710cd6d66dd4b0f 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -235,6 +235,58 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     public CombatTracker combatTracker = new CombatTracker(this);
+     private final Map<Holder<MobEffect>, MobEffectInstance> activeEffects = Maps.newHashMap();
+     private final Map<EquipmentSlot, ItemStack> lastEquipmentItems = Util.makeEnumMap(EquipmentSlot.class, slot -> ItemStack.EMPTY);
++    // Canvas start - skip entities without equipment
++    private static final boolean canvas$VERIFY_EQUIPMENT = Boolean.getBoolean("canvas.verify.equipment");
++    private static final ClassValue<Boolean> canvas$DEFAULT_EQUIPMENT_CHECK = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(final Class<?> type) {
++            try {
++                for (Class<?> clazz = type; clazz != null && clazz != LivingEntity.class; clazz = clazz.getSuperclass()) {
++                    // Allay compares differently but also considers two empty items equal, SulfurCube adds a check of the same kind
++                    final boolean knownOverride = clazz == net.minecraft.world.entity.animal.allay.Allay.class
++                        || clazz == net.minecraft.world.entity.monster.cubemob.SulfurCube.class;
++                    for (final java.lang.reflect.Method method : clazz.getDeclaredMethods()) {
++                        final String name = method.getName();
++                        if (name.equals("getItemBySlot")
++                            || !knownOverride && (name.equals("equipmentHasChanged") || name.equals("collectEquipmentChanges"))) {
++                            return false;
++                        }
++                    }
++                }
++                return true;
++            } catch (final LinkageError unresolvable) {
++                return false; // class of a plugin with an optional dependency that is missing
++            }
++        }
++    };
++    private final boolean canvas$defaultEquipmentCheck = canvas$DEFAULT_EQUIPMENT_CHECK.get(this.getClass());
++    private boolean canvas$lastEquipmentBare = true; // nothing but ItemStack.EMPTY in lastEquipmentItems
++
++    /**
++     * @return true if {@link #getItemBySlot} is known to return {@link ItemStack#EMPTY} for every slot, false if that is not known
++     */
++    public final boolean canvas$hasNoEquipment() {
++        final boolean none = this.canvas$defaultEquipmentCheck && this.equipment.canvas$isBare();
++        if (canvas$VERIFY_EQUIPMENT && none) {
++            for (final EquipmentSlot slot : EquipmentSlot.canvas$VALUES) {
++                if (this.getItemBySlot(slot) != ItemStack.EMPTY) {
++                    LOGGER.error("VERIFY equipment: {} has {} in {}", this, this.getItemBySlot(slot), slot);
++                }
++            }
++        }
++        return none;
++    }
++
++    private void canvas$updateLastEquipmentBare() {
++        for (final ItemStack item : this.lastEquipmentItems.values()) {
++            if (item != ItemStack.EMPTY) {
++                this.canvas$lastEquipmentBare = false;
++                return;
++            }
++        }
++        this.canvas$lastEquipmentBare = true;
++    }
++    // Canvas end - skip entities without equipment
+     private final LivingEntity.SwingState swingState = new LivingEntity.SwingState();
+     private boolean discardFriction = false;
+     public int removeArrowTime;
+@@ -607,7 +659,11 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+ 
+     @Override
+     protected float getBlockSpeedFactor() {
+-        return Mth.lerp((float)this.getAttributeValue(Attributes.MOVEMENT_EFFICIENCY), super.getBlockSpeedFactor(), 1.0F);
++        // Canvas start - only look up the movement efficiency on blocks that change the speed
++        final float blockSpeedFactor = super.getBlockSpeedFactor();
++        if (blockSpeedFactor == 1.0F) return 1.0F; // 1 + efficiency * (1 - 1)
++        return Mth.lerp((float)this.getAttributeValue(Attributes.MOVEMENT_EFFICIENCY), blockSpeedFactor, 1.0F);
++        // Canvas end - only look up the movement efficiency on blocks that change the speed
+     }
+ 
+     private static float computeModifiedFriction(final float friction, final float modifier) {
+@@ -1013,6 +1069,14 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+ 
+     private boolean tickingEffects = false; // CraftBukkit
+     private final java.util.Queue<Runnable> deferredEffectUpdates = new java.util.concurrent.ConcurrentLinkedQueue<>(); // CraftBukkit
++    // Canvas start - do not poll the empty queue of every entity
++    private volatile boolean canvas$hasDeferredEffectUpdates; // set after an update was added
++
++    private void canvas$deferEffectUpdate(final Runnable update) {
++        this.deferredEffectUpdates.offer(update);
++        this.canvas$hasDeferredEffectUpdates = true;
++    }
++    // Canvas end - do not poll the empty queue of every entity
+ 
+     protected void tickEffects() {
+         if (this.level() instanceof ServerLevel serverLevel) {
+@@ -1040,10 +1104,16 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             }
+             // CraftBukkit start
+             this.tickingEffects = false;
++            if (this.canvas$hasDeferredEffectUpdates) { // Canvas - do not poll the empty queue of every entity
+             Runnable task;
+             while ((task = this.deferredEffectUpdates.poll()) != null) {
+                 task.run();
+             }
++            // Canvas start - do not poll the empty queue of every entity
++            this.canvas$hasDeferredEffectUpdates = false;
++            if (!this.deferredEffectUpdates.isEmpty()) this.canvas$hasDeferredEffectUpdates = true; // added by another thread in between
++            }
++            // Canvas end - do not poll the empty queue of every entity
+             // CraftBukkit end
+         } else {
+             for (MobEffectInstance effect : this.activeEffects.values()) {
+@@ -1239,7 +1309,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         // Paper end - Don't fire sync event during generation
+         if (!this.hasNullCallback()) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this, "Cannot add effects to entities asynchronously"); // Folia - region threading
+         if (this.tickingEffects) {
+-            this.deferredEffectUpdates.offer(() -> this.addEffect(newEffect, source, cause, fireEvent));
++            this.canvas$deferEffectUpdate(() -> this.addEffect(newEffect, source, cause, fireEvent)); // Canvas - do not poll the empty queue of every entity
+             return true;
+         }
+         // CraftBukkit end
+@@ -1321,7 +1391,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+ 
+     public final @Nullable MobEffectInstance removeEffectNoUpdate(final Holder<MobEffect> effect, final EntityPotionEffectEvent.Cause cause) {
+         if (this.tickingEffects) {
+-            this.deferredEffectUpdates.offer(() -> this.removeEffectNoUpdate(effect, cause));
++            this.canvas$deferEffectUpdate(() -> this.removeEffectNoUpdate(effect, cause)); // Canvas - do not poll the empty queue of every entity
+             return null;
+         }
+ 
+@@ -1344,7 +1414,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+ 
+     public boolean removeEffect(final Holder<MobEffect> effect, final EntityPotionEffectEvent.Cause cause) {
+         if (this.tickingEffects) {
+-            this.deferredEffectUpdates.offer(() -> this.removeEffect(effect, cause));
++            this.canvas$deferEffectUpdate(() -> this.removeEffect(effect, cause)); // Canvas - do not poll the empty queue of every entity
+             return true;
+         }
+ 
+@@ -3649,6 +3719,18 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     }
+ 
+     public void detectEquipmentUpdates() {
++        // Canvas start - skip entities without equipment
++        if (this.canvas$lastEquipmentBare && this.canvas$hasNoEquipment()) {
++            if (canvas$VERIFY_EQUIPMENT) {
++                for (final EquipmentSlot slot : EquipmentSlot.canvas$VALUES) {
++                    if (this.equipmentHasChanged(this.lastEquipmentItems.get(slot), this.getItemBySlot(slot))) {
++                        LOGGER.error("VERIFY equipment: missed change of {} in {}", this, slot);
++                    }
++                }
++            }
++            return;
++        }
++        // Canvas end - skip entities without equipment
+         Map<EquipmentSlot, ItemStack> changedItems = this.collectEquipmentChanges(this.lastEquipmentItems);
+         if (changedItems != null) {
+             this.handleHandSwap(changedItems);
+@@ -3675,7 +3757,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         Map<org.bukkit.inventory.EquipmentSlot, io.papermc.paper.event.entity.EntityEquipmentChangedEvent.EquipmentChange> equipmentChanges = null;
+         // Paper end - EntityEquipmentChangedEvent
+ 
+-        for (EquipmentSlot slot : EquipmentSlot.VALUES) {
++        for (EquipmentSlot slot : EquipmentSlot.canvas$VALUES) { // Canvas - no list iterator in hot loops
+             ItemStack previous = lastEquipmentItems.get(slot);
+             ItemStack current = this.getItemBySlot(slot);
+             if (this.equipmentHasChanged(previous, current)) {
+@@ -3740,6 +3822,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             changedItems.remove(EquipmentSlot.OFFHAND);
+             this.lastEquipmentItems.put(EquipmentSlot.MAINHAND, currentMainHand.copy());
+             this.lastEquipmentItems.put(EquipmentSlot.OFFHAND, currentOffHand.copy());
++            this.canvas$updateLastEquipmentBare(); // Canvas - skip entities without equipment
+         }
+     }
+ 
+@@ -3750,6 +3833,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             itemsToSend.add(Pair.of(slot, newItemToStore));
+             this.lastEquipmentItems.put(slot, newItemToStore);
+         });
++        this.canvas$updateLastEquipmentBare(); // Canvas - skip entities without equipment
+         this.updatePlayersWithNewEquipment((ServerLevel)this.level(), itemsToSend);
+     }
+ 
+diff --git a/net/minecraft/world/entity/player/Player.java b/net/minecraft/world/entity/player/Player.java
+index b4af6a44c4108f841ce900a1eda01558180a641a..372023f1c288fe594c3069c2874b1b7630e30779 100644
+--- a/net/minecraft/world/entity/player/Player.java
++++ b/net/minecraft/world/entity/player/Player.java
+@@ -355,10 +355,11 @@ public abstract class Player extends Avatar implements ContainerUser {
+     }
+ 
+     private boolean isEquipped(final Item item) {
+-        for (EquipmentSlot slot : EquipmentSlot.VALUES) {
++        for (EquipmentSlot slot : EquipmentSlot.canvas$VALUES) { // Canvas - no list iterator in hot loops
+             ItemStack itemStack = this.getItemBySlot(slot);
++            if (!itemStack.is(item)) continue; // Canvas - only look for the component if the item matches
+             Equippable equippable = itemStack.get(DataComponents.EQUIPPABLE);
+-            if (itemStack.is(item) && equippable != null && equippable.slot() == slot) {
++            if (equippable != null && equippable.slot() == slot) { // Canvas - only look for the component if the item matches
+                 return true;
+             }
+         }
+@@ -1009,12 +1010,14 @@ public abstract class Player extends Avatar implements ContainerUser {
+ 
+     @Override
+     protected Vec3 maybeBackOffFromEdge(final Vec3 delta, final MoverType moverType) {
+-        float maxDownStep = this.maxUpStep();
++        // Canvas start - only look up the step height of sneaking players
++        final float maxDownStep;
+         if (!this.abilities.flying
+             && !(delta.y > 0.0)
+             && (moverType == MoverType.SELF || moverType == MoverType.PLAYER)
+             && this.isStayingOnGroundSurface()
+-            && this.isAboveGround(maxDownStep)) {
++            && this.isAboveGround(maxDownStep = this.maxUpStep())) {
++            // Canvas end - only look up the step height of sneaking players
+             double deltaX = delta.x;
+             double deltaZ = delta.z;
+             double step = 0.05;
+diff --git a/net/minecraft/world/entity/player/PlayerEquipment.java b/net/minecraft/world/entity/player/PlayerEquipment.java
+index e59787c1698e96df98ef4cf98d62b4a67c4e95dc..1546858e22f4f278839468c8a8f387beff5c045f 100644
+--- a/net/minecraft/world/entity/player/PlayerEquipment.java
++++ b/net/minecraft/world/entity/player/PlayerEquipment.java
+@@ -21,6 +21,13 @@ public class PlayerEquipment extends EntityEquipment {
+         return slot == EquipmentSlot.MAINHAND ? this.player.getInventory().getSelectedItem() : super.get(slot);
+     }
+ 
++    // Canvas start - skip entities without equipment
++    @Override
++    public boolean canvas$isBare() {
++        return super.canvas$isBare() && this.player.getInventory().getSelectedItem() == ItemStack.EMPTY;
++    }
++    // Canvas end - skip entities without equipment
++
+     @Override
+     public boolean isEmpty() {
+         return this.player.getInventory().getSelectedItem().isEmpty() && super.isEmpty();
+diff --git a/net/minecraft/world/inventory/AbstractContainerMenu.java b/net/minecraft/world/inventory/AbstractContainerMenu.java
+index d275f96efa0d06e030f609adb92d8bb4587faa85..20670b25f1d4fc7d9675e93272e4df18eba4d363 100644
+--- a/net/minecraft/world/inventory/AbstractContainerMenu.java
++++ b/net/minecraft/world/inventory/AbstractContainerMenu.java
+@@ -259,18 +259,43 @@ public abstract class AbstractContainerMenu {
+         return itemStacks;
+     }
+ 
+-    public void broadcastChanges() {
++    // Canvas start - faster check of unchanged menus
++    private static final boolean canvas$VERIFY_MENU = Boolean.getBoolean("canvas.verify.menu");
++    private io.canvasmc.canvas.world.inventory.@Nullable CleanSlots canvas$cleanSlots;
++
++    private void canvas$verifyUnchanged() {
+         for (int i = 0; i < this.slots.size(); i++) {
++            ItemStack current = this.slots.get(i).getItem();
++            if (!ItemStack.matches(this.lastSlots.get(i), current) || !this.suppressRemoteUpdates && !this.remoteSlots.get(i).matches(current)) {
++                LOGGER.error("VERIFY menu: missed change of slot {} in {}: {} was {}", i, this, current, this.lastSlots.get(i));
++            }
++        }
++    }
++    // Canvas end - faster check of unchanged menus
++
++    public void broadcastChanges() {
++        // Canvas start - faster check of unchanged menus
++        final boolean unchanged = this.canvas$cleanSlots != null && this.canvas$cleanSlots.isUnchanged(this.slots, this.lastSlots, this.remoteSlots);
++        if (canvas$VERIFY_MENU && unchanged) this.canvas$verifyUnchanged();
++        boolean clean = !unchanged && !this.suppressRemoteUpdates;
++        for (int i = 0; !unchanged && i < this.slots.size(); i++) {
++            // Canvas end - faster check of unchanged menus
+             ItemStack current = this.slots.get(i).getItem();
+             // Canvas start - do not allocate a copy supplier for unchanged slots
+             if (ItemStack.matches(this.lastSlots.get(i), current) && (this.suppressRemoteUpdates || this.remoteSlots.get(i).matches(current))) {
+                 continue;
+             }
+             // Canvas end - do not allocate a copy supplier for unchanged slots
++            clean = false; // Canvas - faster check of unchanged menus
+             Supplier<ItemStack> currentCopy = Suppliers.memoize(current::copy);
+             this.triggerSlotListeners(i, current, currentCopy);
+             this.synchronizeSlotToRemote(i, current, currentCopy);
+         }
++        // Canvas start - faster check of unchanged menus
++        if (clean) {
++            this.canvas$cleanSlots = io.canvasmc.canvas.world.inventory.CleanSlots.remember(this.canvas$cleanSlots, this.slots, this.lastSlots, this.remoteSlots);
++        }
++        // Canvas end - faster check of unchanged menus
+ 
+         this.synchronizeCarriedToRemote();
+ 
+diff --git a/net/minecraft/world/inventory/RemoteSlot.java b/net/minecraft/world/inventory/RemoteSlot.java
+index 14146628c5b1a972317f9889ff6a45ab1f697f67..fc737eb439e0a4daa57332bb70b8e28a0a3a054f 100644
+--- a/net/minecraft/world/inventory/RemoteSlot.java
++++ b/net/minecraft/world/inventory/RemoteSlot.java
+@@ -32,18 +32,33 @@ public interface RemoteSlot {
+         private @Nullable ItemStack remoteStack = null;
+         private @Nullable HashedStack remoteHash = null;
+ 
++        public final io.canvasmc.canvas.world.inventory.CleanSlots.@Nullable RemoteChanges canvas$changes; // Canvas - faster check of unchanged menus - null if nobody is interested
++
+         public Synchronized(final HashedPatchMap.HashGenerator hasher) {
++            // Canvas start - faster check of unchanged menus
++            this(hasher, null);
++        }
++
++        public Synchronized(final HashedPatchMap.HashGenerator hasher, final io.canvasmc.canvas.world.inventory.CleanSlots.@Nullable RemoteChanges changes) {
+             this.hasher = hasher;
++            this.canvas$changes = changes;
++        }
++
++        private void canvas$changed() {
++            if (this.canvas$changes != null) this.canvas$changes.increment();
+         }
++        // Canvas end - faster check of unchanged menus
+ 
+         @Override
+         public void force(final ItemStack outgoing) {
++            this.canvas$changed(); // Canvas - faster check of unchanged menus
+             this.remoteStack = outgoing.copy();
+             this.remoteHash = null;
+         }
+ 
+         @Override
+         public void receive(final HashedStack incoming) {
++            this.canvas$changed(); // Canvas - faster check of unchanged menus
+             this.remoteStack = null;
+             this.remoteHash = incoming;
+         }
+@@ -61,6 +76,7 @@ public interface RemoteSlot {
+         }
+ 
+         public void copyFrom(final RemoteSlot.Synchronized other) {
++            this.canvas$changed(); // Canvas - faster check of unchanged menus
+             this.remoteStack = other.remoteStack;
+             this.remoteHash = other.remoteHash;
+         }
+diff --git a/net/minecraft/world/item/enchantment/EnchantmentHelper.java b/net/minecraft/world/item/enchantment/EnchantmentHelper.java
+index 9c667a09fcea23b4072c0616837b685e256e0462..40873f96c25f3f03e1e1bbb2dcbec9f240ad642b 100644
+--- a/net/minecraft/world/item/enchantment/EnchantmentHelper.java
++++ b/net/minecraft/world/item/enchantment/EnchantmentHelper.java
+@@ -156,7 +156,8 @@ public class EnchantmentHelper {
+     }
+ 
+     private static void runIterationOnEquipment(final LivingEntity owner, final EnchantmentHelper.EnchantmentInSlotVisitor method) {
+-        for (EquipmentSlot slot : EquipmentSlot.VALUES) {
++        if (owner.canvas$hasNoEquipment()) return; // Canvas - skip entities without equipment
++        for (EquipmentSlot slot : EquipmentSlot.canvas$VALUES) { // Canvas - no list iterator in hot loops
+             runIterationOnItem(owner.getItemBySlot(slot), slot, owner, method);
+         }
+     }
