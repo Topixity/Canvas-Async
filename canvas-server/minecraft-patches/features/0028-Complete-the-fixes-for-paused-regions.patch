@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:01 +0100
+Subject: [PATCH] Complete the fixes for paused regions
+
+- Tell the players when their region is paused by a merge
+- Do not undo a waiting play action when regions merge
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/io/canvasmc/canvas/threadedregions/ScheduledHandleTickState.java b/io/canvasmc/canvas/threadedregions/ScheduledHandleTickState.java
+index 57f8969d37757a5dde1068fc37becca5f9b62326..b065ba25200174d0835905609adb0de0aa526a96 100644
+--- a/io/canvasmc/canvas/threadedregions/ScheduledHandleTickState.java
++++ b/io/canvasmc/canvas/threadedregions/ScheduledHandleTickState.java
+@@ -102,7 +102,11 @@ public final class ScheduledHandleTickState {
+ 
+     // paused if one of the parts was paused, and sprinting as long as one of them would have
+     public void mergeFrom(final ScheduledHandleTickState from) {
+-        this.runsGameElements &= from.runsGameElements;
++        if (this.runsGameElements != from.runsGameElements) {
++            this.runsGameElements = false;
++            // the players of the other part have to know as well, see processAllActions. does nothing itself, a play action may already wait
++            this.actionQueue.add((state) -> {});
++        }
+         if (from.tickCountToSprintTo != UNSET) {
+             final long sprintTo = this.scheduleHandle.getCurrentTick() + (from.tickCountToSprintTo - from.scheduleHandle.getCurrentTick());
+             if (this.tickCountToSprintTo == UNSET || sprintTo > this.tickCountToSprintTo) {
