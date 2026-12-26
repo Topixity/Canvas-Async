@@ -28,32 +28,60 @@ public final class SmallWriteCollector extends ChannelOutboundHandlerAdapter {
     private @Nullable ByteBuf collected;
     private int capacity = MIN_CAPACITY;
 
+    /**
+     * The message that has to follow the collected bytes which are being passed on right now. Passing on a buffer can change
+     * the writability of the channel, and a handler may answer that event with another write.
+     */
+    private @Nullable Object next;
+    private @Nullable ChannelPromise nextPromise;
+
     @Override
     public void write(final ChannelHandlerContext ctx, final Object msg, final ChannelPromise promise) throws Exception {
+        this.passOnNext(ctx);
         // a real promise has to be completed for exactly this message
         if (promise.isVoid() && msg instanceof final ByteBuf buffer && buffer.readableBytes() <= MAX_COLLECTED_SIZE && ctx.channel().isActive()) {
             this.collect(ctx, buffer);
             return;
         }
-        this.passOn(ctx);
+        if (this.collected != null) {
+            this.next = msg;
+            this.nextPromise = promise;
+            this.passOn(ctx);
+            this.passOnNext(ctx);
+            return;
+        }
         ctx.write(msg, promise);
     }
 
     private void collect(final ChannelHandlerContext ctx, final ByteBuf buffer) {
+        ByteBuf full = null;
         try {
             final int size = buffer.readableBytes();
             ByteBuf collected = this.collected;
-            if (collected != null && collected.writableBytes() < size) {
-                this.capacity = Math.min(MAX_CAPACITY, this.capacity << 1);
-                this.passOn(ctx);
-                collected = null;
-            }
-            if (collected == null) {
-                this.collected = collected = ctx.alloc().ioBuffer(Math.max(size, this.capacity));
+            if (collected == null || collected.writableBytes() < size) {
+                final int capacity = collected == null ? this.capacity : Math.min(MAX_CAPACITY, this.capacity << 1);
+                final ByteBuf replacement = ctx.alloc().ioBuffer(Math.max(size, capacity));
+                full = collected;
+                this.capacity = capacity;
+                this.collected = collected = replacement;
             }
             collected.writeBytes(buffer, buffer.readerIndex(), size);
         } finally {
             buffer.release();
+            if (full != null) {
+                // last, the new bytes have to be in front of everything that is written in response to this
+                ctx.write(full, ctx.voidPromise());
+            }
+        }
+    }
+
+    private void passOnNext(final ChannelHandlerContext ctx) {
+        final Object next = this.next;
+        if (next != null) {
+            final ChannelPromise promise = this.nextPromise;
+            this.next = null;
+            this.nextPromise = null;
+            ctx.write(next, promise);
         }
     }
 
@@ -105,6 +133,7 @@ public final class SmallWriteCollector extends ChannelOutboundHandlerAdapter {
 
     @Override
     public void handlerRemoved(final ChannelHandlerContext ctx) throws Exception {
+        this.passOnNext(ctx);
         if (ctx.channel().isActive()) {
             this.passOn(ctx);
         } else {

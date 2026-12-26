@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:01 +0100
+Subject: [PATCH] Fix problems found in the second network review
+
+- Keep the order of writes made while small packets are passed on
+- Start the network threads with the normal priority again
+- Send the exact waypoint once a tracked entity stands still
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/io/canvasmc/canvas/threadedregions/world/waypoints/PlayerWaypoints.java b/io/canvasmc/canvas/threadedregions/world/waypoints/PlayerWaypoints.java
+index 728be4b7552e4b4a3446ccff6ad0f15beafb36e2..97238e575bfd23faa6e06f72a55b131a66142838 100644
+--- a/io/canvasmc/canvas/threadedregions/world/waypoints/PlayerWaypoints.java
++++ b/io/canvasmc/canvas/threadedregions/world/waypoints/PlayerWaypoints.java
+@@ -131,7 +131,8 @@ public final class PlayerWaypoints {
+             final Vec3 position = source.position();
+             final Object last = seen[i];
+ 
+-            if (!refresh && ((ticks + i) & (REFRESH_INTERVAL - 1)) != 0) {
++            final boolean periodic = ((ticks + i) & (REFRESH_INTERVAL - 1)) == 0;
++            if (!refresh && !periodic) {
+                 final int base = i << 2;
+                 final float allowed = slack[base + 3];
+                 if (allowed > 0.0F) {
+@@ -152,6 +153,9 @@ public final class PlayerWaypoints {
+             }
+ 
+             this.evaluate(i, source, position, own);
++            if (periodic && this.connections[i] instanceof WaypointTransmitter.EntityBlockConnection connection) {
++                connection.canvas$settle(source.blockPosition());
++            }
+         }
+     }
+ 
+diff --git a/net/minecraft/server/network/EventLoopGroupHolder.java b/net/minecraft/server/network/EventLoopGroupHolder.java
+index 86d2edf84515945cfed0c63d94dad70c3757df5b..f5caa372ca6a641a2d7e2f1978b6821557282708 100644
+--- a/net/minecraft/server/network/EventLoopGroupHolder.java
++++ b/net/minecraft/server/network/EventLoopGroupHolder.java
+@@ -101,8 +101,9 @@ public abstract class EventLoopGroupHolder {
+         // Canvas start - let netty reuse its objects
+         // netty only recycles buffers and queue entries on threads which clean up their fast thread locals. on all others every
+         // write allocates new ones. this is also the type of thread that netty itself uses by default
++        // the priority is set because these threads would inherit the raised one of the thread that starts them
+         final ThreadFactory fastThreadLocalThreads = task -> new io.netty.util.concurrent.FastThreadLocalThread(task);
+-        return new ThreadFactoryBuilder().setThreadFactory(fastThreadLocalThreads).setNameFormat("Netty " + this.type + " IO #%d").setDaemon(true).setUncaughtExceptionHandler(new net.minecraft.DefaultUncaughtExceptionHandlerWithName(net.minecraft.server.MinecraftServer.LOGGER)).build(); // Paper
++        return new ThreadFactoryBuilder().setThreadFactory(fastThreadLocalThreads).setPriority(Thread.NORM_PRIORITY).setNameFormat("Netty " + this.type + " IO #%d").setDaemon(true).setUncaughtExceptionHandler(new net.minecraft.DefaultUncaughtExceptionHandlerWithName(net.minecraft.server.MinecraftServer.LOGGER)).build(); // Paper
+         // Canvas end - let netty reuse its objects
+     }
+ 
+diff --git a/net/minecraft/world/waypoints/WaypointTransmitter.java b/net/minecraft/world/waypoints/WaypointTransmitter.java
+index 758b68ae88648dc16fc404d57d6e61aefc8ea4b6..5f8ff901449971df382f63bb326f3d7767ffa0b9 100644
+--- a/net/minecraft/world/waypoints/WaypointTransmitter.java
++++ b/net/minecraft/world/waypoints/WaypointTransmitter.java
+@@ -187,6 +187,24 @@ public interface WaypointTransmitter extends Waypoint {
+             return distance == 0 || distance <= TRACKED_DISTANCE && this.canvas$isTracked();
+         }
+ 
++        private @org.jspecify.annotations.Nullable BlockPos canvas$unsent;
++
++        /**
++         * Sends the exact position when the source is still where it was at the last call. A tracked entity can be missing on
++         * the client (a plugin cancelled the tracking event or removed it by packet), then the last position sent is what is shown.
++         */
++        public void canvas$settle(final BlockPos position) {
++            if (position.equals(this.lastPosition)) {
++                this.canvas$unsent = null;
++            } else if (position.equals(this.canvas$unsent)) {
++                this.receiver.connection.send(ClientboundTrackedWaypointPacket.updateWaypointPosition(this.source.getUUID(), this.icon, position));
++                this.lastPosition = position;
++                this.canvas$unsent = null;
++            } else {
++                this.canvas$unsent = position;
++            }
++        }
++
+         private boolean canvas$isTracked() {
+             net.minecraft.server.level.ChunkMap.TrackedEntity tracked = this.source.moonrise$getTrackedEntity();
+             return tracked != null
