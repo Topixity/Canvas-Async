@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:00 +0100
+Subject: [PATCH] Reduce the overhead per packet
+
+- Run the network event loops on netty's own thread type
+- Collect small packets into one buffer until the flush
+- Send waypoint updates of tracked entities every three blocks
+- Compare viewers by position before using the hash table
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/main/java/ca/spottedleaf/moonrise/common/list/ReferenceList.java b/src/main/java/ca/spottedleaf/moonrise/common/list/ReferenceList.java
+index cd0a9f1546f9b0f14b9011b80d62535739b72741..c859f37d6c6c7037fa8cfe40acdcfc4ee5b4db09 100644
+--- a/src/main/java/ca/spottedleaf/moonrise/common/list/ReferenceList.java
++++ b/src/main/java/ca/spottedleaf/moonrise/common/list/ReferenceList.java
+@@ -43,7 +43,10 @@ public final class ReferenceList<E> implements Iterable<E> {
+     }
+ 
+     // Canvas start - do not allocate an index for small lists
+-    private int canvas$indexOf(final Object obj) {
++    /**
++     * @return the index of the element, or a negative value
++     */
++    public int canvas$indexOf(final Object obj) {
+         final Reference2IntOpenHashMap<E> referenceToIndex = this.referenceToIndex;
+         if (referenceToIndex != null) {
+             return referenceToIndex.getInt(obj);

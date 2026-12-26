@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:00 +0100
+Subject: [PATCH] Reduce the overhead per packet
+
+- Run the network event loops on netty's own thread type
+- Collect small packets into one buffer until the flush
+- Send waypoint updates of tracked entities every three blocks
+- Compare viewers by position before using the hash table
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/io/canvasmc/canvas/threadedregions/world/waypoints/PlayerWaypoints.java b/io/canvasmc/canvas/threadedregions/world/waypoints/PlayerWaypoints.java
+index 0f33aa074666bece0a73865faaf106fbf9b199c5..728be4b7552e4b4a3446ccff6ad0f15beafb36e2 100644
+--- a/io/canvasmc/canvas/threadedregions/world/waypoints/PlayerWaypoints.java
++++ b/io/canvasmc/canvas/threadedregions/world/waypoints/PlayerWaypoints.java
+@@ -135,7 +135,7 @@ public final class PlayerWaypoints {
+                 final int base = i << 2;
+                 final float allowed = slack[base + 3];
+                 if (allowed > 0.0F) {
+-                    if (last == null || last == source.blockPosition()) {
++                    if (last == null || last == source.blockPosition() || this.isCurrent(i, source)) {
+                         final double dx = position.x - ownX - slack[base];
+                         final double dy = position.y - ownY - slack[base + 1];
+                         final double dz = position.z - ownZ - slack[base + 2];
+@@ -155,6 +155,18 @@ public final class PlayerWaypoints {
+         }
+     }
+ 
++    /**
++     * Whether the transmitter left the block it was seen in, but the client does not need to know.
++     */
++    private boolean isCurrent(final int index, final LivingEntity source) {
++        final BlockPos block = source.blockPosition();
++        if (this.connections[index] instanceof WaypointTransmitter.EntityBlockConnection connection && connection.canvas$isCurrent(block)) {
++            this.seen[index] = block;
++            return true;
++        }
++        return false;
++    }
++
+     /**
+      * The further away a transmitter is, the later its movements are looked at.
+      */
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 9c54baa48f47e81230e746d5cd1d7262046f26c2..a0f17e7d7eab773aeed4e9d5a5659f0c989a1823 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1267,8 +1267,8 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+             final ServerPlayer[] playersRaw = players.getRawDataUnchecked();
+ 
+             // Canvas start - only run the full update for players whose visibility changed
+-            if (this.getClass() == ChunkMap.TrackedEntity.class) {
+-                this.canvas$updateChangedPlayers(playersRaw, players.size());
++            if (this.getClass() == ChunkMap.TrackedEntity.class && this.seenBy instanceof io.canvasmc.canvas.util.TrackingPlayerSet seenBy) {
++                this.canvas$updateChangedPlayers(playersRaw, players.size(), seenBy);
+             } else {
+             // plugins may replace the tracker of an entity and expect updatePlayer to be called every tick
+             for (int i = 0, len = players.size(); i < len; ++i) {
+@@ -1318,11 +1318,13 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+          * <p>
+          * Diff on change: {@link #updatePlayer(ServerPlayer)}
+          */
+-        private void canvas$updateChangedPlayers(final ServerPlayer[] players, final int len) {
++        private void canvas$updateChangedPlayers(final ServerPlayer[] players, final int len, final io.canvasmc.canvas.util.TrackingPlayerSet seenBy) {
+             final Entity entity = this.entity;
+             final ServerLevel level = ChunkMap.this.level;
+             final ca.spottedleaf.moonrise.common.PlatformHooks platformHooks = ca.spottedleaf.moonrise.common.PlatformHooks.get();
+ 
++            int expected = 0; // players usually are in the same order in both lists
++
+             for (int i = 0; i < len;) {
+                 final int range = this.getEffectiveRange();
+                 final double entityX = entity.getX();
+@@ -1355,7 +1357,11 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                         }
+                     }
+ 
+-                    if (visible != this.seenBy.contains(player.connection)) {
++                    final int index = seenBy.indexOf(player.connection, expected);
++                    if (index >= 0) {
++                        expected = index + 1;
++                    }
++                    if (visible != (index >= 0)) {
+                         this.updatePlayer(player);
+                         break; // read the entity state again
+                     }
+diff --git a/net/minecraft/server/network/EventLoopGroupHolder.java b/net/minecraft/server/network/EventLoopGroupHolder.java
+index 9544eaee7e02d00226d957ea0b79cd1a1fb0c4d0..86d2edf84515945cfed0c63d94dad70c3757df5b 100644
+--- a/net/minecraft/server/network/EventLoopGroupHolder.java
++++ b/net/minecraft/server/network/EventLoopGroupHolder.java
+@@ -98,7 +98,12 @@ public abstract class EventLoopGroupHolder {
+     }
+ 
+     private ThreadFactory createThreadFactory() {
+-        return new ThreadFactoryBuilder().setNameFormat("Netty " + this.type + " IO #%d").setDaemon(true).setUncaughtExceptionHandler(new net.minecraft.DefaultUncaughtExceptionHandlerWithName(net.minecraft.server.MinecraftServer.LOGGER)).build(); // Paper
++        // Canvas start - let netty reuse its objects
++        // netty only recycles buffers and queue entries on threads which clean up their fast thread locals. on all others every
++        // write allocates new ones. this is also the type of thread that netty itself uses by default
++        final ThreadFactory fastThreadLocalThreads = task -> new io.netty.util.concurrent.FastThreadLocalThread(task);
++        return new ThreadFactoryBuilder().setThreadFactory(fastThreadLocalThreads).setNameFormat("Netty " + this.type + " IO #%d").setDaemon(true).setUncaughtExceptionHandler(new net.minecraft.DefaultUncaughtExceptionHandlerWithName(net.minecraft.server.MinecraftServer.LOGGER)).build(); // Paper
++        // Canvas end - let netty reuse its objects
+     }
+ 
+     protected abstract IoHandlerFactory ioHandlerFactory();
+diff --git a/net/minecraft/server/network/ServerConnectionListener.java b/net/minecraft/server/network/ServerConnectionListener.java
+index 82238881ce06874af8a9c1e4a0581be5088a8a9d..3851ef1342b8669e6c0971177d13e0068ef97cd9 100644
+--- a/net/minecraft/server/network/ServerConnectionListener.java
++++ b/net/minecraft/server/network/ServerConnectionListener.java
+@@ -90,6 +90,7 @@ public class ServerConnectionListener {
+                                     }
+ 
+                                     if (!disableFlushConsolidation) channel.pipeline().addFirst(new io.netty.handler.flush.FlushConsolidationHandler()); // Paper - Optimize network
++                                    if (!disableFlushConsolidation) channel.pipeline().addFirst(new io.canvasmc.canvas.network.SmallWriteCollector()); // Canvas - write small packets at once
+                                     ChannelPipeline pipeline = channel.pipeline().addLast(HandlerNames.TIMEOUT, new ReadTimeoutHandler(30));
+                                     if (ServerConnectionListener.this.server.repliesToStatus()) {
+                                         pipeline.addLast(HandlerNames.LEGACY_QUERY, new LegacyQueryHandler(ServerConnectionListener.this.getServer()));
+diff --git a/net/minecraft/world/waypoints/WaypointTransmitter.java b/net/minecraft/world/waypoints/WaypointTransmitter.java
+index b739fdb4b789abba0c87c6b705d714c813aebf37..758b68ae88648dc16fc404d57d6e61aefc8ea4b6 100644
+--- a/net/minecraft/world/waypoints/WaypointTransmitter.java
++++ b/net/minecraft/world/waypoints/WaypointTransmitter.java
+@@ -168,7 +168,7 @@ public interface WaypointTransmitter extends Waypoint {
+         @Override
+         public void update() {
+             BlockPos currentPosition = this.source.blockPosition();
+-            if (currentPosition.distManhattan(this.lastPosition) > (this.canvas$isTracked() ? 1 : 0)) { // Canvas - look at waypoints once per tick
++            if (!this.canvas$isCurrent(currentPosition)) { // Canvas - look at waypoints once per tick
+                 this.receiver.connection.send(ClientboundTrackedWaypointPacket.updateWaypointPosition(this.source.getUUID(), this.icon, currentPosition));
+                 this.lastPosition = currentPosition;
+             }
+@@ -176,6 +176,17 @@ public interface WaypointTransmitter extends Waypoint {
+ 
+         // Canvas start - look at waypoints once per tick
+         // A client that has the entity uses the position of the entity, unless it is more than 3 blocks away from the position sent last.
++        // Update it one block earlier.
++        private static final int TRACKED_DISTANCE = 2;
++
++        /**
++         * @return whether the client does not need to know that the source is at this position
++         */
++        public boolean canvas$isCurrent(final BlockPos position) {
++            final int distance = position.distManhattan(this.lastPosition);
++            return distance == 0 || distance <= TRACKED_DISTANCE && this.canvas$isTracked();
++        }
++
+         private boolean canvas$isTracked() {
+             net.minecraft.server.level.ChunkMap.TrackedEntity tracked = this.source.moonrise$getTrackedEntity();
+             return tracked != null
+@@ -191,7 +202,7 @@ public interface WaypointTransmitter extends Waypoint {
+ 
+         @Override
+         public boolean isBroken() {
+-            return WaypointTransmitter.BlockConnection.super.isBroken() || WaypointTransmitter.doesSourceIgnoreReceiver(this.source, this.receiver);
++            return WaypointTransmitter.BlockConnection.super.isBroken() && !this.canvas$isCurrent(this.source.blockPosition()) || WaypointTransmitter.doesSourceIgnoreReceiver(this.source, this.receiver); // Canvas - look at waypoints once per tick
+         }
+     }
+ 

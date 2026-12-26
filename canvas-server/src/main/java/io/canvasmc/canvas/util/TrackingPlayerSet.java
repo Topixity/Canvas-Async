@@ -28,6 +28,18 @@ public final class TrackingPlayerSet extends AbstractReferenceSet<ServerPlayerCo
         return this.list.getRawDataUnchecked();
     }
 
+    /**
+     * Like {@link #contains(Object)}, but tries the expected index first.
+     *
+     * @return the index of the connection, or a negative value
+     */
+    public int indexOf(final ServerPlayerConnection connection, final int expected) {
+        if (expected < this.list.size() && this.list.getUnchecked(expected) == connection) {
+            return expected;
+        }
+        return this.list.canvas$indexOf(connection);
+    }
+
     @Override
     public int size() {
         return this.list.size();
