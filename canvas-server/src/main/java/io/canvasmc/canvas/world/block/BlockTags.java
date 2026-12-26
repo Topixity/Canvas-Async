@@ -1,5 +1,6 @@
 package io.canvasmc.canvas.world.block;
 
+import io.canvasmc.canvas.world.entity.InsideBlockScan;
 import java.lang.reflect.Method;
 import net.minecraft.core.BlockPos;
 import net.minecraft.tags.FluidTags;
@@ -18,6 +19,7 @@ public final class BlockTags {
     public static final int LAVA = 0x04;
     public static final int CAN_HOLD_ANY_FLUID = 0x08;
     public static final int INTERACTS_WITH_PRECIPITATION = 0x10;
+    public static final int INERT_INSIDE = 0x100; // no fluid and no reaction to entities inside of it
 
     // the block never emits any redstone signal, neither of the signal getters has to be called
     public static final int NO_SIGNAL = 0x20;
@@ -56,6 +58,7 @@ public final class BlockTags {
             i |= CONSTANT_REDSTONE_CONDUCTOR;
             i |= state.isRedstoneConductor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO) ? REDSTONE_CONDUCTOR : 0;
         }
+        i |= InsideBlockScan.isInert(state) ? INERT_INSIDE : 0;
         return i;
     }
 

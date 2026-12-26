@@ -1,0 +1,924 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:52:59 +0100
+Subject: [PATCH] Optimise entity ticking, AI and collisions
+
+- Answer nearest player queries from the nearby player maps
+- Reject far targets before the expensive targeting checks
+- Keep pathfinding working memory per thread instead of per mob
+- Create rarely used per entity collections small or on first use
+- Skip the inside block traversal when no block near the entity can react
+- Check the activation tick before the region ownership in ActivationRange
+- Skip the per mob biome lookup in the spawn state for types without spawn costs
+- Stop the push query once enough entities are found
+- Widen the margin of the inside block scan
+- Give each thread its own targeting ranges in the brain sensors
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/io/papermc/paper/entity/activation/ActivationRange.java b/io/papermc/paper/entity/activation/ActivationRange.java
+index 984bebad25a734aec1808659fe69d9e23e58a86c..441f1dd79c81e94b40b76dd418101cd0e4a6f74c 100644
+--- a/io/papermc/paper/entity/activation/ActivationRange.java
++++ b/io/papermc/paper/entity/activation/ActivationRange.java
+@@ -170,6 +170,12 @@ public final class ActivationRange {
+             ((net.minecraft.server.level.ServerLevel)world).moonrise$getEntityLookup().getEntities((Entity)null, maxBB, entities, null); // Folia - region threading - bypass getEntities thread check, we perform a check on the entities later
+             final boolean tickMarkers = world.paperConfig().entities.markers.tick;
+             for (final Entity entity : entities) {
++                // Canvas start - skip entities another player has already activated
++                // for entities of other regions this may be a stale value, but these are skipped either way
++                if (currentTick <= entity.activatedTick) {
++                    continue;
++                }
++                // Canvas end - skip entities another player has already activated
+                 // Folia start - region threading
+                 if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(entity)) {
+                     continue;
+diff --git a/net/minecraft/server/level/ServerEntityGetter.java b/net/minecraft/server/level/ServerEntityGetter.java
+index 7316c756f1c228eef710219a659c79684d155183..8b7a16e00fc615ba28495ba7502616b8630316b0 100644
+--- a/net/minecraft/server/level/ServerEntityGetter.java
++++ b/net/minecraft/server/level/ServerEntityGetter.java
+@@ -54,13 +54,13 @@ public interface ServerEntityGetter extends EntityGetter {
+         LivingEntity nearestEntity = null;
+ 
+         for (LivingEntity entity : this.getEntitiesOfClass(LivingEntity.class, bb, e -> e.is(tag))) {
+-            if (targetConditions.test(this.getLevel(), source, entity)) {
+-                double distance = entity.distanceToSqr(x, y, z);
+-                if (distance < bestDistance) {
+-                    bestDistance = distance;
+-                    nearestEntity = entity;
+-                }
++            // Canvas start - only test entities that would be the new nearest one
++            double distance = entity.distanceToSqr(x, y, z);
++            if (distance < bestDistance && targetConditions.test(this.getLevel(), source, entity)) {
++                bestDistance = distance;
++                nearestEntity = entity;
+             }
++            // Canvas end - only test entities that would be the new nearest one
+         }
+ 
+         return nearestEntity;
+@@ -93,13 +93,13 @@ public interface ServerEntityGetter extends EntityGetter {
+         T result = null;
+ 
+         for (T entity : entities) {
+-            if (targetConditions.test(this.getLevel(), source, entity)) {
+-                double dist = entity.distanceToSqr(x, y, z);
+-                if (best == -1.0 || dist < best) {
+-                    best = dist;
+-                    result = entity;
+-                }
++            // Canvas start - only test entities that would be the new nearest one
++            double dist = entity.distanceToSqr(x, y, z);
++            if ((best == -1.0 || dist < best) && targetConditions.test(this.getLevel(), source, entity)) {
++                best = dist;
++                result = entity;
+             }
++            // Canvas end - only test entities that would be the new nearest one
+         }
+ 
+         return result;
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 4385feb6758ad64b0675d846b56daef8af552a29..598cc65314d0776072a5e88a50eaf688c399c705 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -407,9 +407,9 @@ public abstract class Entity
+     public net.kyori.adventure.util.TriState visualFire = net.kyori.adventure.util.TriState.NOT_SET; // Paper - improve visual fire API
+     private @Nullable BlockState inBlockState = null;
+     public static final int MAX_MOVEMENTS_HANDELED_PER_TICK = 100;
+-    private final ArrayDeque<Entity.Movement> movementThisTick = new ArrayDeque<>(100);
++    private final ArrayDeque<Entity.Movement> movementThisTick = new ArrayDeque<>(2); // Canvas - reduce memory per entity - rarely more than two, grows when needed
+     private final List<Entity.Movement> finalMovementsThisTick = new ObjectArrayList<>();
+-    private final LongSet visitedBlocks = new LongOpenHashSet();
++    private final LongSet visitedBlocks = new LongOpenHashSet(0); // Canvas - reduce memory per entity
+     protected final InsideBlockEffectApplier.StepBasedCollector insideEffectCollector = new InsideBlockEffectApplier.StepBasedCollector();
+     protected final InterpolationHandler interpolationHandler;
+     private CustomData customData = CustomData.EMPTY;
+@@ -1924,6 +1924,7 @@ public abstract class Entity
+ 
+     private void checkInsideBlocks(final List<Entity.Movement> movements, final InsideBlockEffectApplier.StepBasedCollector effectCollector) {
+         if (this.isAffectedByBlocks()) {
++            if (this.canvas$onlyInertBlocksInside(movements)) return; // Canvas - skip block traversal if nothing can react
+             LongSet visitedBlocks = this.visitedBlocks;
+ 
+             for (Entity.Movement movement : movements) {
+@@ -1952,6 +1953,26 @@ public abstract class Entity
+         }
+     }
+ 
++    // Canvas start - skip block traversal if nothing can react
++    private boolean canvas$onlyInertBlocksInside(final List<Entity.Movement> movements) {
++        if (io.canvasmc.canvas.world.entity.InsideBlockScan.tracksBlocks(this)
++            || this.level instanceof ServerLevel serverLevel
++                && serverLevel.getServer().debugSubscribers().hasAnySubscriberFor(DebugSubscriptions.ENTITY_BLOCK_INTERSECTIONS)) {
++            return false;
++        }
++        for (int i = 0, len = movements.size(); i < len; i++) {
++            Entity.Movement movement = movements.get(i);
++            // the steps along the single axes stay inside the hull of both boxes
++            if (!io.canvasmc.canvas.world.entity.InsideBlockScan.allInert(
++                this.level, this.makeBoundingBox(movement.from()), this.makeBoundingBox(movement.to())
++            )) {
++                return false;
++            }
++        }
++        return true;
++    }
++    // Canvas end - skip block traversal if nothing can react
++
+     private int checkInsideBlocks(
+         final Vec3 from,
+         final Vec3 to,
+diff --git a/net/minecraft/world/entity/EntityType.java b/net/minecraft/world/entity/EntityType.java
+index 9cd12e7781349a2d0b1dd2c41651409af1684db5..64613f53858acb1ec60da806e168570e34bc883a 100644
+--- a/net/minecraft/world/entity/EntityType.java
++++ b/net/minecraft/world/entity/EntityType.java
+@@ -58,6 +58,7 @@ public class EntityType<T extends Entity> implements EntityTypeTest<Entity, T>,
+     public static final Codec<EntityType<?>> CODEC = BuiltInRegistries.ENTITY_TYPE.byNameCodec();
+     public static final StreamCodec<RegistryFriendlyByteBuf, EntityType<?>> STREAM_CODEC = ByteBufCodecs.registry(Registries.ENTITY_TYPE);
+     public static final int NO_UPDATE_INTERVAL = Integer.MAX_VALUE;
++    public volatile boolean canvas$mayHaveSpawnCost; // Canvas - skip biome lookups for mobs without spawn costs - set if any loaded spawn settings have a cost for this type
+     private final EntityType.EntityFactory<T> factory;
+     private final MobCategory category;
+     private final TagKey<Block> immuneTo;
+diff --git a/net/minecraft/world/entity/InsideBlockEffectApplier.java b/net/minecraft/world/entity/InsideBlockEffectApplier.java
+index 7a51802a71a067484fd82eb2c48e75a8dacd9938..30ad9f0bbca61567d6d2636dad19b4a18d36cbb1 100644
+--- a/net/minecraft/world/entity/InsideBlockEffectApplier.java
++++ b/net/minecraft/world/entity/InsideBlockEffectApplier.java
+@@ -42,11 +42,15 @@ public interface InsideBlockEffectApplier {
+         private final it.unimi.dsi.fastutil.objects.ObjectArrayList<Consumer<Entity>> finalEffects = new it.unimi.dsi.fastutil.objects.ObjectArrayList<>();
+         private int lastStep = -1;
+ 
+-        public StepBasedCollector() {
+-            for (int i = 0; i < APPLY_ORDER.length; i++) {
+-                beforeEffectsInStep[i] = new it.unimi.dsi.fastutil.objects.ObjectArrayList<>(2);
+-                afterEffectsInStep[i] = new it.unimi.dsi.fastutil.objects.ObjectArrayList<>(2);
++        // the lists are created on first use, as almost no entity ever records such an effect
++        private static void record(
++            final it.unimi.dsi.fastutil.objects.ObjectArrayList<Consumer<Entity>>[] lists, final InsideBlockEffectType type, final Consumer<Entity> effect
++        ) {
++            it.unimi.dsi.fastutil.objects.ObjectArrayList<Consumer<Entity>> list = lists[type.ordinal()];
++            if (list == null) {
++                lists[type.ordinal()] = list = new it.unimi.dsi.fastutil.objects.ObjectArrayList<>(2);
+             }
++            list.add(effect);
+         }
+ 
+         public void advanceStep(final int step, net.minecraft.core.BlockPos pos) {
+@@ -105,7 +109,7 @@ public interface InsideBlockEffectApplier {
+ 
+             for (int i = 0; i < len; i++) {
+                 List<Consumer<Entity>> beforeList = this.beforeEffectsInStep[i];
+-                if (!beforeList.isEmpty()) {
++                if (beforeList != null && !beforeList.isEmpty()) {
+                     finalList.addAll(beforeList);
+                     beforeList.clear();
+                 }
+@@ -117,7 +121,7 @@ public interface InsideBlockEffectApplier {
+                 }
+ 
+                 List<Consumer<Entity>> afterList = this.afterEffectsInStep[i];
+-                if (!afterList.isEmpty()) {
++                if (afterList != null && !afterList.isEmpty()) {
+                     finalList.addAll(afterList);
+                     afterList.clear();
+                 }
+@@ -131,12 +135,12 @@ public interface InsideBlockEffectApplier {
+ 
+         @Override
+         public void runBefore(final InsideBlockEffectType type, final Consumer<Entity> effect) {
+-            beforeEffectsInStep[type.ordinal()].add(effect);
++            record(this.beforeEffectsInStep, type, effect);
+         }
+ 
+         @Override
+         public void runAfter(final InsideBlockEffectType type, final Consumer<Entity> effect) {
+-            afterEffectsInStep[type.ordinal()].add(effect);
++            record(this.afterEffectsInStep, type, effect);
+         }
+ 
+         // Paper start - track position inside effect was triggered on
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index 450e93dbcaab136b093018421499635851fa1d84..7116dd8b366c2f742ed1c0f827dffa6a197b2fe7 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -1098,6 +1098,8 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         }
+     }
+ 
++    public static final double canvas$MAX_VISIBILITY_PERCENT = 10.0; // Canvas - reject far targets before the expensive checks
++
+     public double getVisibilityPercent(final ServerLevel serverLevel, final @Nullable Entity targetingEntity) {
+         double visibilityPercent = 1.0;
+         if (this.isDiscrete()) {
+@@ -1126,7 +1128,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             }
+         }
+ 
+-        return Mth.clamp(visibilityPercent, 0.0, 10.0);
++        return Mth.clamp(visibilityPercent, 0.0, canvas$MAX_VISIBILITY_PERCENT); // Canvas - reject far targets before the expensive checks
+     }
+ 
+     public boolean canAttack(final LivingEntity target) {
+@@ -3954,6 +3956,29 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     protected void serverAiStep() {
+     }
+ 
++    // Canvas start - limit push query in crowds
++    /**
++     * Collects only as many entities as {@link #pushEntities} can use: the collision cap for the pushes, and enough
++     * entities that are not passengers to decide whether the cramming limit is exceeded.
++     */
++    private List<Entity> canvas$getPushableEntities(final int maxCramming) {
++        int limit = Math.max(maxCramming, this.level().paperConfig().collisions.maxEntityCollisions);
++        List<Entity> entities = this.level().canvas$getPushableEntities(this, this.getBoundingBox(), limit);
++        if (entities.size() < limit || maxCramming <= 0) {
++            return entities;
++        }
++
++        int count = 0;
++        for (Entity entity : entities) {
++            if (!entity.isPassenger()) {
++                count++;
++            }
++        }
++        // passengers do not count for cramming, the entities behind the limit could change the result
++        return count >= maxCramming ? entities : this.level().getPushableEntities(this, this.getBoundingBox());
++    }
++    // Canvas end - limit push query in crowds
++
+     protected void pushEntities() {
+         // Canvas start - only players push config
+         io.canvasmc.canvas.WorldConfig.Entities.EntityCollisionMode collisionMode = level().canvasConfig().entities.entityCollisionMode;
+@@ -3979,7 +4004,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         // Canvas start - only players push config
+         List<? extends Entity> pushableEntities = collisionMode.onlyPlayersPushable() ?
+             this.level().canvas$getIntersectingPlayers(this, this.getBoundingBox(), EntitySelector.pushableBy(this))
+-            : this.level().getPushableEntities(this, this.getBoundingBox());
++            : this.canvas$getPushableEntities(maxCramming); // Canvas - limit push query in crowds
+         // Canvas end - only players push config
+         if (!pushableEntities.isEmpty()) {
+             if (this.level() instanceof ServerLevel serverLevel) {
+diff --git a/net/minecraft/world/entity/ai/attributes/AttributeMap.java b/net/minecraft/world/entity/ai/attributes/AttributeMap.java
+index 68bad6752bd313ca3ebde7fd4e3b2c46c5dee3ef..681083fd132dbbfff5fdf45716f4dd0c72dd8e63 100644
+--- a/net/minecraft/world/entity/ai/attributes/AttributeMap.java
++++ b/net/minecraft/world/entity/ai/attributes/AttributeMap.java
+@@ -14,9 +14,9 @@ import net.minecraft.resources.Identifier;
+ import org.jspecify.annotations.Nullable;
+ 
+ public class AttributeMap {
+-    private final Map<Holder<Attribute>, AttributeInstance> attributes = new Object2ObjectOpenHashMap<>();
+-    private final Set<AttributeInstance> attributesToSync = new ObjectOpenHashSet<>();
+-    private final Set<AttributeInstance> attributesToUpdate = new ObjectOpenHashSet<>();
++    private final Map<Holder<Attribute>, AttributeInstance> attributes = new Object2ObjectOpenHashMap<>(4); // Canvas - reduce memory per entity
++    private final Set<AttributeInstance> attributesToSync = new ObjectOpenHashSet<>(0); // Canvas - reduce memory per entity
++    private final Set<AttributeInstance> attributesToUpdate = new ObjectOpenHashSet<>(0); // Canvas - reduce memory per entity
+     private final AttributeSupplier supplier;
+ 
+     public AttributeMap(final AttributeSupplier supplier) {
+diff --git a/net/minecraft/world/entity/ai/sensing/Sensing.java b/net/minecraft/world/entity/ai/sensing/Sensing.java
+index 726700483d6fe57ddd49747e332dca808b4eaede..af23774ee3cd0d082efa8af2c85dcd1817977724 100644
+--- a/net/minecraft/world/entity/ai/sensing/Sensing.java
++++ b/net/minecraft/world/entity/ai/sensing/Sensing.java
+@@ -7,8 +7,8 @@ import net.minecraft.world.entity.Mob;
+ 
+ public class Sensing {
+     private final Mob mob;
+-    private final IntSet seen = new IntOpenHashSet();
+-    private final IntSet unseen = new IntOpenHashSet();
++    private final IntSet seen = new IntOpenHashSet(2); // Canvas - reduce memory per entity
++    private final IntSet unseen = new IntOpenHashSet(2); // Canvas - reduce memory per entity
+ 
+     public Sensing(final Mob mob) {
+         this.mob = mob;
+diff --git a/net/minecraft/world/entity/ai/sensing/Sensor.java b/net/minecraft/world/entity/ai/sensing/Sensor.java
+index 745f26d36a30a9f570bc989b97002c2723db4ba8..b1f95d039bce5d90c3729e6f9e40380413c8c2e7 100644
+--- a/net/minecraft/world/entity/ai/sensing/Sensor.java
++++ b/net/minecraft/world/entity/ai/sensing/Sensor.java
+@@ -13,19 +13,22 @@ import net.minecraft.world.entity.ai.targeting.TargetingConditions;
+ public abstract class Sensor<E extends LivingEntity> {
+     private static final int DEFAULT_SCAN_RATE = 20;
+     private static final int DEFAULT_TARGETING_RANGE = 16;
+-    private static final TargetingConditions TARGET_CONDITIONS = TargetingConditions.forNonCombat().range(16.0);
+-    private static final TargetingConditions TARGET_CONDITIONS_IGNORE_INVISIBILITY_TESTING = TargetingConditions.forNonCombat()
+-        .range(16.0)
+-        .ignoreInvisibilityTesting();
+-    private static final TargetingConditions ATTACK_TARGET_CONDITIONS = TargetingConditions.forCombat().range(16.0);
+-    private static final TargetingConditions ATTACK_TARGET_CONDITIONS_IGNORE_INVISIBILITY_TESTING = TargetingConditions.forCombat()
+-        .range(16.0)
+-        .ignoreInvisibilityTesting();
+-    private static final TargetingConditions ATTACK_TARGET_CONDITIONS_IGNORE_LINE_OF_SIGHT = TargetingConditions.forCombat().range(16.0).ignoreLineOfSight();
+-    private static final TargetingConditions ATTACK_TARGET_CONDITIONS_IGNORE_INVISIBILITY_AND_LINE_OF_SIGHT = TargetingConditions.forCombat()
+-        .range(16.0)
+-        .ignoreLineOfSight()
+-        .ignoreInvisibilityTesting();
++    // Canvas start - per thread targeting conditions
++    // the range is set to the follow range of the mob before each scan, regions must not overwrite the one of another
++    private static final ThreadLocal<Sensor.TargetingRanges> TARGETING = ThreadLocal.withInitial(Sensor.TargetingRanges::new);
++
++    private static final class TargetingRanges {
++        private final TargetingConditions target = TargetingConditions.forNonCombat().range(16.0);
++        private final TargetingConditions targetIgnoreInvisibility = TargetingConditions.forNonCombat().range(16.0).ignoreInvisibilityTesting();
++        private final TargetingConditions attack = TargetingConditions.forCombat().range(16.0);
++        private final TargetingConditions attackIgnoreInvisibility = TargetingConditions.forCombat().range(16.0).ignoreInvisibilityTesting();
++        private final TargetingConditions attackIgnoreLineOfSight = TargetingConditions.forCombat().range(16.0).ignoreLineOfSight();
++        private final TargetingConditions attackIgnoreInvisibilityAndLineOfSight = TargetingConditions.forCombat()
++            .range(16.0)
++            .ignoreLineOfSight()
++            .ignoreInvisibilityTesting();
++    }
++    // Canvas end - per thread targeting conditions
+     private final int scanRate;
+     private long timeToTick;
+     private final String configKey; // Paper - configurable sensor tick rate and timings
+@@ -59,13 +62,14 @@ public abstract class Sensor<E extends LivingEntity> {
+     }
+ 
+     private void updateTargetingConditionRanges(final E body) {
++        Sensor.TargetingRanges ranges = TARGETING.get(); // Canvas - per thread targeting conditions
+         double followRange = body.getAttributeValue(Attributes.FOLLOW_RANGE);
+-        TARGET_CONDITIONS.range(followRange);
+-        TARGET_CONDITIONS_IGNORE_INVISIBILITY_TESTING.range(followRange);
+-        ATTACK_TARGET_CONDITIONS.range(followRange);
+-        ATTACK_TARGET_CONDITIONS_IGNORE_INVISIBILITY_TESTING.range(followRange);
+-        ATTACK_TARGET_CONDITIONS_IGNORE_LINE_OF_SIGHT.range(followRange);
+-        ATTACK_TARGET_CONDITIONS_IGNORE_INVISIBILITY_AND_LINE_OF_SIGHT.range(followRange);
++        ranges.target.range(followRange);
++        ranges.targetIgnoreInvisibility.range(followRange);
++        ranges.attack.range(followRange);
++        ranges.attackIgnoreInvisibility.range(followRange);
++        ranges.attackIgnoreLineOfSight.range(followRange);
++        ranges.attackIgnoreInvisibilityAndLineOfSight.range(followRange);
+     }
+ 
+     protected abstract void doTick(final ServerLevel level, final E body);
+@@ -73,15 +77,17 @@ public abstract class Sensor<E extends LivingEntity> {
+     public abstract Set<MemoryModuleType<?>> requires();
+ 
+     public static boolean isEntityTargetable(final ServerLevel level, final LivingEntity body, final LivingEntity entity) {
++        Sensor.TargetingRanges ranges = TARGETING.get(); // Canvas - per thread targeting conditions
+         return body.getBrain().isMemoryValue(MemoryModuleType.ATTACK_TARGET, entity)
+-            ? TARGET_CONDITIONS_IGNORE_INVISIBILITY_TESTING.test(level, body, entity)
+-            : TARGET_CONDITIONS.test(level, body, entity);
++            ? ranges.targetIgnoreInvisibility.test(level, body, entity)
++            : ranges.target.test(level, body, entity);
+     }
+ 
+     public static boolean isEntityAttackable(final ServerLevel level, final LivingEntity body, final LivingEntity target) {
++        Sensor.TargetingRanges ranges = TARGETING.get(); // Canvas - per thread targeting conditions
+         return body.getBrain().isMemoryValue(MemoryModuleType.ATTACK_TARGET, target)
+-            ? ATTACK_TARGET_CONDITIONS_IGNORE_INVISIBILITY_TESTING.test(level, body, target)
+-            : ATTACK_TARGET_CONDITIONS.test(level, body, target);
++            ? ranges.attackIgnoreInvisibility.test(level, body, target)
++            : ranges.attack.test(level, body, target);
+     }
+ 
+     public static BiPredicate<ServerLevel, LivingEntity> wasEntityAttackableLastNTicks(final LivingEntity body, final int ticks) {
+@@ -89,9 +95,10 @@ public abstract class Sensor<E extends LivingEntity> {
+     }
+ 
+     public static boolean isEntityAttackableIgnoringLineOfSight(final ServerLevel level, final LivingEntity body, final LivingEntity target) {
++        Sensor.TargetingRanges ranges = TARGETING.get(); // Canvas - per thread targeting conditions
+         return body.getBrain().isMemoryValue(MemoryModuleType.ATTACK_TARGET, target)
+-            ? ATTACK_TARGET_CONDITIONS_IGNORE_INVISIBILITY_AND_LINE_OF_SIGHT.test(level, body, target)
+-            : ATTACK_TARGET_CONDITIONS_IGNORE_LINE_OF_SIGHT.test(level, body, target);
++            ? ranges.attackIgnoreInvisibilityAndLineOfSight.test(level, body, target)
++            : ranges.attackIgnoreLineOfSight.test(level, body, target);
+     }
+ 
+     public static <T, U> BiPredicate<T, U> rememberPositives(final int invocations, final BiPredicate<T, U> predicate) {
+diff --git a/net/minecraft/world/entity/ai/targeting/TargetingConditions.java b/net/minecraft/world/entity/ai/targeting/TargetingConditions.java
+index 999a698b1e828be97180271dd5a9605fa5345b84..c596f3a38e782cf40a1d90434790585e1c9880e7 100644
+--- a/net/minecraft/world/entity/ai/targeting/TargetingConditions.java
++++ b/net/minecraft/world/entity/ai/targeting/TargetingConditions.java
+@@ -60,6 +60,15 @@ public class TargetingConditions {
+         if (targeter == target) {
+             return false;
+         }
++        // Canvas start - reject far targets before the expensive checks
++        // the visibility only lowers or raises the range within [0, MAX_VISIBILITY_PERCENT], so anything further than that fails the range check below
++        if (targeter != null && this.range > 0.0) {
++            final double maxDistance = Math.max(this.testInvisible ? this.range * LivingEntity.canvas$MAX_VISIBILITY_PERCENT : this.range, MIN_VISIBILITY_DISTANCE_FOR_INVISIBLE_TARGET);
++            if (targeter.distanceToSqr(target.getX(), target.getY(), target.getZ()) > maxDistance * maxDistance) {
++                return false;
++            }
++        }
++        // Canvas end - reject far targets before the expensive checks
+         // Canvas start - region threading
+ 
+         if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(target)) {
+diff --git a/net/minecraft/world/level/EntityGetter.java b/net/minecraft/world/level/EntityGetter.java
+index c10b999fb05d5c0d257f4e5f787e2f8a9af1731c..26f4d929b82697b3c71b7a5383d803e74e18e980 100644
+--- a/net/minecraft/world/level/EntityGetter.java
++++ b/net/minecraft/world/level/EntityGetter.java
+@@ -125,6 +125,11 @@ public interface EntityGetter extends ca.spottedleaf.moonrise.patches.chunk_syst
+     // Paper end - Affects Spawning API
+ 
+     default @Nullable Player getNearestPlayer(final double x, final double y, final double z, final double range, final @Nullable Predicate<Entity> predicate) {
++        // Canvas start - nearest player lookup through the nearby players map
++        if (this instanceof net.minecraft.server.level.ServerLevel serverLevel) {
++            return io.canvasmc.canvas.world.entity.NearestPlayerLookup.find(serverLevel, x, y, z, range, predicate);
++        }
++        // Canvas end - nearest player lookup through the nearby players map
+         double best = -1.0;
+         Player result = null;
+ 
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index f71b519fd5e6ca0b89622c6df13fe5fbf7f789cb..0fcb44bf937e353c6fda87203dab5054f841c88a 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -2181,6 +2181,22 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+     public List<Entity> getPushableEntities(final Entity pusher, final AABB boundingBox) {
+         return this.getEntities(pusher, boundingBox, EntitySelector.pushableBy(pusher));
+     }
++
++    // Canvas start - limit push query in crowds
++    /**
++     * The first entities of {@link #getPushableEntities}, in the same order, up to the limit.
++     */
++    public List<Entity> canvas$getPushableEntities(final Entity pusher, final AABB boundingBox, final int limit) {
++        ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread((ServerLevel)this, boundingBox, "Cannot getEntities asynchronously");
++        final Predicate<Entity> selector = EntitySelector.pushableBy(pusher);
++        final List<Entity> ret = new java.util.ArrayList<>();
++        this.moonrise$getEntityLookup().getEntities(pusher, boundingBox, ret, selector, limit);
++        if (ret.size() < limit) {
++            ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities(this, pusher, boundingBox, selector, ret);
++        }
++        return ret;
++    }
++    // Canvas end - limit push query in crowds
+     // Canvas start - only players push config
+ 
+     public it.unimi.dsi.fastutil.objects.ObjectArrayList<net.minecraft.server.level.ServerPlayer> canvas$getIntersectingPlayers(Entity calling, AABB boundingBox, Predicate<Entity> predicate) {
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index 69b8584ba9c3d7dae009cbf1dd25f5e2cd327eb6..22cae2eb9be9061fb2a18a06493e6cbdb9351c48 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -133,7 +133,7 @@ public final class NaturalSpawner {
+ 
+                     // Note: this should be safe, this only effects the rate of spawning, and specifically for a
+                     // few mobs for a few nether biomes, so farms shouldn't be impacted
+-                    if (!perPlayerMobSpawning || !shouldSkipBecauseOfLimit) {
++                    if (entity.getType().canvas$mayHaveSpawnCost && (!perPlayerMobSpawning || !shouldSkipBecauseOfLimit)) { // Canvas - skip biome lookups for mobs without spawn costs
+                         // only do this lookup if we aren't using per-player spawns(since we skip above), and
+                         // if we are doing per-player mob spawning and not over the limit yet
+                         MobSpawnSettings naturalMobSpawns = level.environmentAttributes().getValue(EnvironmentAttributes.NATURAL_MOB_SPAWNS, pos);
+@@ -341,6 +341,9 @@ public final class NaturalSpawner {
+         // the pos is literally in bounds of this chunk, don't fetch the chunk again
+         BlockState state = chunk.getBlockStateFinal(start.getX(), start.getY(), start.getZ());
+         if (!state.isRedstoneConductor(chunk, start)) { // Paper - don't load chunks for mob spawn
++            // all positions below are within this chunk
++            final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.server.level.ServerPlayer> nearbyPlayers = level.moonrise$getNearbyPlayers()
++                .getPlayers(chunk.getPos(), ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.SPAWN_RANGE);
+     // Canvas end - optimize natural spawning
+             BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+             int clusterSize = 0;
+@@ -375,7 +378,7 @@ public final class NaturalSpawner {
+                     double xx = x + 0.5;
+                     double zz = z + 0.5;
+                     // Canvas start - cheaper nearest player check for spawning
+-                    double nearestPlayerDistanceSqr = canvas$nearestPlayerDistanceSqr(regionizedWorldData, xx, yStart, zz);
++                    double nearestPlayerDistanceSqr = io.canvasmc.canvas.world.entity.NearestPlayerLookup.distanceSqrForSpawning(level, nearbyPlayers, xx, yStart, zz, 576.0); // see isRightDistanceToPlayerAndSpawnPoint
+                     if (nearestPlayerDistanceSqr != -1.0) {
+                     // Canvas end - cheaper nearest player check for spawning
+                         if (border.isWithinBounds(pos) && isRightDistanceToPlayerAndSpawnPoint(level, chunk, pos, nearestPlayerDistanceSqr)) { // Paper - don't load chunks for mob spawn // Canvas - reduce chunk lookups
+@@ -444,33 +447,6 @@ public final class NaturalSpawner {
+         }
+     }
+ 
+-    // Canvas start - cheaper nearest player check for spawning
+-    private static double canvas$nearestPlayerDistanceSqr(
+-        final io.papermc.paper.threadedregions.RegionizedWorldData regionizedWorldData, final double x, final double y, final double z
+-    ) {
+-        double nearest = -1.0;
+-        for (final net.minecraft.server.level.ServerPlayer player : regionizedWorldData.getLocalPlayers()) {
+-            if (player.isSpectator()) {
+-                continue;
+-            }
+-
+-            final double dx = player.getX() - x;
+-            final double dy = player.getY() - y;
+-            final double dz = player.getZ() - z;
+-            final double distance = dx * dx + dy * dy + dz * dz;
+-            if (nearest == -1.0 || distance < nearest) {
+-                nearest = distance;
+-                if (distance <= 576.0) {
+-                    // see isRightDistanceToPlayerAndSpawnPoint
+-                    break;
+-                }
+-            }
+-        }
+-
+-        return nearest;
+-    }
+-
+-    // Canvas end - cheaper nearest player check for spawning
+     private static boolean isRightDistanceToPlayerAndSpawnPoint(
+         final ServerLevel level, final ChunkAccess chunk, final BlockPos.MutableBlockPos pos, final double nearestPlayerDistanceSqr
+     ) {
+diff --git a/net/minecraft/world/level/biome/MobSpawnSettings.java b/net/minecraft/world/level/biome/MobSpawnSettings.java
+index f386dc61780326705f7fe0078a49474ebbd38bca..968ebabe3a9ed6c0cce7191f04526dd023fc6be7 100644
+--- a/net/minecraft/world/level/biome/MobSpawnSettings.java
++++ b/net/minecraft/world/level/biome/MobSpawnSettings.java
+@@ -62,6 +62,11 @@ public class MobSpawnSettings {
+     ) {
+         this.spawnsByCategory = ImmutableMap.copyOf(spawnsByCategory);
+         this.mobSpawnCosts = ImmutableMap.copyOf(mobSpawnCosts);
++        // Canvas start - skip biome lookups for mobs without spawn costs
++        for (EntityType<?> type : this.mobSpawnCosts.keySet()) {
++            type.canvas$mayHaveSpawnCost = true;
++        }
++        // Canvas end - skip biome lookups for mobs without spawn costs
+     }
+ 
+     public WeightedList<MobSpawnSettings.SpawnerData> getMobsToSpawn(final MobCategory category) {
+diff --git a/net/minecraft/world/level/pathfinder/BinaryHeap.java b/net/minecraft/world/level/pathfinder/BinaryHeap.java
+index 2cb6d1322e44a683e790f9ff4d989aea3b9472b1..bf01652b11d77ef2c6a3ac6d9b3849748ba9022d 100644
+--- a/net/minecraft/world/level/pathfinder/BinaryHeap.java
++++ b/net/minecraft/world/level/pathfinder/BinaryHeap.java
+@@ -27,6 +27,14 @@ public class BinaryHeap {
+         this.size = 0;
+     }
+ 
++    // Canvas start - per thread pathfinding memory
++    void canvas$reset() {
++        // entries at size and above are nulled by the removals
++        Arrays.fill(this.heap, 0, this.size, null);
++        this.size = 0;
++    }
++    // Canvas end - per thread pathfinding memory
++
+     public Node peek() {
+         return this.heap[0];
+     }
+diff --git a/net/minecraft/world/level/pathfinder/FlyNodeEvaluator.java b/net/minecraft/world/level/pathfinder/FlyNodeEvaluator.java
+index 95985269148e290fed45dd55f5472db9ca8a000b..ec2e2668d723ccde62fead7ea27f7ca6d6158b98 100644
+--- a/net/minecraft/world/level/pathfinder/FlyNodeEvaluator.java
++++ b/net/minecraft/world/level/pathfinder/FlyNodeEvaluator.java
+@@ -1,7 +1,5 @@
+ package net.minecraft.world.level.pathfinder;
+ 
+-import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+ import java.util.List;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.util.Mth;
+@@ -13,7 +11,6 @@ import net.minecraft.world.phys.AABB;
+ import org.jspecify.annotations.Nullable;
+ 
+ public class FlyNodeEvaluator extends WalkNodeEvaluator {
+-    private final Long2ObjectMap<PathType> pathTypeByPosCache = new Long2ObjectOpenHashMap<>();
+     private static final float SMALL_MOB_SIZE = 1.0F;
+     private static final float SMALL_MOB_INFLATED_START_NODE_BOUNDING_BOX = 1.1F;
+     private static final int MAX_START_NODE_CANDIDATES = 10;
+@@ -21,14 +18,12 @@ public class FlyNodeEvaluator extends WalkNodeEvaluator {
+     @Override
+     public void prepare(final PathNavigationRegion level, final Mob entity) {
+         super.prepare(level, entity);
+-        this.pathTypeByPosCache.clear();
+         entity.onPathfindingStart();
+     }
+ 
+     @Override
+     public void done() {
+         this.mob.onPathfindingDone();
+-        this.pathTypeByPosCache.clear();
+         super.done();
+     }
+ 
+@@ -282,7 +277,7 @@ public class FlyNodeEvaluator extends WalkNodeEvaluator {
+ 
+     @Override
+     protected PathType getCachedPathType(final int x, final int y, final int z) {
+-        return this.pathTypeByPosCache.computeIfAbsent(BlockPos.asLong(x, y, z), key -> this.getPathTypeOfMob(this.currentContext, x, y, z, this.mob));
++        return this.canvas$scratch().pathTypes.computeIfAbsent(BlockPos.asLong(x, y, z), key -> this.getPathTypeOfMob(this.currentContext, x, y, z, this.mob));
+     }
+ 
+     @Override
+diff --git a/net/minecraft/world/level/pathfinder/NodeEvaluator.java b/net/minecraft/world/level/pathfinder/NodeEvaluator.java
+index f4a30761483c4032b5942f84df7706b10976cb5d..1836d6510c2ea247d7fd0bb2d418dc24887d340c 100644
+--- a/net/minecraft/world/level/pathfinder/NodeEvaluator.java
++++ b/net/minecraft/world/level/pathfinder/NodeEvaluator.java
+@@ -1,7 +1,7 @@
+ package net.minecraft.world.level.pathfinder;
+ 
+ import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
+-import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
++import it.unimi.dsi.fastutil.ints.Int2ObjectMaps;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.tags.BlockTags;
+ import net.minecraft.util.Mth;
+@@ -10,11 +10,33 @@ import net.minecraft.world.level.PathNavigationRegion;
+ import net.minecraft.world.level.block.Blocks;
+ import net.minecraft.world.level.block.CampfireBlock;
+ import net.minecraft.world.level.block.state.BlockState;
++import org.jspecify.annotations.Nullable;
+ 
+ public abstract class NodeEvaluator {
+     protected PathfindingContext currentContext;
+     protected Mob mob;
+-    protected final Int2ObjectMap<Node> nodes = new Int2ObjectOpenHashMap<>();
++    // Canvas start - per thread pathfinding memory
++    protected Int2ObjectMap<Node> nodes = Int2ObjectMaps.emptyMap(); // only valid between prepare and done
++    private @Nullable PathfindingScratch canvas$scratch;
++
++    final PathfindingScratch canvas$scratch() {
++        PathfindingScratch scratch = this.canvas$scratch;
++        if (scratch == null) {
++            this.canvas$scratch = scratch = PathfindingScratch.take();
++            this.nodes = scratch.nodes;
++        }
++        return scratch;
++    }
++
++    final void canvas$releaseScratch() {
++        PathfindingScratch scratch = this.canvas$scratch;
++        if (scratch != null) {
++            this.canvas$scratch = null;
++            this.nodes = Int2ObjectMaps.emptyMap();
++            scratch.release();
++        }
++    }
++    // Canvas end - per thread pathfinding memory
+     protected int entityWidth;
+     protected int entityHeight;
+     protected int entityDepth;
+@@ -26,7 +48,8 @@ public abstract class NodeEvaluator {
+     public void prepare(final PathNavigationRegion level, final Mob entity) {
+         this.currentContext = new PathfindingContext(level, entity);
+         this.mob = entity;
+-        this.nodes.clear();
++        this.canvas$releaseScratch(); // Canvas - per thread pathfinding memory - left over from a search that was not finished
++        this.canvas$scratch(); // Canvas - per thread pathfinding memory
+         this.entityWidth = Mth.floor(entity.getBbWidth() + 1.0F);
+         this.entityHeight = Mth.floor(entity.getBbHeight() + 1.0F);
+         this.entityDepth = Mth.floor(entity.getBbWidth() + 1.0F);
+@@ -35,6 +58,7 @@ public abstract class NodeEvaluator {
+     public void done() {
+         this.currentContext = null;
+         this.mob = null;
++        this.canvas$releaseScratch(); // Canvas - per thread pathfinding memory
+     }
+ 
+     protected Node getNode(final BlockPos pos) {
+@@ -42,7 +66,7 @@ public abstract class NodeEvaluator {
+     }
+ 
+     protected Node getNode(final int x, final int y, final int z) {
+-        return this.nodes.computeIfAbsent(Node.createHash(x, y, z), k -> new Node(x, y, z));
++        return this.canvas$scratch().nodes.computeIfAbsent(Node.createHash(x, y, z), k -> new Node(x, y, z));
+     }
+ 
+     public abstract Node getStart();
+diff --git a/net/minecraft/world/level/pathfinder/PathFinder.java b/net/minecraft/world/level/pathfinder/PathFinder.java
+index 627588f04594c3f011f2be0046371c3990ec6e8d..ef1689e9aaf386329e4b4f8bd8422cfc00345284 100644
+--- a/net/minecraft/world/level/pathfinder/PathFinder.java
++++ b/net/minecraft/world/level/pathfinder/PathFinder.java
+@@ -18,10 +18,8 @@ import org.jspecify.annotations.Nullable;
+ 
+ public class PathFinder {
+     private static final float FUDGING = 1.5F;
+-    private final Node[] neighbors = new Node[32];
+     private int maxVisitedNodes;
+     public final NodeEvaluator nodeEvaluator;
+-    private final BinaryHeap openSet = new BinaryHeap();
+     private BooleanSupplier captureDebug = () -> false;
+ 
+     public PathFinder(final NodeEvaluator nodeEvaluator, final int maxVisitedNodes) {
+@@ -45,7 +43,7 @@ public class PathFinder {
+         final int reachRange,
+         final float maxVisitedNodesMultiplier
+     ) {
+-        this.openSet.clear();
++        try { // Canvas - per thread pathfinding memory
+         this.nodeEvaluator.prepare(level, entity);
+         Node from = this.nodeEvaluator.getStart();
+         if (from == null) {
+@@ -61,29 +59,39 @@ public class PathFinder {
+         Path path = this.findPath(from, tos, maxPathLength, reachRange, maxVisitedNodesMultiplier);
+         this.nodeEvaluator.done();
+         return path;
++        // Canvas start - per thread pathfinding memory
++        } finally {
++            this.nodeEvaluator.canvas$releaseScratch(); // no-op after done, covers a missing start node, errors and evaluators that do not call super
++        }
++        // Canvas end - per thread pathfinding memory
+     }
+ 
+     private @Nullable Path findPath(
+         final Node from, final List<Map.Entry<Target, BlockPos>> targets, final float maxPathLength, final int reachRange, final float maxVisitedNodesMultiplier // Paper - optimize collection
+     ) {
+         //Set<Target> targets = targetMap.keySet(); // Paper - unused
++        // Canvas start - per thread pathfinding memory
++        final PathfindingScratch scratch = this.nodeEvaluator.canvas$scratch();
++        final BinaryHeap openSet = scratch.openSet;
++        final Node[] neighbors = scratch.neighbors;
++        // Canvas end - per thread pathfinding memory
+         from.g = 0.0F;
+         from.h = this.getBestH(from, targets);
+         from.f = from.h;
+-        this.openSet.clear();
+-        this.openSet.insert(from);
++        openSet.clear();
++        openSet.insert(from);
+         boolean captureDebug = this.captureDebug.getAsBoolean();
+         Set<Node> closedSet = captureDebug ? new HashSet<>() : Set.of();
+         int count = 0;
+         List<Map.Entry<Target, BlockPos>> reachedTargets = Lists.newArrayListWithExpectedSize(targets.size()); // Paper - optimize collection
+         int maxVisitedNodesAdjusted = (int)(this.maxVisitedNodes * maxVisitedNodesMultiplier);
+ 
+-        while (!this.openSet.isEmpty()) {
++        while (!openSet.isEmpty()) {
+             if (++count >= maxVisitedNodesAdjusted) {
+                 break;
+             }
+ 
+-            Node current = this.openSet.pop();
++            Node current = openSet.pop();
+             current.closed = true;
+ 
+             // Paper start - Perf: remove streams and optimize collection
+@@ -106,10 +114,10 @@ public class PathFinder {
+             }
+ 
+             if (!(current.distanceTo(from) >= maxPathLength)) {
+-                int neighborCount = this.nodeEvaluator.getNeighbors(this.neighbors, current);
++                int neighborCount = this.nodeEvaluator.getNeighbors(neighbors, current);
+ 
+                 for (int i = 0; i < neighborCount; i++) {
+-                    Node neighbor = this.neighbors[i];
++                    Node neighbor = neighbors[i];
+                     float distance = this.distance(current, neighbor);
+                     neighbor.walkedDistance = current.walkedDistance + distance;
+                     float tentativeGScore = current.g + distance + neighbor.costMalus;
+@@ -118,10 +126,10 @@ public class PathFinder {
+                         neighbor.g = tentativeGScore;
+                         neighbor.h = this.getBestH(neighbor, targets) * 1.5F;
+                         if (neighbor.inOpenSet()) {
+-                            this.openSet.changeCost(neighbor, neighbor.g + neighbor.h);
++                            openSet.changeCost(neighbor, neighbor.g + neighbor.h);
+                         } else {
+                             neighbor.f = neighbor.g + neighbor.h;
+-                            this.openSet.insert(neighbor);
++                            openSet.insert(neighbor);
+                         }
+                     }
+                 }
+@@ -145,7 +153,7 @@ public class PathFinder {
+             for(Map.Entry<Target, BlockPos> entry : targets) {
+                 set.add(entry.getKey());
+             }
+-            best.setDebug(List.of(this.openSet.getHeap()), List.copyOf(closedSet), set);
++            best.setDebug(List.of(openSet.getHeap()), List.copyOf(closedSet), set);
+         }
+         return best;
+         // Paper end - Perf: remove streams and optimize collection
+diff --git a/net/minecraft/world/level/pathfinder/PathfindingScratch.java b/net/minecraft/world/level/pathfinder/PathfindingScratch.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..90825dcf936800cc98d0d29b9264b1f5a450fa26
+--- /dev/null
++++ b/net/minecraft/world/level/pathfinder/PathfindingScratch.java
+@@ -0,0 +1,53 @@
++package net.minecraft.world.level.pathfinder;
++
++import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
++import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
++import it.unimi.dsi.fastutil.objects.Object2BooleanOpenHashMap;
++import java.util.Arrays;
++import net.minecraft.world.phys.AABB;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * Working memory of one path search. It is only needed while the search runs, so it is kept per thread instead of per mob:
++ * a mob would otherwise keep every node it has visited, plus the grown tables, until its next search.
++ * <p>
++ * An instance has exactly one user: it leaves the slot of the thread when taken and only returns to it, emptied, on release.
++ * Nested searches and searches that never get released simply use another instance.
++ */
++final class PathfindingScratch {
++
++    private static final int MAX_POOLED_ENTRIES = 4096;
++    private static final ThreadLocal<PathfindingScratch[]> SLOT = ThreadLocal.withInitial(() -> new PathfindingScratch[1]);
++
++    final Int2ObjectOpenHashMap<Node> nodes = new Int2ObjectOpenHashMap<>();
++    final Long2ObjectOpenHashMap<PathType> pathTypes = new Long2ObjectOpenHashMap<>();
++    final Object2BooleanOpenHashMap<AABB> collisions = new Object2BooleanOpenHashMap<>();
++    final BinaryHeap openSet = new BinaryHeap();
++    final @Nullable Node[] neighbors = new Node[32];
++
++    private PathfindingScratch() {
++    }
++
++    static PathfindingScratch take() {
++        final PathfindingScratch[] slot = SLOT.get();
++        final PathfindingScratch pooled = slot[0];
++        if (pooled == null) {
++            return new PathfindingScratch();
++        }
++        slot[0] = null;
++        return pooled;
++    }
++
++    void release() {
++        // do not let one huge search make the clearing of all later ones expensive
++        if (this.nodes.size() > MAX_POOLED_ENTRIES || this.pathTypes.size() > MAX_POOLED_ENTRIES || this.collisions.size() > MAX_POOLED_ENTRIES) {
++            return;
++        }
++        this.nodes.clear();
++        this.pathTypes.clear();
++        this.collisions.clear();
++        this.openSet.canvas$reset();
++        Arrays.fill(this.neighbors, null);
++        SLOT.get()[0] = this;
++    }
++}
+diff --git a/net/minecraft/world/level/pathfinder/SwimNodeEvaluator.java b/net/minecraft/world/level/pathfinder/SwimNodeEvaluator.java
+index e55558448f91410f6174548edc88327191358825..61a5f6cc8f3294287203a7aedac5ccdd412d57db 100644
+--- a/net/minecraft/world/level/pathfinder/SwimNodeEvaluator.java
++++ b/net/minecraft/world/level/pathfinder/SwimNodeEvaluator.java
+@@ -1,8 +1,6 @@
+ package net.minecraft.world.level.pathfinder;
+ 
+ import com.google.common.collect.Maps;
+-import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+ import java.util.Map;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.Direction;
+@@ -16,7 +14,6 @@ import org.jspecify.annotations.Nullable;
+ 
+ public class SwimNodeEvaluator extends NodeEvaluator {
+     private final boolean allowBreaching;
+-    private final Long2ObjectMap<PathType> pathTypesByPosCache = new Long2ObjectOpenHashMap<>();
+ 
+     public SwimNodeEvaluator(final boolean allowBreaching) {
+         this.allowBreaching = allowBreaching;
+@@ -25,13 +22,11 @@ public class SwimNodeEvaluator extends NodeEvaluator {
+     @Override
+     public void prepare(final PathNavigationRegion level, final Mob entity) {
+         super.prepare(level, entity);
+-        this.pathTypesByPosCache.clear();
+     }
+ 
+     @Override
+     public void done() {
+         super.done();
+-        this.pathTypesByPosCache.clear();
+     }
+ 
+     @Override
+@@ -101,7 +96,7 @@ public class SwimNodeEvaluator extends NodeEvaluator {
+     }
+ 
+     protected PathType getCachedBlockType(final int x, final int y, final int z) {
+-        return this.pathTypesByPosCache.computeIfAbsent(BlockPos.asLong(x, y, z), k -> this.getPathType(this.currentContext, x, y, z));
++        return this.canvas$scratch().pathTypes.computeIfAbsent(BlockPos.asLong(x, y, z), k -> this.getPathType(this.currentContext, x, y, z));
+     }
+ 
+     @Override
+diff --git a/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java b/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
+index 1333337ef99cadce24d5b2739e8b99d69335d4dc..6bcdd9f4cc33a983e864dd685f0eab6f8adc65a2 100644
+--- a/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
++++ b/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
+@@ -1,9 +1,5 @@
+ package net.minecraft.world.level.pathfinder;
+ 
+-import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+-import it.unimi.dsi.fastutil.objects.Object2BooleanMap;
+-import it.unimi.dsi.fastutil.objects.Object2BooleanOpenHashMap;
+ import java.util.EnumSet;
+ import java.util.Set;
+ import net.minecraft.core.BlockPos;
+@@ -30,8 +26,6 @@ import org.jspecify.annotations.Nullable;
+ public class WalkNodeEvaluator extends NodeEvaluator {
+     public static final double SPACE_BETWEEN_WALL_POSTS = 0.5;
+     private static final double DEFAULT_MOB_JUMP_HEIGHT = 1.125;
+-    private final Long2ObjectMap<PathType> pathTypesByPosCacheByMob = new Long2ObjectOpenHashMap<>();
+-    private final Object2BooleanMap<AABB> collisionCache = new Object2BooleanOpenHashMap<>();
+     private final Node[] reusableNeighbors = new Node[Direction.Plane.HORIZONTAL.length()];
+ 
+     @Override
+@@ -43,8 +37,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+     @Override
+     public void done() {
+         this.mob.onPathfindingDone();
+-        this.pathTypesByPosCacheByMob.clear();
+-        this.collisionCache.clear();
++        java.util.Arrays.fill(this.reusableNeighbors, null); // Canvas - per thread pathfinding memory
+         super.done();
+     }
+ 
+@@ -368,11 +361,11 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+     }
+ 
+     private boolean hasCollisions(final AABB aabb) {
+-        return this.collisionCache.computeIfAbsent(aabb, bb -> !this.currentContext.level().noCollision(this.mob, aabb));
++        return this.canvas$scratch().collisions.computeIfAbsent(aabb, (AABB bb) -> !this.currentContext.level().noCollision(this.mob, aabb)); // Canvas - per thread pathfinding memory
+     }
+ 
+     protected PathType getCachedPathType(final int x, final int y, final int z) {
+-        return this.pathTypesByPosCacheByMob.computeIfAbsent(BlockPos.asLong(x, y, z), k -> this.getPathTypeOfMob(this.currentContext, x, y, z, this.mob));
++        return this.canvas$scratch().pathTypes.computeIfAbsent(BlockPos.asLong(x, y, z), k -> this.getPathTypeOfMob(this.currentContext, x, y, z, this.mob));
+     }
+ 
+     @Override
