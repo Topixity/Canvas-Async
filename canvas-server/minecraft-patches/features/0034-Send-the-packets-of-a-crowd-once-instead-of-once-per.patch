@@ -1,0 +1,918 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:53:56 +0100
+Subject: [PATCH] Send the packets of a crowd once instead of once per player
+
+In a crowd nearly every packet goes to everybody nearby. A region stores such a packet once, with a bit set of its receivers, and the event loops put the packets of
+each connection together in the order in which they were sent. The bytes of a packet are made once and copied. Connections with handlers of plugins get every packet through
+their pipeline, as before.
+
+- Send the packets of a crowd once instead of once per player
+- Translate plain text components without codecs
+- Write small frames straight into the collected bytes
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/io/papermc/paper/threadedregions/RegionizedServer.java b/io/papermc/paper/threadedregions/RegionizedServer.java
+index d0a00622a96e532b3b68b6cd63513adc05ef728e..0c4a45286a9692a8e926524a503f35b665e1340c 100644
+--- a/io/papermc/paper/threadedregions/RegionizedServer.java
++++ b/io/papermc/paper/threadedregions/RegionizedServer.java
+@@ -74,7 +74,13 @@ public final class RegionizedServer {
+     }
+ 
+     public boolean removeConnection(final Connection conn) {
+-        return this.connections.remove(conn);
++        // Canvas start - region packet log
++        if (!this.connections.remove(conn)) {
++            return false;
++        }
++        conn.canvas$releaseSlot();
++        return true;
++        // Canvas end - region packet log
+     }
+ 
+     public void addWorld(final ServerLevel world) {
+diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+index ed7770db100c5d3b0c8d2f52fcfd17b1dc23caa5..5bf463a2eec9226cd678c3faef0671356e734c68 100644
+--- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
++++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+@@ -394,6 +394,7 @@ public final class RegionizedWorldData {
+     // misc. fields
+     public final net.minecraft.util.RandomSource simpleUnsafeLocalRandom = io.canvasmc.canvas.GlobalConfiguration.createFastRandom();
+     private boolean isHandlingTick;
++    public io.canvasmc.canvas.network.@org.jspecify.annotations.Nullable RegionPacketLog canvas$packetLog; // Canvas - region packet log - only while flushing is suspended
+ 
+     public void setHandlingTick(final boolean to) {
+         this.isHandlingTick = to;
+diff --git a/io/papermc/paper/threadedregions/TickRegions.java b/io/papermc/paper/threadedregions/TickRegions.java
+index e035cf57ddf666c6d72c669e34e1ab8ba7c72e57..9127fdb66c636f5f43cfc59e173c42b7fcedfe3b 100644
+--- a/io/papermc/paper/threadedregions/TickRegions.java
++++ b/io/papermc/paper/threadedregions/TickRegions.java
+@@ -462,10 +462,12 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+                 for (final ServerPlayer player : localPlayers) {
+                     player.connection.suspendFlushing();
+                 }
++                final io.canvasmc.canvas.network.RegionPacketLog packetLog = io.canvasmc.canvas.network.RegionPacketLog.open(this.world.getCurrentWorldData(), localPlayers); // Canvas - region packet log
+ 
+                 try {
+                     hasMore = drainPackets(max, cutoff);
+                 } finally {
++                    io.canvasmc.canvas.network.RegionPacketLog.close(packetLog); // Canvas - region packet log
+                     for (final ServerPlayer player : localPlayers) {
+                         player.connection.resumeFlushing();
+                     }
+diff --git a/net/minecraft/network/CompressionEncoder.java b/net/minecraft/network/CompressionEncoder.java
+index ff077407d2d06cdbe34709af3ed9e2b78413507b..0add4a74dbb04b6f1316cfe0171ea7f5371c0bfd 100644
+--- a/net/minecraft/network/CompressionEncoder.java
++++ b/net/minecraft/network/CompressionEncoder.java
+@@ -11,6 +11,7 @@ public class CompressionEncoder extends MessageToByteEncoder<ByteBuf> {
+     private final com.velocitypowered.natives.compression.@org.jspecify.annotations.Nullable VelocityCompressor compressor; // Paper - Use Velocity cipher
+     private int threshold;
+     @org.jspecify.annotations.Nullable Varint21LengthFieldPrepender canvas$prepender; // Canvas - avoid copying small frames
++    private final io.canvasmc.canvas.network.FramePath canvas$path = new io.canvasmc.canvas.network.FramePath(); // Canvas - avoid copying small frames
+ 
+     // Paper start - Use Velocity cipher
+     public CompressionEncoder(final int threshold) {
+@@ -98,6 +99,9 @@ public class CompressionEncoder extends MessageToByteEncoder<ByteBuf> {
+     // Canvas start - avoid copying small frames
+     @Override
+     public void write(final ChannelHandlerContext ctx, final Object msg, final io.netty.channel.ChannelPromise promise) throws Exception {
++        if (msg instanceof final ByteBuf body && body.readableBytes() < this.threshold && this.canvas$path.write(ctx, body, true, promise)) {
++            return;
++        }
+         try {
+             super.write(ctx, msg, promise);
+         } finally {
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index 5adb348c430eff738f116166403858c9bb1c245e..5dd8b441ca18ca49221e4c770546053f745b0a41 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -122,6 +122,157 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     public boolean handledLegacyLoginEvent; // Paper - playerloginevent
+     public net.minecraft.server.level.@Nullable ServerPlayer savedPlayerForLegacyEvents; // Paper - playerloginevent & PlayerSpawnLocationEvent
+     public org.bukkit.event.player.PlayerResourcePackStatusEvent.@Nullable Status resourcePackStatus; // Paper
++    // Canvas start - region packet log
++    private volatile io.canvasmc.canvas.network.@Nullable Outbox canvas$outbox;
++    private volatile io.netty.channel.@Nullable EventLoop canvas$eventLoop; // of the real channel, plugins may wrap the one in the field
++    private io.canvasmc.canvas.network.@Nullable OutboundPipeline canvas$outboundPipeline; // only used by the event loop
++    private int canvas$slot = io.canvasmc.canvas.network.ConnectionSlots.NONE;
++
++    /**
++     * Only for the thread that owns the player.
++     */
++    public int canvas$slot() {
++        if (this.canvas$slot == io.canvasmc.canvas.network.ConnectionSlots.NONE) {
++            this.canvas$slot = io.canvasmc.canvas.network.ConnectionSlots.acquire();
++        }
++        return this.canvas$slot;
++    }
++
++    /**
++     * After the player of a closed connection was removed from the world.
++     */
++    public void canvas$releaseSlot() {
++        if (this.canvas$slot != io.canvasmc.canvas.network.ConnectionSlots.NONE) {
++            io.canvasmc.canvas.network.ConnectionSlots.release(this.canvas$slot);
++        }
++    }
++
++    public io.canvasmc.canvas.network.@Nullable Outbox canvas$outbox() {
++        return this.canvas$outbox;
++    }
++
++    private io.canvasmc.canvas.network.Outbox.@Nullable Barrier canvas$barrier() {
++        final io.canvasmc.canvas.network.Outbox outbox = this.canvas$outbox;
++        return outbox == null ? null : outbox.barrier();
++    }
++
++    public boolean canvas$attach(final io.canvasmc.canvas.network.RegionPacketLog log, final int slot) {
++        if (this.canvas$eventLoop == null || this.canvas$outbox != null || !this.isConnected()) {
++            return false;
++        }
++        this.canvas$outbox = new io.canvasmc.canvas.network.Outbox(log, slot);
++        return true;
++    }
++
++    /**
++     * Only after everything in the outbox was submitted. Until then other threads have to see it, their packets come after that.
++     */
++    public void canvas$detach() {
++        this.canvas$outbox = null;
++    }
++
++    /**
++     * Submits everything this connection was sent through the log of the region, which sends to it the regular way from now on.
++     */
++    public void canvas$leaveLog() {
++        final io.canvasmc.canvas.network.Outbox outbox = this.canvas$outbox;
++        if (outbox != null) {
++            outbox.log().detach(outbox);
++            outbox.close();
++            if (outbox.hasContent()) {
++                this.canvas$flush(outbox.barrier());
++            }
++            this.canvas$detach();
++        }
++    }
++
++    public void canvas$flush(final io.canvasmc.canvas.network.Outbox.Barrier barrier) {
++        this.pendingActions.add(new FlushAction(barrier));
++        this.flushQueue();
++    }
++
++    /**
++     * Only for the thread that flushes the outbox later.
++     *
++     * @return false if the packet has to be sent the regular way
++     */
++    public boolean canvas$sendToOutbox(final Packet<?> packet) {
++        final io.canvasmc.canvas.network.Outbox outbox = this.canvas$outbox;
++        if (outbox == null || outbox.isClosed()) {
++            return false;
++        }
++        final boolean withoutHooks = io.canvasmc.canvas.network.RegionPacketLog.isWithoutHooks(packet);
++        if (!withoutHooks) {
++            if (packet.isTerminal() || packet.hasFinishListener() || !packet.isReady()) {
++                return false;
++            }
++            final java.util.List<Packet<?>> extraPackets = packet.getExtraPackets();
++            if (extraPackets != null && !extraPackets.isEmpty()) {
++                return false;
++            }
++        }
++        if (this.isConnected()) {
++            if (!withoutHooks) packet.onPacketDispatch(this.getPlayer());
++            outbox.add(packet);
++        }
++        return true;
++    }
++
++    /**
++     * Makes sure that nothing can be submitted to the event loop before the caller did.
++     *
++     * @return the event loop to submit to, or null if there is something in the queue
++     */
++    public io.netty.channel.@Nullable EventLoop canvas$lockForBatch() {
++        if (!this.pendingActions.isEmpty() || !this.flushingQueue.compareAndSet(false, true)) {
++            return null;
++        }
++        if (!this.pendingActions.isEmpty()) {
++            this.canvas$unlockAfterBatch();
++            return null;
++        }
++        return this.canvas$eventLoop;
++    }
++
++    public void canvas$unlockAfterBatch() {
++        this.flushingQueue.set(false);
++        // whoever wanted to flush meanwhile left it to this thread
++        if (this.canWritePackets()) {
++            this.flushQueue();
++        }
++    }
++
++    /**
++     * On the event loop.
++     */
++    public void canvas$writeAndFlush(final io.canvasmc.canvas.network.Outbox outbox) throws Exception {
++        if (this.isConnected()) {
++            outbox.writeAndFlush(this);
++        }
++    }
++
++    /**
++     * On the event loop.
++     */
++    public io.canvasmc.canvas.network.OutboundPipeline canvas$outboundPipeline() {
++        return this.canvas$outboundPipeline;
++    }
++
++    /**
++     * On the event loop, instead of {@link #canvas$write(Packet)} for packets that were written as bytes.
++     */
++    public void canvas$countWritten(final int packets) {
++        this.sentPackets += packets;
++    }
++
++    /**
++     * On the event loop, for packets without a listener.
++     */
++    public void canvas$write(final Packet<?> packet) {
++        this.sentPackets++;
++        this.doSendPacket(packet, null, false);
++    }
++    // Canvas end - region packet log
+     // Paper start - Optimize network
+     public boolean isPending = true;
+     public boolean queueImmunity;
+@@ -170,6 +321,11 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     public void channelActive(final ChannelHandlerContext ctx) throws Exception {
+         super.channelActive(ctx);
+         this.channel = ctx.channel();
++        // Canvas start - region packet log
++        this.canvas$channel = this.channel;
++        this.canvas$outboundPipeline = new io.canvasmc.canvas.network.OutboundPipeline(this.channel);
++        this.canvas$eventLoop = this.channel.eventLoop();
++        // Canvas end - region packet log
+         this.address = this.channel.remoteAddress();
+         this.preparing = false; // Spigot
+         if (this.delayedDisconnect != null) {
+@@ -466,15 +622,16 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+             final java.util.List<Packet<?>> extraPackets = InnerUtil.buildExtraPackets(packet);
+             final boolean hasExtraPackets = extraPackets != null && !extraPackets.isEmpty();
+             if (!hasExtraPackets) {
+-                this.pendingActions.add(new PacketSendAction(packet, listener, flush));
++                this.pendingActions.add(new PacketSendAction(packet, listener, flush, this.canvas$barrier())); // Canvas - region packet log
+             } else {
+                 final java.util.List<PacketSendAction> actions = new java.util.ArrayList<>(1 + extraPackets.size());
+-                actions.add(new PacketSendAction(packet, null, false)); // Delay the future listener until the end of the extra packets
++                final io.canvasmc.canvas.network.Outbox.Barrier barrier = this.canvas$barrier(); // Canvas - region packet log
++                actions.add(new PacketSendAction(packet, null, false, barrier)); // Delay the future listener until the end of the extra packets
+ 
+                 for (int i = 0, len = extraPackets.size(); i < len;) {
+                     final Packet<?> extraPacket = extraPackets.get(i);
+                     final boolean end = ++i == len;
+-                    actions.add(new PacketSendAction(extraPacket, end ? listener : null, end)); // Append listener to the end
++                    actions.add(new PacketSendAction(extraPacket, end ? listener : null, end, barrier)); // Append listener to the end
+                 }
+ 
+                 this.pendingActions.addAll(actions);
+@@ -490,7 +647,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+             this.flushQueue();
+             action.accept(this);
+         } else {
+-            this.pendingActions.add(new WrappedConsumer(action)); // Paper - Optimize network
++            this.pendingActions.add(new WrappedConsumer(action, this.canvas$barrier())); // Paper - Optimize network // Canvas - region packet log
+             this.flushQueue(); // Folia - region threading - connection fixes
+         }
+     }
+@@ -513,7 +670,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         if (false && connected && this.pendingActions.isEmpty()) { // Folia - region threading - connection fixes
+             this.channel.eventLoop().execute(task);
+         } else {
+-            this.pendingActions.add(new WrappedConsumer(connection -> connection.channel.eventLoop().execute(task)));
++            this.pendingActions.add(new WrappedConsumer(connection -> connection.channel.eventLoop().execute(task), this.canvas$barrier())); // Canvas - region packet log
+             this.flushQueue();
+         }
+     }
+@@ -541,10 +698,71 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         if (this.channel.eventLoop().inEventLoop()) {
+             this.doSendPacket(packet, listener, flush);
+         } else {
+-            this.channel.eventLoop().execute(() -> this.doSendPacket(packet, listener, flush));
++            // Canvas start - keep the order of packets on the event loop
++            this.canvas$submittedWrites.getAndIncrement();
++            if (this.channel == this.canvas$channel) {
++                this.channel.eventLoop().execute(() -> {
++                    this.canvas$submittedWrites.getAndDecrement();
++                    this.doSendPacket(packet, listener, flush);
++                });
++                return;
++            }
++            // a plugin wrapped the channel. it can look for the packet in the task and drop the task
++            try {
++                this.channel.eventLoop().execute(() -> this.doSendPacket(packet, listener, flush));
++            } finally {
++                this.canvas$countWrites();
++            }
++            // Canvas end - keep the order of packets on the event loop
++        }
++    }
++
++    // Canvas start - keep the order of packets on the event loop
++    /**
++     * Tasks that write packets of this connection and wait in the event loop. The event loop also handles the queue of packets sometimes, for
++     * example when it answers a ping. It must not write anything directly then if packets which were sent earlier are still waiting.
++     */
++    private final java.util.concurrent.atomic.AtomicInteger canvas$submittedWrites = new java.util.concurrent.atomic.AtomicInteger();
++    private @Nullable Channel canvas$channel; // the real one, plugins may wrap the one in the field
++
++    private void canvas$countWrites() {
++        if (this.canvas$eventLoop != null) {
++            this.canvas$eventLoop.execute(this.canvas$submittedWrites::getAndDecrement);
++        } else {
++            this.canvas$submittedWrites.getAndDecrement();
+         }
+     }
+ 
++    private boolean canvas$canWriteDirectly() {
++        return this.channel.eventLoop().inEventLoop() && this.canvas$submittedWrites.get() == 0;
++    }
++
++    private void canvas$submitWrite(final Runnable write) {
++        this.canvas$submittedWrites.getAndIncrement();
++        this.channel.eventLoop().execute(() -> {
++            this.canvas$submittedWrites.getAndDecrement();
++            write.run();
++        });
++    }
++
++    public java.util.concurrent.atomic.AtomicInteger canvas$submittedWrites() {
++        return this.canvas$submittedWrites;
++    }
++    // Canvas end - keep the order of packets on the event loop
++    // Canvas start - region packet log
++    private void canvas$writeUpTo(final io.canvasmc.canvas.network.Outbox.Barrier barrier) {
++        if (this.canvas$canWriteDirectly()) {
++            this.canvas$writeNow(barrier);
++        } else {
++            this.canvas$submitWrite(() -> this.canvas$writeNow(barrier));
++        }
++    }
++
++    private void canvas$writeNow(final io.canvasmc.canvas.network.Outbox.Barrier barrier) {
++        if (this.isConnected()) barrier.write(this);
++    }
++    // Canvas end - region packet log
++
+     private void doSendPacket(final Packet<?> packet, final @Nullable ChannelFutureListener listener, final boolean flush) {
+         // Paper start - Optimize network
+         final net.minecraft.server.level.ServerPlayer player = this.getPlayer();
+@@ -581,7 +799,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         if (false && this.isConnected()) { // Folia - region threading - connection fixes
+             this.flush();
+         } else {
+-            this.pendingActions.add(new FlushAction()); // Paper - Optimize network // Canvas - batch connection packet writes
++            this.pendingActions.add(new FlushAction(this.canvas$barrier())); // Paper - Optimize network // Canvas - batch connection packet writes
+             this.flushQueue(); // Folia - region threading - connection fixes
+         }
+     }
+@@ -638,7 +856,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+ 
+                 // note: other actions MUST end the batch, so ordering is kept properly
+ 
+-                final boolean inEventLoop = this.channel.eventLoop().inEventLoop();
++                final boolean inEventLoop = this.canvas$canWriteDirectly(); // Canvas - keep the order of packets on the event loop
+                 it.unimi.dsi.fastutil.objects.ObjectArrayList<WrappedConsumer> batch = null;
+                 try {
+                     WrappedConsumer holder;
+@@ -665,6 +883,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+                             batch = null;
+                         }
+ 
++                        if (holder.barrier != null) this.canvas$writeUpTo(holder.barrier); // Canvas - region packet log
+                         holder.accept(this);
+                     }
+                 } finally {
+@@ -688,7 +907,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     // Canvas start - batch queued packet writes
+ 
+     private void submitBatch(final it.unimi.dsi.fastutil.objects.ObjectArrayList<WrappedConsumer> batch) {
+-        if (batch.size() == 1) {
++        if (batch.size() == 1 && batch.getFirst().barrier == null && !this.channel.eventLoop().inEventLoop()) { // Canvas - region packet log // Canvas - keep the order of packets on the event loop
+ 
+             // sendPacket and flush actions schedule onto the event loop
+             // themselves, so no point in scheduling here
+@@ -700,8 +919,9 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         // on the event loop, sendPacket and flush run immediately, so we
+         // schedule here, and run them all in order
+ 
+-        this.channel.eventLoop().execute(() -> {
++        this.canvas$submitWrite(() -> { // Canvas - keep the order of packets on the event loop
+             for (final WrappedConsumer wrappedConsumer : batch) {
++                if (wrappedConsumer.barrier != null) this.canvas$writeNow(wrappedConsumer.barrier); // Canvas - region packet log
+                 wrappedConsumer.accept(this);
+             }
+         });
+@@ -875,13 +1095,17 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     }
+ 
+     public void configurePacketHandler(final ChannelPipeline pipeline) {
+-        pipeline.addLast("hackfix", new ChannelOutboundHandlerAdapter() {
+-            @Override
+-            public void write(final ChannelHandlerContext ctx, final Object msg, final ChannelPromise promise) throws Exception {
+-                super.write(ctx, msg, promise);
+-            }
+-        }).addLast(HandlerNames.PACKET_HANDLER, this);
++        pipeline.addLast("hackfix", new PassThrough()).addLast(HandlerNames.PACKET_HANDLER, this); // Canvas - region packet log - named, so that it can be recognized
++    }
++
++    // Canvas start - region packet log
++    public static final class PassThrough extends ChannelOutboundHandlerAdapter {
++        @Override
++        public void write(final ChannelHandlerContext ctx, final Object msg, final ChannelPromise promise) throws Exception {
++            super.write(ctx, msg, promise);
++        }
+     }
++    // Canvas end - region packet log
+ 
+     public static void configureSerialization(
+         final ChannelPipeline pipeline, final PacketFlow inboundDirection, final boolean local, final @Nullable BandwidthDebugMonitor monitor
+@@ -1167,9 +1391,14 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     private static class WrappedConsumer implements Consumer<Connection> {
+         private final @Nullable Consumer<Connection> delegate; // Canvas - batch queued packet writes - null if accept is overridden
+ 
+-        private WrappedConsumer(final @Nullable Consumer<Connection> delegate) {
++        // Canvas start - region packet log
++        private final io.canvasmc.canvas.network.Outbox.@Nullable Barrier barrier; // what has to be written first
++
++        private WrappedConsumer(final @Nullable Consumer<Connection> delegate, final io.canvasmc.canvas.network.Outbox.@Nullable Barrier barrier) {
+             this.delegate = delegate;
++            this.barrier = barrier;
+         }
++        // Canvas end - region packet log
+ 
+         @Override
+         public void accept(final Connection connection) {
+@@ -1179,8 +1408,8 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+ 
+     // Canvas start - batch queued packet writes
+     private static final class FlushAction extends WrappedConsumer {
+-        private FlushAction() {
+-            super(Connection::flush);
++        private FlushAction(final io.canvasmc.canvas.network.Outbox.@Nullable Barrier barrier) { // Canvas - region packet log
++            super(Connection::flush, barrier); // Canvas - region packet log
+         }
+     }
+ 
+@@ -1191,8 +1420,8 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         private final @Nullable ChannelFutureListener listener;
+         private final boolean flush;
+ 
+-        private PacketSendAction(final Packet<?> packet, @Nullable final ChannelFutureListener channelFutureListener, final boolean flush) {
+-            super(null);
++        private PacketSendAction(final Packet<?> packet, @Nullable final ChannelFutureListener channelFutureListener, final boolean flush, final io.canvasmc.canvas.network.Outbox.@Nullable Barrier barrier) { // Canvas - region packet log
++            super(null, barrier); // Canvas - region packet log
+             this.packet = packet;
+             this.listener = channelFutureListener;
+             this.flush = flush;
+diff --git a/net/minecraft/network/PacketEncoder.java b/net/minecraft/network/PacketEncoder.java
+index 44f560527f3b8958533b3d51484bd9f23754ee05..9267c0fb689bc3a70e095fb4d0e9cca144b1faa4 100644
+--- a/net/minecraft/network/PacketEncoder.java
++++ b/net/minecraft/network/PacketEncoder.java
+@@ -27,6 +27,53 @@ public class PacketEncoder<T extends PacketListener> extends MessageToByteEncode
+     }
+     // Canvas end - allocate the buffer for chunks in the right size
+ 
++    // Canvas start - region packet log
++    public static boolean canvas$isDebugEnabled() {
++        return LOGGER.isDebugEnabled();
++    }
++
++    /**
++     * Only the bytes, without anything that belongs to a connection.
++     */
++    @SuppressWarnings({"unchecked", "rawtypes"})
++    public boolean canvas$encode(final Packet<?> packet, final ByteBuf output) {
++        if (this.protocolInfo.id() != ConnectionProtocol.PLAY) {
++            return false;
++        }
++        ((net.minecraft.network.codec.StreamCodec) this.protocolInfo.codec()).encode(output, packet);
++        return true;
++    }
++    // Canvas end - region packet log
++
++    // Canvas start - write hot packets directly
++    private static final boolean VERIFY_HOT_PACKETS = Boolean.getBoolean("canvas.verify.hotPackets");
++    private final byte[] canvas$hotPacket = new byte[io.canvasmc.canvas.network.HotPacket.MAX_SIZE];
++
++    private boolean canvas$encodeHotPacket(final Packet<T> packet, final io.canvasmc.canvas.network.HotPacket hotPacket, final ByteBuf output) {
++        if (!(this.protocolInfo.codec() instanceof final net.minecraft.network.codec.IdDispatchCodec<?, ?, ?> codec)) {
++            return false;
++        }
++        final int id = codec.canvas$idOf(packet.type());
++        if (id < 0) {
++            return false;
++        }
++        final byte[] bytes = this.canvas$hotPacket;
++        final int size = hotPacket.canvas$write(bytes, io.canvasmc.canvas.network.HotPacket.writeVarInt(bytes, 0, id));
++        if (size < 0) {
++            return false;
++        }
++        output.writeBytes(bytes, 0, size);
++        if (VERIFY_HOT_PACKETS) {
++            final ByteBuf expected = io.netty.buffer.Unpooled.buffer();
++            this.protocolInfo.codec().encode(expected, packet);
++            if (!expected.equals(output)) {
++                LOGGER.error("VERIFY hotPackets: {} is {} instead of {}", packet, io.netty.buffer.ByteBufUtil.hexDump(output), io.netty.buffer.ByteBufUtil.hexDump(expected));
++            }
++        }
++        return true;
++    }
++    // Canvas end - write hot packets directly
++
+     static final ThreadLocal<java.util.Locale> ADVENTURE_LOCALE = ThreadLocal.withInitial(() -> null); // Paper - adventure; set player's locale
+     @Override
+     protected void encode(final ChannelHandlerContext ctx, final Packet<T> packet, final ByteBuf output) throws Exception {
+@@ -34,6 +81,7 @@ public class PacketEncoder<T extends PacketListener> extends MessageToByteEncode
+ 
+         try {
+             ADVENTURE_LOCALE.set(ctx.channel().attr(io.papermc.paper.adventure.PaperAdventure.LOCALE_ATTRIBUTE).get()); // Paper - adventure; set player's locale
++            if (!((Object)packet instanceof io.canvasmc.canvas.network.HotPacket hotPacket) || !this.canvas$encodeHotPacket(packet, hotPacket, output)) // Canvas - write hot packets directly
+             this.protocolInfo.codec().encode(output, packet);
+             int writtenBytes = output.readableBytes();
+             if (LOGGER.isDebugEnabled()) {
+diff --git a/net/minecraft/network/Varint21LengthFieldPrepender.java b/net/minecraft/network/Varint21LengthFieldPrepender.java
+index 25b74eebb62c9adefa85c38368143ccda2c36dc7..92a717007b99a48901428a619576665618cddba4 100644
+--- a/net/minecraft/network/Varint21LengthFieldPrepender.java
++++ b/net/minecraft/network/Varint21LengthFieldPrepender.java
+@@ -13,6 +13,7 @@ public class Varint21LengthFieldPrepender extends MessageToByteEncoder<ByteBuf>
+     // The frame that the compression encoder is currently writing to this handler, if it left MAX_VARINT21_BYTES free
+     // bytes in front of it. Only set for the duration of the write call, on the event loop.
+     @org.jspecify.annotations.Nullable ByteBuf canvas$frameWithHeadroom;
++    private final io.canvasmc.canvas.network.FramePath canvas$path = new io.canvasmc.canvas.network.FramePath();
+ 
+     @Override
+     public void write(final ChannelHandlerContext ctx, final Object msg, final io.netty.channel.ChannelPromise promise) throws Exception {
+@@ -28,6 +29,9 @@ public class Varint21LengthFieldPrepender extends MessageToByteEncoder<ByteBuf>
+             }
+         }
+ 
++        if (msg instanceof final ByteBuf body && this.canvas$path.write(ctx, body, false, promise)) {
++            return;
++        }
+         super.write(ctx, msg, promise);
+     }
+ 
+diff --git a/net/minecraft/network/chat/ComponentSerialization.java b/net/minecraft/network/chat/ComponentSerialization.java
+index a6878a5ad120d1fe322fd8c8f0a7bf1c1f8b3585..cbb23f22ff4c14861d77ec311132df2dd8cedc33 100644
+--- a/net/minecraft/network/chat/ComponentSerialization.java
++++ b/net/minecraft/network/chat/ComponentSerialization.java
+@@ -35,15 +35,47 @@ import net.minecraft.util.GsonHelper;
+ 
+ public class ComponentSerialization {
+     public static final Codec<Component> CODEC = Codec.recursive("Component", ComponentSerialization::createCodec);
+-    public static final StreamCodec<RegistryFriendlyByteBuf, Component> STREAM_CODEC = ByteBufCodecs.fromCodecWithRegistries(CODEC);
++    public static final StreamCodec<RegistryFriendlyByteBuf, Component> STREAM_CODEC = canvas$withoutCodecs(ByteBufCodecs.fromCodecWithRegistries(CODEC)); // Canvas - translate plain text components without codecs
+     public static final StreamCodec<RegistryFriendlyByteBuf, Optional<Component>> OPTIONAL_STREAM_CODEC = STREAM_CODEC.apply(ByteBufCodecs::optional);
+-    public static final StreamCodec<RegistryFriendlyByteBuf, Component> TRUSTED_STREAM_CODEC = ByteBufCodecs.fromCodecWithRegistriesTrusted(CODEC);
++    public static final StreamCodec<RegistryFriendlyByteBuf, Component> TRUSTED_STREAM_CODEC = canvas$withoutCodecs(ByteBufCodecs.fromCodecWithRegistriesTrusted(CODEC)); // Canvas - translate plain text components without codecs
+     public static final StreamCodec<RegistryFriendlyByteBuf, Optional<Component>> TRUSTED_OPTIONAL_STREAM_CODEC = TRUSTED_STREAM_CODEC.apply(
+         ByteBufCodecs::optional
+     );
+-    public static final StreamCodec<ByteBuf, Component> TRUSTED_CONTEXT_FREE_STREAM_CODEC = ByteBufCodecs.fromCodecTrusted(CODEC);
++    public static final StreamCodec<ByteBuf, Component> TRUSTED_CONTEXT_FREE_STREAM_CODEC = canvas$withoutCodecs(ByteBufCodecs.fromCodecTrusted(CODEC)); // Canvas - translate plain text components without codecs
+     public static final ThreadLocal<Boolean> DONT_RENDER_TRANSLATABLES = ThreadLocal.withInitial(() -> false); // Paper - adventure; conditionally render translatable components
+ 
++    // Canvas start - translate plain text components without codecs
++    private static final boolean canvas$VERIFY = Boolean.getBoolean("canvas.verify.componentTags");
++
++    private static <B extends ByteBuf> StreamCodec<B, Component> canvas$withoutCodecs(final StreamCodec<B, Component> codec) {
++        return new StreamCodec<>() {
++            @Override
++            public Component decode(final B input) {
++                return codec.decode(input);
++            }
++
++            @Override
++            public void encode(final B output, final Component value) {
++                final net.minecraft.nbt.Tag tag = io.canvasmc.canvas.network.ComponentTags.create(value);
++                if (tag == null) {
++                    codec.encode(output, value);
++                    return;
++                }
++                final int start = output.writerIndex();
++                net.minecraft.network.FriendlyByteBuf.writeNbt(output, tag);
++                if (canvas$VERIFY) {
++                    final int length = output.writerIndex() - start;
++                    codec.encode(output, value);
++                    if (output.writerIndex() - start != length * 2 || !io.netty.buffer.ByteBufUtil.equals(output, start, output, start + length, length)) {
++                        com.mojang.logging.LogUtils.getLogger().error("VERIFY componentTags: {} was translated to {}", value, tag);
++                    }
++                    output.writerIndex(start + length);
++                }
++            }
++        };
++    }
++    // Canvas end - translate plain text components without codecs
++
+     public static Codec<Component> flatRestrictedCodec(final int maxFlatSize) {
+         return new Codec<Component>() {
+             @Override
+diff --git a/net/minecraft/network/chat/Style.java b/net/minecraft/network/chat/Style.java
+index 98e5ab27949892550fe9cab2e2a58eac951e614e..bab65f52bc3533cd780c7365977ede695061b888 100644
+--- a/net/minecraft/network/chat/Style.java
++++ b/net/minecraft/network/chat/Style.java
+@@ -605,6 +605,50 @@ public final class Style {
+         );
+     }
+ 
++    // Canvas start - translate plain text components without codecs
++    /**
++     * Adds what {@link Serializer#MAP_CODEC} would add, in the same order.
++     *
++     * @return false if there is anything that needs the codec, the tag is incomplete then
++     */
++    public boolean canvas$addTo(final net.minecraft.nbt.CompoundTag tag) {
++        if (this == EMPTY) {
++            return true;
++        }
++        if (this.clickEvent != null || this.hoverEvent != null || this.font != null && !(this.font instanceof FontDescription.Resource)) {
++            return false;
++        }
++        if (this.color != null) {
++            tag.putString("color", this.color.serialize());
++        }
++        if (this.shadowColor != null) {
++            tag.putInt("shadow_color", this.shadowColor);
++        }
++        if (this.bold != null) {
++            tag.putBoolean("bold", this.bold);
++        }
++        if (this.italic != null) {
++            tag.putBoolean("italic", this.italic);
++        }
++        if (this.underlined != null) {
++            tag.putBoolean("underlined", this.underlined);
++        }
++        if (this.strikethrough != null) {
++            tag.putBoolean("strikethrough", this.strikethrough);
++        }
++        if (this.obfuscated != null) {
++            tag.putBoolean("obfuscated", this.obfuscated);
++        }
++        if (this.insertion != null) {
++            tag.putString("insertion", this.insertion);
++        }
++        if (this.font instanceof final FontDescription.Resource resource) {
++            tag.putString("font", resource.id().toString());
++        }
++        return true;
++    }
++    // Canvas end - translate plain text components without codecs
++
+     public static class Serializer {
+         public static final MapCodec<Style> MAP_CODEC = RecordCodecBuilder.mapCodec(
+             i -> i.group(
+diff --git a/net/minecraft/network/chat/TextColor.java b/net/minecraft/network/chat/TextColor.java
+index 5f42ca0abb3633884c992b537ed466795628b285..10220b0a989bf106330c41bc9d65c14133819d98 100644
+--- a/net/minecraft/network/chat/TextColor.java
++++ b/net/minecraft/network/chat/TextColor.java
+@@ -4,7 +4,6 @@ import com.mojang.serialization.Codec;
+ import com.mojang.serialization.DataResult;
+ import com.mojang.serialization.Lifecycle;
+ import java.util.HashMap;
+-import java.util.Locale;
+ import java.util.Map;
+ import java.util.Objects;
+ import net.minecraft.ChatFormatting;
+@@ -58,7 +57,7 @@ public final class TextColor {
+     }
+ 
+     private String formatValue() {
+-        return String.format(Locale.ROOT, "#%06X", this.value);
++        return io.canvasmc.canvas.network.ComponentTags.formatColor(this.value); // Canvas - translate plain text components without codecs
+     }
+ 
+     @Override
+diff --git a/net/minecraft/network/codec/IdDispatchCodec.java b/net/minecraft/network/codec/IdDispatchCodec.java
+index 2f392b415f7da1786f1e520d1eca74000dab8fac..db6d51ca09a9dc1419c97f194073836580a5c630 100644
+--- a/net/minecraft/network/codec/IdDispatchCodec.java
++++ b/net/minecraft/network/codec/IdDispatchCodec.java
+@@ -42,6 +42,15 @@ public class IdDispatchCodec<B extends ByteBuf, V, T> implements StreamCodec<B,
+         }
+     }
+ 
++    // Canvas start - write hot packets directly
++    /**
++     * @return the id, or -1 if the type is not known
++     */
++    public int canvas$idOf(final Object type) {
++        return this.toId.getOrDefault(type, -1);
++    }
++    // Canvas end - write hot packets directly
++
+     @Override
+     public void encode(final B output, final V value) {
+         T type = (T)this.typeGetter.apply(value);
+diff --git a/net/minecraft/network/protocol/game/ClientboundAnimatePacket.java b/net/minecraft/network/protocol/game/ClientboundAnimatePacket.java
+index fb9905a7338f1b489a7fdeba2600d436f15c9fac..6c74431fd5e78a0a389fff262961af35ed52d8f7 100644
+--- a/net/minecraft/network/protocol/game/ClientboundAnimatePacket.java
++++ b/net/minecraft/network/protocol/game/ClientboundAnimatePacket.java
+@@ -6,7 +6,16 @@ import net.minecraft.network.protocol.Packet;
+ import net.minecraft.network.protocol.PacketType;
+ import net.minecraft.world.entity.Entity;
+ 
+-public class ClientboundAnimatePacket implements Packet<ClientGamePacketListener> {
++public class ClientboundAnimatePacket implements Packet<ClientGamePacketListener>, io.canvasmc.canvas.network.HotPacket { // Canvas - write hot packets directly
++    // Canvas start - write hot packets directly
++    @Override
++    public int canvas$write(final byte[] target, int offset) {
++        offset = io.canvasmc.canvas.network.HotPacket.writeVarInt(target, offset, this.id);
++        target[offset++] = (byte)this.action;
++        return offset;
++    }
++    // Canvas end - write hot packets directly
++
+     public static final StreamCodec<FriendlyByteBuf, ClientboundAnimatePacket> STREAM_CODEC = Packet.codec(
+         ClientboundAnimatePacket::write, ClientboundAnimatePacket::new
+     );
+diff --git a/net/minecraft/network/protocol/game/ClientboundEntityPositionSyncPacket.java b/net/minecraft/network/protocol/game/ClientboundEntityPositionSyncPacket.java
+index f1930ffc810225c7faac9f6e57c9777076834a49..68307a3366d5130c39f3ae046836d824db163293 100644
+--- a/net/minecraft/network/protocol/game/ClientboundEntityPositionSyncPacket.java
++++ b/net/minecraft/network/protocol/game/ClientboundEntityPositionSyncPacket.java
+@@ -8,7 +8,25 @@ import net.minecraft.world.entity.Entity;
+ import net.minecraft.world.entity.PositionPath;
+ 
+ public record ClientboundEntityPositionSyncPacket(int id, PositionPath position, float yRot, float xRot, boolean onGround)
+-    implements MovementPacket<ClientGamePacketListener> {
++    implements MovementPacket<ClientGamePacketListener>, io.canvasmc.canvas.network.HotPacket { // Canvas - write hot packets directly
++    // Canvas start - write hot packets directly
++    @Override
++    public int canvas$write(final byte[] target, int offset) {
++        if (!(this.position instanceof final PositionPath.Linear linear)) {
++            return -1;
++        }
++        offset = io.canvasmc.canvas.network.HotPacket.writeVarInt(target, offset, this.id);
++        offset = io.canvasmc.canvas.network.HotPacket.writeVarInt(target, offset, PositionPath.Type.LINEAR.ordinal());
++        offset = io.canvasmc.canvas.network.HotPacket.writeDouble(target, offset, linear.endPosition().x);
++        offset = io.canvasmc.canvas.network.HotPacket.writeDouble(target, offset, linear.endPosition().y);
++        offset = io.canvasmc.canvas.network.HotPacket.writeDouble(target, offset, linear.endPosition().z);
++        offset = io.canvasmc.canvas.network.HotPacket.writeFloat(target, offset, this.yRot);
++        offset = io.canvasmc.canvas.network.HotPacket.writeFloat(target, offset, this.xRot);
++        target[offset++] = (byte)(this.onGround ? 1 : 0);
++        return offset;
++    }
++    // Canvas end - write hot packets directly
++
+     public static final StreamCodec<FriendlyByteBuf, ClientboundEntityPositionSyncPacket> STREAM_CODEC = StreamCodec.composite(
+         ByteBufCodecs.VAR_INT,
+         ClientboundEntityPositionSyncPacket::id,
+diff --git a/net/minecraft/network/protocol/game/ClientboundMoveEntityPacket.java b/net/minecraft/network/protocol/game/ClientboundMoveEntityPacket.java
+index d793b9b06e7494a376505e58b924d551869f340c..1efdaa96bc82786948374e398689aa305f078c31 100644
+--- a/net/minecraft/network/protocol/game/ClientboundMoveEntityPacket.java
++++ b/net/minecraft/network/protocol/game/ClientboundMoveEntityPacket.java
+@@ -9,7 +9,30 @@ import net.minecraft.world.entity.Entity;
+ import net.minecraft.world.level.Level;
+ import org.jspecify.annotations.Nullable;
+ 
+-public abstract class ClientboundMoveEntityPacket implements MovementPacket<ClientGamePacketListener> {
++public abstract class ClientboundMoveEntityPacket implements MovementPacket<ClientGamePacketListener>, io.canvasmc.canvas.network.HotPacket { // Canvas - write hot packets directly
++    // Canvas start - write hot packets directly
++    @Override
++    public int canvas$write(final byte[] target, int offset) {
++        offset = io.canvasmc.canvas.network.HotPacket.writeVarInt(target, offset, this.entityId);
++        if (this.hasPos) {
++            if (!(this.delta instanceof final VecDelta.Linear linear)) {
++                return -1;
++            }
++            offset = io.canvasmc.canvas.network.HotPacket.writeVarInt(target, offset, packProperties(this.onGround, 0));
++            offset = io.canvasmc.canvas.network.HotPacket.writeShort(target, offset, linear.xa());
++            offset = io.canvasmc.canvas.network.HotPacket.writeShort(target, offset, linear.ya());
++            offset = io.canvasmc.canvas.network.HotPacket.writeShort(target, offset, linear.za());
++        } else {
++            target[offset++] = (byte)(this.onGround ? 1 : 0);
++        }
++        if (this.hasRot) {
++            target[offset++] = this.yRot;
++            target[offset++] = this.xRot;
++        }
++        return offset;
++    }
++    // Canvas end - write hot packets directly
++
+     private static final int ON_GROUND_FLAG = 1;
+     private static final int STEP_COUNT_OFFSET = 1;
+     protected final int entityId;
+diff --git a/net/minecraft/network/protocol/game/ClientboundRotateHeadPacket.java b/net/minecraft/network/protocol/game/ClientboundRotateHeadPacket.java
+index f324a42371a143bcfe922d980786ee7365bd575a..56f002df419fffe2c88093d847be366dbae77cfe 100644
+--- a/net/minecraft/network/protocol/game/ClientboundRotateHeadPacket.java
++++ b/net/minecraft/network/protocol/game/ClientboundRotateHeadPacket.java
+@@ -9,7 +9,16 @@ import net.minecraft.world.entity.Entity;
+ import net.minecraft.world.level.Level;
+ import org.jspecify.annotations.Nullable;
+ 
+-public class ClientboundRotateHeadPacket implements Packet<ClientGamePacketListener> {
++public class ClientboundRotateHeadPacket implements Packet<ClientGamePacketListener>, io.canvasmc.canvas.network.HotPacket { // Canvas - write hot packets directly
++    // Canvas start - write hot packets directly
++    @Override
++    public int canvas$write(final byte[] target, int offset) {
++        offset = io.canvasmc.canvas.network.HotPacket.writeVarInt(target, offset, this.entityId);
++        target[offset++] = this.yHeadRot;
++        return offset;
++    }
++    // Canvas end - write hot packets directly
++
+     public static final StreamCodec<FriendlyByteBuf, ClientboundRotateHeadPacket> STREAM_CODEC = Packet.codec(
+         ClientboundRotateHeadPacket::write, ClientboundRotateHeadPacket::new
+     );
+diff --git a/net/minecraft/network/protocol/game/ClientboundSetEntityMotionPacket.java b/net/minecraft/network/protocol/game/ClientboundSetEntityMotionPacket.java
+index bc52ba519964ea57e847dbf89949285a069d7cfa..b346a689f8457f9c1564f644a8f9abac9cb9047f 100644
+--- a/net/minecraft/network/protocol/game/ClientboundSetEntityMotionPacket.java
++++ b/net/minecraft/network/protocol/game/ClientboundSetEntityMotionPacket.java
+@@ -8,7 +8,14 @@ import net.minecraft.network.protocol.PacketType;
+ import net.minecraft.world.entity.Entity;
+ import net.minecraft.world.phys.Vec3;
+ 
+-public record ClientboundSetEntityMotionPacket(int id, Vec3 movement) implements Packet<ClientGamePacketListener> {
++public record ClientboundSetEntityMotionPacket(int id, Vec3 movement) implements Packet<ClientGamePacketListener>, io.canvasmc.canvas.network.HotPacket { // Canvas - write hot packets directly
++    // Canvas start - write hot packets directly
++    @Override
++    public int canvas$write(final byte[] target, final int offset) {
++        return io.canvasmc.canvas.network.HotPacket.writeLowPrecision(target, io.canvasmc.canvas.network.HotPacket.writeVarInt(target, offset, this.id), this.movement);
++    }
++    // Canvas end - write hot packets directly
++
+     public static final StreamCodec<ByteBuf, ClientboundSetEntityMotionPacket> STREAM_CODEC = StreamCodec.composite(
+         ByteBufCodecs.VAR_INT,
+         ClientboundSetEntityMotionPacket::id,
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index eccfce101683ba73ca7acf2659a94edff4b3b71e..aec41d10ceec38e59c686ed7cfb3e95841a84f67 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1843,6 +1843,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         for (final ServerPlayer player : suspendedFlushes) {
+             player.connection.suspendFlushing();
+         }
++        final io.canvasmc.canvas.network.RegionPacketLog packetLog = io.canvasmc.canvas.network.RegionPacketLog.open(regionizedWorldData, suspendedFlushes); // Canvas - region packet log
+     // Folia end - region threading
+         // Paper start - optimise Folia entity scheduler
+         //((io.papermc.paper.threadedregions.scheduler.FoliaGlobalRegionScheduler)org.bukkit.Bukkit.getGlobalRegionScheduler()).tick(); // Folia - region threading - moved to global tick
+@@ -1949,6 +1950,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         } */
+         // Folia & Canvas end - region threading
+ 
++        io.canvasmc.canvas.network.RegionPacketLog.close(packetLog); // Canvas - region packet log
+         // Folia start - region threading
+         for (final ServerPlayer player : suspendedFlushes) {
+             if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) {
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index def6a28d9d257bc0133a35d708256990fcd44044..da4eca0ab845cc3bf2a8a487c188380a2f9832e3 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1438,6 +1438,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         public void sendToTrackingPlayers(final Packet<? super ClientGamePacketListener> packet) {
+             // Canvas start - dense set of tracking players
+             if (this.seenBy instanceof io.canvasmc.canvas.util.TrackingPlayerSet set) {
++                if (io.canvasmc.canvas.network.RegionPacketLog.broadcast(ChunkMap.this.level, set, packet)) return; // Canvas - region packet log
+                 for (int i = set.size() - 1; i >= 0; --i) {
+                     final ServerPlayerConnection connection = set.raw()[i];
+                     if (connection != null) connection.send(packet);
+diff --git a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+index 9301d3767507044470512a4ed5406b530f5519cf..a7783ded7b0e81f0ae49c669825a72e000963fb1 100644
+--- a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+@@ -336,6 +336,7 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+     public void resumeFlushing() {
+         this.suspendFlushingOnServerThread = false;
+         this.canvas$flushSuspender = null; // Canvas - optimize flush calls with region threading
++        this.connection.canvas$leaveLog(); // Canvas - region packet log
+         // this helps reduce flush calls when we have nothing to flush
+         if (lastSentNonFlushPacketCount != sentNonFlushPacketCount) {
+             connection.flushChannel();
+@@ -398,10 +399,11 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+ 
+         // Canvas start - region threading
+         boolean flush = !this.suspendFlushingOnServerThread || this.canvas$flushSuspender != Thread.currentThread();
+-        if (!flush) sentNonFlushPacketCount++;
+         // Canvas end - region threading
+ 
+         try {
++            if (!flush && listener == null && this.connection.canvas$sendToOutbox(packet)) return; // Canvas - region packet log
++            if (!flush) sentNonFlushPacketCount++; // Canvas - region threading
+             // Canvas start - defer queue processing while flushing is suspended, resumeFlushing flushes the queue
+             if (this.connection.getClass() == Connection.class) {
+                 this.connection.send(packet, listener, flush, !flush);
+diff --git a/net/minecraft/server/network/ServerConnectionListener.java b/net/minecraft/server/network/ServerConnectionListener.java
+index 3851ef1342b8669e6c0971177d13e0068ef97cd9..78cc6e511de7f1c37e62cfc71cd63ae3c2a808b1 100644
+--- a/net/minecraft/server/network/ServerConnectionListener.java
++++ b/net/minecraft/server/network/ServerConnectionListener.java
+@@ -89,7 +89,7 @@ public class ServerConnectionListener {
+                                     } catch (ChannelException var5) {
+                                     }
+ 
+-                                    if (!disableFlushConsolidation) channel.pipeline().addFirst(new io.netty.handler.flush.FlushConsolidationHandler()); // Paper - Optimize network
++                                    if (!disableFlushConsolidation) channel.pipeline().addFirst(new io.netty.handler.flush.FlushConsolidationHandler(io.netty.handler.flush.FlushConsolidationHandler.DEFAULT_EXPLICIT_FLUSH_AFTER_FLUSHES, true)); // Paper - Optimize network // Canvas - one system call for all packets that are waiting in the event loop
+                                     if (!disableFlushConsolidation) channel.pipeline().addFirst(new io.canvasmc.canvas.network.SmallWriteCollector()); // Canvas - write small packets at once
+                                     ChannelPipeline pipeline = channel.pipeline().addLast(HandlerNames.TIMEOUT, new ReadTimeoutHandler(30));
+                                     if (ServerConnectionListener.this.server.repliesToStatus()) {

@@ -1,8 +1,10 @@
 package io.canvasmc.canvas.util;
 
 import ca.spottedleaf.moonrise.common.list.ReferenceList;
+import io.canvasmc.canvas.network.ConnectionSlots;
 import it.unimi.dsi.fastutil.objects.AbstractReferenceSet;
 import it.unimi.dsi.fastutil.objects.ObjectIterator;
+import java.util.Arrays;
 import java.util.NoSuchElementException;
 import net.minecraft.server.network.ServerPlayerConnection;
 
@@ -19,7 +21,26 @@ public final class TrackingPlayerSet extends AbstractReferenceSet<ServerPlayerCo
 
     private static final ServerPlayerConnection[] EMPTY = new ServerPlayerConnection[0];
 
+    private static final long[] NO_SLOTS = new long[0];
+
     private final ReferenceList<ServerPlayerConnection> list = new ReferenceList<>(EMPTY);
+    // the same connections as a bit set, see ConnectionSlots
+    private long[] slots = NO_SLOTS;
+    private int membersWithoutSlot;
+
+    /**
+     * Returns the connections as a bit set of their slots. Must not be modified or retained.
+     */
+    public long[] slots() {
+        return this.slots;
+    }
+
+    /**
+     * Whether {@link #slots()} is incomplete.
+     */
+    public boolean hasMembersWithoutSlot() {
+        return this.membersWithoutSlot != 0;
+    }
 
     /**
      * Returns the backing array, only the first {@link #size()} elements are valid. Must not be modified or retained.
@@ -57,17 +78,41 @@ public final class TrackingPlayerSet extends AbstractReferenceSet<ServerPlayerCo
 
     @Override
     public boolean add(final ServerPlayerConnection connection) {
-        return this.list.add(connection);
+        if (!this.list.add(connection)) {
+            return false;
+        }
+        final int slot = ConnectionSlots.of(connection);
+        if (slot == ConnectionSlots.NONE) {
+            ++this.membersWithoutSlot;
+            return true;
+        }
+        final int word = slot >> 6;
+        if (word >= this.slots.length) {
+            this.slots = Arrays.copyOf(this.slots, word + 1);
+        }
+        this.slots[word] |= 1L << slot;
+        return true;
     }
 
     @Override
     public boolean remove(final Object obj) {
-        return obj instanceof ServerPlayerConnection connection && this.list.remove(connection);
+        if (!(obj instanceof final ServerPlayerConnection connection) || !this.list.remove(connection)) {
+            return false;
+        }
+        final int slot = ConnectionSlots.of(connection);
+        if (slot == ConnectionSlots.NONE) {
+            --this.membersWithoutSlot;
+        } else {
+            this.slots[slot >> 6] &= ~(1L << slot);
+        }
+        return true;
     }
 
     @Override
     public void clear() {
         this.list.clear();
+        this.slots = NO_SLOTS;
+        this.membersWithoutSlot = 0;
     }
 
     @Override
@@ -106,7 +151,7 @@ public final class TrackingPlayerSet extends AbstractReferenceSet<ServerPlayerCo
                 if (this.last == null) {
                     throw new IllegalStateException();
                 }
-                TrackingPlayerSet.this.list.remove(this.last);
+                TrackingPlayerSet.this.remove(this.last);
                 this.last = null;
             }
         };
