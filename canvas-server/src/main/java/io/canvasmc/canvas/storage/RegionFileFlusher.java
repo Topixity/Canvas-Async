@@ -4,6 +4,7 @@ import ca.spottedleaf.moonrise.common.util.WorldUtil;
 import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO;
 import com.mojang.logging.LogUtils;
 import io.papermc.paper.threadedregions.RegionizedServer;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
@@ -65,6 +66,10 @@ public final class RegionFileFlusher {
             Throwable failure = null;
             try {
                 MoonriseRegionFileIO.canvas$awaitQueuedWrites(this.world);
+                final int unwritten = MoonriseRegionFileIO.canvas$retryFailedWrites(this.world);
+                if (unwritten != 0) {
+                    throw new IOException(unwritten + " chunks could not be written");
+                }
                 MoonriseRegionFileIO.flushRegionStorages(this.world);
                 OrderedFileWriter.PLAYER_DATA.flush(); // the players were saved before the request
             } catch (final Throwable thrown) {

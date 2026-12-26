@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
@@ -30,12 +31,16 @@ import org.slf4j.Logger;
  * <p>
  * Writes that are not on disk yet are visible through {@link #read(Path)} and {@link #lastModified(Path)}, readers must use those.
  * No write is ever dropped or merged. Any thread that has to wait helps with the queue instead of idling.
+ * <p>
+ * When a write fails, for example because the disk is full, its content stays visible to readers and it is tried again until
+ * there is newer content for the same file.
  */
 public final class OrderedFileWriter {
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final OpenOption[] REPLACE_OPTIONS = {StandardOpenOption.WRITE, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING};
     private static final OpenOption[] REPLACE_SYNC_OPTIONS = {StandardOpenOption.SYNC, StandardOpenOption.WRITE, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING};
     private static final long MAX_PENDING_BYTES = 32L * 1024L * 1024L;
+    private static final long RETRY_NANOS = TimeUnit.SECONDS.toNanos(10L);
     private static final Path NO_FILE = Path.of("");
     private static final byte[] NO_CONTENT = new byte[0];
 
@@ -44,6 +49,7 @@ public final class OrderedFileWriter {
     private final Queue<Write> queue = new ConcurrentLinkedQueue<>();
     private final Map<Path, Write> newest = new ConcurrentHashMap<>();
     private final AtomicLong pendingBytes = new AtomicLong();
+    private final Queue<Write> failed = new ConcurrentLinkedQueue<>();
     private final ReentrantLock writeLock = new ReentrantLock(true); // waiting threads must not be overtaken by the writer thread
     private final Thread thread;
 
@@ -142,6 +148,11 @@ public final class OrderedFileWriter {
             // the file can be writable in a directory that is not
             Files.write(target, content, options);
             return;
+        } catch (final ClosedByInterruptException exception) {
+            throw exception; // repeated
+        } catch (final IOException exception) {
+            Files.deleteIfExists(temporary);
+            throw exception;
         }
         try {
             Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
@@ -185,7 +196,7 @@ public final class OrderedFileWriter {
     }
 
     /**
-     * Returns when everything that was submitted for this file is on disk.
+     * Returns when everything that was submitted for this file is on disk, or could not be written.
      */
     public void await(final Path file) {
         final Write write = this.newest.get(file);
@@ -194,18 +205,45 @@ public final class OrderedFileWriter {
     }
 
     /**
-     * Returns when everything that was submitted is on disk.
+     * Returns when everything that was submitted is on disk, or could not be written.
      */
     public void flush() {
+        this.retryFailed();
         while (this.writeNext()) {
         }
     }
 
+    private void retryFailed() {
+        for (int remaining = this.failed.size(); remaining > 0; --remaining) {
+            final Write write = this.failed.poll();
+            if (write == null) {
+                return;
+            }
+            synchronized (this.queue) {
+                if (this.newest.get(write.file) != write) {
+                    continue; // there is newer content
+                }
+                write.done = false;
+                this.pendingBytes.addAndGet(write.weight);
+                this.queue.add(write);
+            }
+        }
+    }
+
     private void run() {
+        long nextRetry = 0L;
         while (true) {
             try {
                 if (!this.writeNext()) {
-                    LockSupport.park(this);
+                    if (this.failed.isEmpty()) {
+                        LockSupport.park(this);
+                        nextRetry = System.nanoTime() + RETRY_NANOS;
+                    } else if (nextRetry - System.nanoTime() > 0L) {
+                        LockSupport.parkNanos(this, nextRetry - System.nanoTime());
+                    } else {
+                        this.retryFailed();
+                        nextRetry = System.nanoTime() + RETRY_NANOS;
+                    }
                     Thread.interrupted(); // the next park would return at once
                 }
             } catch (final Throwable thrown) {
@@ -226,11 +264,15 @@ public final class OrderedFileWriter {
             }
             try {
                 writeUninterruptibly(write);
+                this.newest.remove(write.file, write);
+            } catch (final IOException exception) {
+                LOGGER.error("Failed to write {}, trying again later", write.file, exception);
+                this.failed.add(write);
             } catch (final Throwable thrown) {
                 LOGGER.error("Failed to write {}", write.file, thrown);
+                this.newest.remove(write.file, write);
             } finally {
                 write.done = true;
-                this.newest.remove(write.file, write);
                 this.pendingBytes.addAndGet(-write.weight);
             }
             return true;
