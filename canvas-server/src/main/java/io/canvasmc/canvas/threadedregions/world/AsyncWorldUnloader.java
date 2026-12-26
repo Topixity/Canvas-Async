@@ -8,7 +8,6 @@ import io.canvasmc.canvas.threadedregions.ticket.SaveAllTicket;
 import io.canvasmc.canvas.threadedregions.ticket.UnloadTicket;
 import io.canvasmc.canvas.util.Util;
 import io.papermc.paper.threadedregions.RegionizedServer;
-import io.papermc.paper.threadedregions.TickRegions;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -30,9 +29,10 @@ import org.slf4j.Logger;
 /**
  * Unloads worlds without stalling any region.
  * <p>
- * The global tick only decides whether a world may be unloaded, and forgets about it in the end. Everything in between
- * happens on a {@link WorldShutdownThread}, of which only a few run at the same time. Every request is answered exactly
- * once, also when the server is stopped in the meantime.
+ * The global tick only asks the listeners whether a world may be unloaded, and forgets about it in the end. Everything in
+ * between happens on a {@link WorldShutdownThread}, of which only a few run at the same time. Both steps go through
+ * {@link GlobalSteps}, so unloading a lot of worlds at once does not add up in a single tick. Every request is answered
+ * exactly once, never before the method returned unless the server is stopping, and also when it is stopped in the meantime.
  */
 @NullMarked
 public final class AsyncWorldUnloader {
@@ -62,6 +62,7 @@ public final class AsyncWorldUnloader {
         final ServerLevel level;
         final boolean save;
         final Consumer<WorldUnloadResult> callback;
+        final long requestedAt = System.nanoTime();
 
         Request(final ServerLevel level, final boolean save, final Consumer<WorldUnloadResult> callback) {
             this.level = level;
@@ -84,15 +85,10 @@ public final class AsyncWorldUnloader {
     public void unload(final ServerLevel level, final boolean save, final Consumer<WorldUnloadResult> callback) {
         Preconditions.checkArgument(callback != null, "Callback cannot be null");
         final Request request = new Request(level, save, callback);
-        if (RegionizedServer.isGlobalTickThread()) {
-            this.begin(request, false);
-            return;
-        }
-
         synchronized (this.lock) {
             if (!this.closed) {
                 this.requested.add(request);
-                this.runOnGlobalTick(() -> {
+                GlobalSteps.INSTANCE.add(() -> {
                     synchronized (this.lock) {
                         if (!this.requested.remove(request)) {
                             return; // answered by shutdown
@@ -111,14 +107,6 @@ public final class AsyncWorldUnloader {
      */
     void unloadFailed(final ServerLevel level, final Consumer<WorldUnloadResult> callback) {
         this.begin(new Request(level, false, callback), true);
-    }
-
-    private void runOnGlobalTick(final Runnable run) {
-        if (TickRegions.hasStarted()) {
-            RegionizedServer.getInstance().addTask(run);
-        } else {
-            RegionizedServer.getInstance().addTaskWithoutNotify(run);
-        }
     }
 
     // global tick
@@ -222,7 +210,7 @@ public final class AsyncWorldUnloader {
      */
     void finished(final WorldShutdownThread thread) {
         // run on the global tick so parallel unloads can't race on the world list
-        this.runOnGlobalTick(() -> this.complete(thread));
+        GlobalSteps.INSTANCE.addRemoval(() -> this.complete(thread));
     }
 
     // global tick, or the server shutdown thread
@@ -242,7 +230,10 @@ public final class AsyncWorldUnloader {
         this.startWaiting();
 
         final WorldUnloadResult result = thread.hasFailures() ? WorldUnloadResult.UNLOADED_WITH_ERRORS : WorldUnloadResult.SUCCESS;
-        LOGGER.info("Completed {} unload{}", Util.getLevelName(level), result == WorldUnloadResult.SUCCESS ? "" : " with errors");
+        LOGGER.info(
+            "Unloaded {} in {}ms{}", Util.getLevelName(level),
+            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - thread.request.requestedAt), result == WorldUnloadResult.SUCCESS ? "" : " with errors"
+        );
         thread.request.answer(result);
     }
 

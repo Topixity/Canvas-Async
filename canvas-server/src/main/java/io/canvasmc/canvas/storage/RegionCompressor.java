@@ -32,7 +32,13 @@ public final class RegionCompressor {
     // buffers larger than this are not kept
     private static final int MAX_KEPT = 512 * 1024;
 
-    private static final ThreadLocal<Context> CONTEXT = ThreadLocal.withInitial(Context::new);
+    // Direct memory is shared with the network and can run out. Then zlib does the work, which does not need any, and nobody tries again for a while: a failed
+    // allocation can take half a second and a full garbage collection.
+    private static final long PAUSE_NANOS = java.util.concurrent.TimeUnit.MINUTES.toNanos(1L);
+    private static volatile boolean paused;
+    private static volatile long pausedSince;
+
+    private static final ThreadLocal<ThreadState> STATE = ThreadLocal.withInitial(ThreadState::new);
 
     private RegionCompressor() {
     }
@@ -45,46 +51,116 @@ public final class RegionCompressor {
         }
     }
 
+    private static final class ThreadState {
+
+        private byte @Nullable [] buffer; // null while a stream uses it
+        private @Nullable Context context;
+    }
+
     /**
-     * The buffers and the native context of one thread, taken while a stream uses it
+     * The native context of one thread and its buffers
      */
     private static final class Context {
 
-        private byte @Nullable [] buffer = new byte[64 * 1024];
-        private final VelocityCompressor compressor = Natives.compress.get().create(LEVEL);
-        private final ByteBuf input = UnpooledByteBufAllocator.DEFAULT.directBuffer(64 * 1024);
-        private final ByteBuf output = UnpooledByteBufAllocator.DEFAULT.directBuffer(32 * 1024);
+        private final VelocityCompressor compressor;
+        private final ByteBuf input;
+        private final ByteBuf output;
 
         private Context() {
-            final VelocityCompressor compressor = this.compressor;
-            final ByteBuf input = this.input;
-            final ByteBuf output = this.output;
-            CleanerHolder.CLEANER.register(this, () -> {
-                compressor.close();
-                input.release();
-                output.release();
-            });
+            VelocityCompressor compressor = null;
+            ByteBuf input = null;
+            ByteBuf output = null;
+            boolean complete = false;
+            try {
+                compressor = Natives.compress.get().create(LEVEL);
+                input = UnpooledByteBufAllocator.DEFAULT.directBuffer(64 * 1024);
+                output = UnpooledByteBufAllocator.DEFAULT.directBuffer(32 * 1024);
+                register(this, compressor, input, output);
+                complete = true;
+            } finally {
+                if (!complete) {
+                    release(compressor, input, output);
+                }
+            }
+            this.compressor = compressor;
+            this.input = input;
+            this.output = output;
         }
 
-        private void compress(final byte[] data, final int length, final OutputStream out) throws IOException {
-            final ByteBuf input = length <= MAX_KEPT ? this.input : UnpooledByteBufAllocator.DEFAULT.directBuffer(length);
-            final ByteBuf output = length <= MAX_KEPT ? this.output : UnpooledByteBufAllocator.DEFAULT.directBuffer(length / 2);
+        // static, so that the action cannot hold a reference to the context
+        private static void register(final Context context, final VelocityCompressor compressor, final ByteBuf input, final ByteBuf output) {
+            CleanerHolder.CLEANER.register(context, () -> release(compressor, input, output));
+        }
+
+        private static void release(final @Nullable VelocityCompressor compressor, final @Nullable ByteBuf input, final @Nullable ByteBuf output) {
+            if (compressor != null) {
+                compressor.close();
+            }
+            if (input != null) {
+                input.release();
+            }
+            if (output != null) {
+                output.release();
+            }
+        }
+    }
+
+    /**
+     * Compresses the data with the native library.
+     *
+     * @return false if that was not possible. Then nothing was written to {@code out}.
+     */
+    private static boolean compressNative(final ThreadState state, final byte[] data, final int length, final OutputStream out) throws IOException {
+        if (paused) {
+            if (System.nanoTime() - pausedSince < PAUSE_NANOS) {
+                return false;
+            }
+            paused = false;
+        }
+        ByteBuf ownInput = null;
+        ByteBuf ownOutput = null;
+        try {
+            final ByteBuf output;
             try {
+                Context context = state.context;
+                if (context == null) {
+                    state.context = context = new Context();
+                }
+                final boolean own = length > MAX_KEPT;
+                final ByteBuf input = own ? ownInput = UnpooledByteBufAllocator.DEFAULT.directBuffer(length) : context.input;
+                output = own ? ownOutput = UnpooledByteBufAllocator.DEFAULT.directBuffer(length / 2) : context.output;
                 input.clear().writeBytes(data, 0, length);
                 output.clear();
-                this.compressor.deflate(input, output);
+                context.compressor.deflate(input, output);
                 if (VERIFY) {
                     verify(data, length, output);
                 }
-                output.readBytes(out, output.readableBytes());
-            } catch (final DataFormatException ex) {
-                throw new IOException("Failed to compress", ex);
-            } finally {
-                if (input != this.input) {
-                    input.release();
-                    output.release();
-                }
+            } catch (final Throwable thr) {
+                pausedSince = System.nanoTime();
+                paused = true;
+                LOGGER.warn("Failed to compress chunk data with the native library, using zlib for a minute: {}", thr.toString());
+                return false;
             }
+            output.readBytes(out, output.readableBytes());
+            return true;
+        } finally {
+            if (ownInput != null) {
+                ownInput.release();
+            }
+            if (ownOutput != null) {
+                ownOutput.release();
+            }
+        }
+    }
+
+    private static void compressZlib(final byte[] data, final int length, final OutputStream out) throws IOException {
+        final Deflater deflater = new Deflater();
+        try {
+            final DeflaterOutputStream stream = new DeflaterOutputStream(out, deflater);
+            stream.write(data, 0, length);
+            stream.finish();
+        } finally {
+            deflater.end();
         }
     }
 
@@ -130,9 +206,9 @@ public final class RegionCompressor {
 
         private BufferingOutputStream(final OutputStream out) {
             this.out = out;
-            final Context context = CONTEXT.get();
-            this.buffer = context.buffer == null ? new byte[64 * 1024] : context.buffer;
-            context.buffer = null; // for a second stream on this thread
+            final ThreadState state = STATE.get();
+            this.buffer = state.buffer == null ? new byte[64 * 1024] : state.buffer;
+            state.buffer = null; // for a second stream on this thread
         }
 
         private boolean ensure(final int additional) throws IOException {
@@ -146,14 +222,18 @@ public final class RegionCompressor {
             if (needed <= this.buffer.length) {
                 return true;
             }
-            if (needed > MAX_BUFFERED || needed < 0) {
-                this.fallback = new java.io.BufferedOutputStream(new DeflaterOutputStream(this.out));
-                this.fallback.write(this.buffer, 0, this.length);
-                this.buffer = new byte[0];
-                return false;
+            if (needed <= MAX_BUFFERED && needed >= 0) {
+                try {
+                    this.buffer = Arrays.copyOf(this.buffer, Math.max(needed, this.buffer.length * 2));
+                    return true;
+                } catch (final OutOfMemoryError ignored) {
+                    // zlib does not need everything in memory
+                }
             }
-            this.buffer = Arrays.copyOf(this.buffer, Math.max(needed, this.buffer.length * 2));
-            return true;
+            this.fallback = new java.io.BufferedOutputStream(new DeflaterOutputStream(this.out));
+            this.fallback.write(this.buffer, 0, this.length);
+            this.buffer = new byte[0];
+            return false;
         }
 
         @Override
@@ -191,10 +271,12 @@ public final class RegionCompressor {
                     this.fallback.close();
                     return;
                 }
-                final Context context = CONTEXT.get();
-                context.compress(this.buffer, this.length, this.out);
+                final ThreadState state = STATE.get();
+                if (!compressNative(state, this.buffer, this.length, this.out)) {
+                    compressZlib(this.buffer, this.length, this.out);
+                }
                 if (this.buffer.length <= MAX_KEPT) {
-                    context.buffer = this.buffer;
+                    state.buffer = this.buffer;
                 }
                 // not after a failure (too large for example): closing is what writes the data to the region file
                 this.out.close();

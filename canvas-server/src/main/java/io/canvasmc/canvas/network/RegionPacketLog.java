@@ -34,13 +34,13 @@ import org.slf4j.LoggerFactory;
  */
 public final class RegionPacketLog {
 
-    private static final Logger LOGGER = LoggerFactory.getLogger("RegionPacketLog");
+    static final Logger LOGGER = LoggerFactory.getLogger("RegionPacketLog");
     static final boolean VERIFY = Boolean.getBoolean("canvas.verify.packetLog");
     private static final boolean ENABLED = !Boolean.getBoolean("canvas.disablePacketLog");
 
     /** For fewer receivers it is not worth to look at the entry for every connection of the region. */
     private static final int MIN_RECEIVERS = 6;
-    static final int SECTION_SIZE = 256;
+    static final int SECTION_SIZE = 64; // a power of two
 
     private static final VarHandle SIZE;
 
@@ -80,10 +80,14 @@ public final class RegionPacketLog {
             this.receivers = new long[SECTION_SIZE * words];
         }
 
-        byte @Nullable [] frame(final int index, final PacketEncoder<?> encoder, final int threshold) {
+        /** @param keep see {@link PacketFrames#encodeOnce} */
+        byte @Nullable [] frame(final int index, final PacketEncoder<?> encoder, final int threshold, final boolean keep) {
             Object frame = FRAME.getAcquire(this.frames, index);
             if (frame == null) {
                 frame = PacketFrames.encode(encoder, this.packets[index], threshold);
+                if (!keep) {
+                    return (byte[])frame;
+                }
                 FRAME.setRelease(this.frames, index, frame == null ? NO_FRAME : frame);
             }
             return frame instanceof final byte[] bytes ? bytes : null;
@@ -105,6 +109,7 @@ public final class RegionPacketLog {
         return current == threshold || (current == NO_THRESHOLD && (this.frameThreshold.compareAndSet(NO_THRESHOLD, threshold) || this.frameThreshold.get() == threshold));
     }
 
+    final Object token = new Object(); // for remembered bytes that are only valid for this log, without holding on to the log itself
     private final RegionizedWorldData region;
     private final Thread owner = Thread.currentThread();
     final int words; // length of the bit set of one entry
@@ -112,10 +117,11 @@ public final class RegionPacketLog {
     private final long[] receivers; // everybody who got something
     private final Connection[] connections;
     private int connectionCount;
-    final Section first;
-    private Section last;
+    @Nullable Section first; // created with the first entry, most regions are too small to have one; published by the size
+    private @Nullable Section last;
     private int lastStart; // index of the first entry in the last section
     private int size; // written by the owner, read by everybody
+    private boolean closed; // by the owner, before the event loops get the rest
 
     private RegionPacketLog(final RegionizedWorldData region, final int words, final int players) {
         this.region = region;
@@ -123,7 +129,6 @@ public final class RegionPacketLog {
         this.attached = new long[words];
         this.receivers = new long[words];
         this.connections = new Connection[players];
-        this.first = this.last = new Section(words);
     }
 
     /**
@@ -167,6 +172,19 @@ public final class RegionPacketLog {
         return (this.receivers[outbox.word] & outbox.mask) != 0L;
     }
 
+    /** Whether one of the entries in this range is meant for the connection. Can be called by any thread that got the end from {@link #size()}. */
+    boolean hasEntryFor(final Outbox outbox, final int from, final int to) {
+        Section section = this.first;
+        for (int start = 0; start < to; start += SECTION_SIZE, section = section.next) {
+            for (int i = Math.max(from - start, 0), end = Math.min(to - start, SECTION_SIZE); i < end; ++i) {
+                if ((section.receivers[i * this.words + outbox.word] & outbox.mask) != 0L) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     public static boolean isWithoutHooks(final Packet<?> packet) {
         return WITHOUT_HOOKS.get(packet.getClass());
     }
@@ -195,7 +213,9 @@ public final class RegionPacketLog {
         final int words = this.words;
         final int size = this.size;
         Section section = this.last;
-        if (size - this.lastStart == SECTION_SIZE) {
+        if (section == null) {
+            this.first = this.last = section = new Section(words);
+        } else if (size - this.lastStart == SECTION_SIZE) {
             this.last = section = section.next = new Section(words);
             this.lastStart = size;
         }
@@ -236,6 +256,11 @@ public final class RegionPacketLog {
         return (int)SIZE.getAcquire(this);
     }
 
+    /** Whether the region sends nothing more with this log. An event loop may see it late, but always when it writes the last packets. */
+    boolean isClosed() {
+        return this.closed;
+    }
+
     /**
      * Passes everything on to the event loops and lets the connections flush again.
      */
@@ -247,6 +272,7 @@ public final class RegionPacketLog {
     }
 
     private void submit() {
+        this.closed = true;
         List<Batch> batches = null;
         for (int i = 0; i < this.connectionCount; ++i) {
             final Connection connection = this.connections[i];

@@ -66,7 +66,7 @@ public final class RegionFileFlusher {
             Throwable failure = null;
             try {
                 MoonriseRegionFileIO.canvas$awaitQueuedWrites(this.world);
-                final int unwritten = MoonriseRegionFileIO.canvas$retryFailedWrites(this.world);
+                final int unwritten = MoonriseRegionFileIO.canvas$retryFailedWrites(this.world, false);
                 if (unwritten != 0) {
                     throw new IOException(unwritten + " chunks could not be written");
                 }

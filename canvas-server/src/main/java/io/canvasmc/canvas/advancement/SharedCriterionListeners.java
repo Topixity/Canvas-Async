@@ -226,6 +226,21 @@ public final class SharedCriterionListeners {
             return active;
         }
 
+        /**
+         * Whether {@link #candidates} would return any listener for the key.
+         */
+        public boolean hasCandidates(final Object key, final Predicate<? super T> couldMatch) {
+            if (this.additional != null) {
+                return true;
+            }
+            for (final int index : this.shared.candidates(key, couldMatch)) {
+                if (this.isActive(index)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         @Override
         public Set<Map.Entry<TriggerInstanceKey, T>> entrySet() {
             return new AbstractSet<>() {

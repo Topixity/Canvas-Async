@@ -153,7 +153,8 @@ public final class OutboundPipeline {
         return this.compression == null ? -1 : this.compression.getThreshold();
     }
 
-    void write(final byte[] bytes, final int length) {
+    /** Only if {@link #isDirect}. */
+    public void write(final byte[] bytes, final int length) {
         this.collector.write(this.collectorContext, bytes, length);
     }
 

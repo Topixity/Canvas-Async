@@ -42,6 +42,7 @@ public final class SectionPacker {
     private final int[] indexOf = new int[256];
     private final byte[] distinct = new byte[5];
     private final int[] table = new int[128]; // header entries of cubes with data, by hash
+    long packed; // number of arrays packed, for the log of the self check
 
     public static int get(final byte[] packed, final int position) {
         final int header = (short)SHORTS.get(packed, (position >>> 6 & 0x30 | position >>> 4 & 0xC | position >>> 2 & 3) << 1);
@@ -180,6 +181,7 @@ public final class SectionPacker {
             SHORTS.set(out, index << 1, (short)header);
         }
         this.clearRowIndex();
+        ++this.packed;
         return Arrays.copyOf(out, size);
     }
 
@@ -297,6 +299,7 @@ public final class SectionPacker {
             SHORTS.set(out, index << 1, (short)header);
             this.clearIndex(count);
         }
+        ++this.packed;
         return Arrays.copyOf(out, size);
     }
 

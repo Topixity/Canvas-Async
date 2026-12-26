@@ -18,12 +18,9 @@ public final class Outbox {
 
     private static final Packet<?>[] NO_PACKETS = new Packet<?>[0];
     private static final int[] NO_POSITIONS = new int[0];
-    private static final FastThreadLocal<byte[]> BYTES = new FastThreadLocal<>() {
-        @Override
-        protected byte[] initialValue() {
-            return new byte[16 * 1024];
-        }
-    };
+    private static final int CAPACITY = 16 * 1024;
+    private static final byte[] NO_BYTES = new byte[0];
+    private static final FastThreadLocal<byte[]> BYTES = new FastThreadLocal<>(); // empty while an outbox uses it
     private static final VarHandle SIZE;
     private static final VarHandle PACKETS;
     private static final VarHandle POSITIONS;
@@ -50,11 +47,15 @@ public final class Outbox {
     private boolean closed;
 
     // used by the event loop only
-    private RegionPacketLog.Section section;
-    private int logIndex;
+    private RegionPacketLog.@Nullable Section section;
+    private int sectionStart; // index of its first entry
+    private int logIndex; // the next entry, in this section or directly behind it
     private int index;
-    private @Nullable PacketEncoder<?> encoder; // null: every packet has to pass the pipeline
+    private @Nullable PacketEncoder<?> directEncoder; // null: every packet has to pass the pipeline
+    private @Nullable PacketEncoder<?> encoder; // the same, or null if the frames of the log cannot be used
     private int threshold;
+    private boolean writing;
+    private boolean keepBytes; // the region sends nothing more with this log, so the bytes of a packet can be used for the other receivers
     private byte @Nullable [] bytes; // collected frames
     private int length;
     private int count;
@@ -66,7 +67,6 @@ public final class Outbox {
         this.log = log;
         this.word = slot >> 6;
         this.mask = 1L << slot;
-        this.section = log.first;
     }
 
     /** Everything that was sent up to a moment. */
@@ -74,6 +74,16 @@ public final class Outbox {
         /** On the event loop. */
         public void write(final Connection connection) {
             this.outbox.write(connection, this.logSize, this.size);
+        }
+
+        /** Can be called by any thread, does not hold on to the log. */
+        public Object token() {
+            return this.outbox.log.token;
+        }
+
+        /** Whether the region sent anything to this connection after these sizes. Can be called by any thread. */
+        public boolean hasMoreThan(final int logSize, final int size) {
+            return this.size > size || this.outbox.log.hasEntryFor(this.outbox, logSize, this.logSize);
         }
     }
 
@@ -115,13 +125,31 @@ public final class Outbox {
 
     /** Can be called by any thread. */
     public Barrier barrier() {
-        final int size = (int)SIZE.getAcquire(this); // first, the positions of these packets are within the log then
-        return new Barrier(this, this.log.size(), size);
+        int size = (int)SIZE.getAcquire(this);
+        while (true) {
+            final int logSize = this.log.size();
+            // Both have to belong to the same moment. If there is another packet now, it may be in front of the last entries of the log.
+            final int current = (int)SIZE.getAcquire(this);
+            if (current == size) {
+                return new Barrier(this, logSize, size);
+            }
+            size = current;
+        }
+    }
+
+    /** On the event loop: whether something in here was not written yet. */
+    public boolean hasUnwritten() {
+        return this.barrier().hasMoreThan(this.logIndex, this.index);
+    }
+
+    /** On the event loop, after the log was closed. */
+    public void writeAll(final Connection connection) {
+        this.barrier().write(connection);
     }
 
     /** On the event loop, after the log was closed. */
     public void writeAndFlush(final Connection connection) throws Exception {
-        this.write(connection, this.log.size(), this.size);
+        this.writeAll(connection);
         final OutboundPipeline pipeline = connection.canvas$outboundPipeline();
         if (pipeline.isDirect(connection.channel)) {
             pipeline.flush();
@@ -133,27 +161,70 @@ public final class Outbox {
         }
     }
 
+    /**
+     * A handler of a plugin can send something in response to one of these packets, or because the channel is not writable any more, and that can get here
+     * again. So the position is always right when something is written: it is behind the packet when that is given to the pipeline, and in front of it when
+     * the bytes of earlier ones are. The inner call continues there, and the outer one behind the last packet of the inner.
+     */
     private void write(final Connection connection, final int logSize, final int size) {
+        if (this.writing) {
+            final byte[] outer = this.bytes;
+            this.bytes = new byte[CAPACITY]; // what is in there may still be needed
+            try {
+                this.write0(connection, logSize, size);
+                this.passOn(connection);
+            } finally {
+                this.length = 0;
+                this.count = 0;
+                this.bytes = outer;
+            }
+            return;
+        }
+        final byte[] shared = BYTES.get();
+        // a handler can send to another connection of this event loop, which writes its own outbox then
+        final byte[] bytes = shared == null || shared == NO_BYTES ? new byte[CAPACITY] : shared;
+        BYTES.set(NO_BYTES);
+        this.bytes = bytes;
+        this.keepBytes = this.log.isClosed();
+        this.writing = true;
+        try {
+            this.lookAtPipeline(connection);
+            this.write0(connection, logSize, size);
+            this.passOn(connection);
+        } finally {
+            this.writing = false;
+            this.length = 0;
+            this.count = 0;
+            this.directEncoder = null;
+            this.encoder = null;
+            this.bytes = null;
+            BYTES.set(bytes);
+        }
+    }
+
+    /** Whenever something else could have run, a plugin may change the pipeline at any time. */
+    private void lookAtPipeline(final Connection connection) {
         final OutboundPipeline pipeline = connection.canvas$outboundPipeline();
         pipeline.update();
         this.threshold = pipeline.compressionThreshold();
-        this.encoder = pipeline.isDirect(connection.channel) && this.log.hasFramesFor(this.threshold) && !PacketFrames.isObserved() ? pipeline.encoder() : null;
-        this.bytes = BYTES.get();
-        this.write0(connection, logSize, size);
-        this.passOn(connection);
-        this.encoder = null;
-        this.bytes = null;
+        this.directEncoder = pipeline.isDirect(connection.channel) && !PacketFrames.isObserved() ? pipeline.encoder() : null;
+        this.encoder = this.directEncoder != null && this.log.hasFramesFor(this.threshold) ? this.directEncoder : null;
     }
 
     private void write0(final Connection connection, final int logSize, final int size) {
-        if (this.index < size) {
-            final Packet<?>[] packets = (Packet<?>[])PACKETS.getAcquire(this);
-            final int[] positions = (int[])POSITIONS.getAcquire(this);
-            do {
-                final int index = this.index++;
-                this.writeLog(connection, positions[index]);
-                this.write(connection, packets[index]);
-            } while (this.index < size);
+        for (int index; (index = this.index) < size;) {
+            this.writeLog(connection, ((int[])POSITIONS.getAcquire(this))[index]);
+            if (this.index != index) {
+                continue;
+            }
+            final Packet<?> packet = ((Packet<?>[])PACKETS.getAcquire(this))[index];
+            final byte[] frame = this.frame(packet);
+            if (this.hasToPassOn(frame)) {
+                this.passOn(connection);
+                continue; // look at everything again
+            }
+            this.index = index + 1;
+            this.write(connection, packet, frame);
         }
         this.writeLog(connection, logSize);
     }
@@ -161,54 +232,71 @@ public final class Outbox {
     private void writeLog(final Connection connection, final int end) {
         final int words = this.log.words;
         final long mask = this.mask;
-        int logIndex = this.logIndex;
-        while (logIndex < end) {
-            final int first = logIndex & (RegionPacketLog.SECTION_SIZE - 1);
-            if (first == 0 && logIndex != 0) {
+        next:
+        for (int logIndex; (logIndex = this.logIndex) < end;) {
+            if (this.section == null) {
+                this.section = this.log.first;
+            } else if (logIndex == this.sectionStart + RegionPacketLog.SECTION_SIZE) {
                 this.section = this.section.next;
+                this.sectionStart = logIndex;
             }
             final RegionPacketLog.Section section = this.section;
             final long[] receivers = section.receivers;
-            final int last = Math.min(RegionPacketLog.SECTION_SIZE, first + end - logIndex);
-            for (int i = first, at = first * words + this.word; i < last; ++i, at += words) {
+            final int start = this.sectionStart;
+            final int last = Math.min(RegionPacketLog.SECTION_SIZE, end - start);
+            for (int i = logIndex - start, at = i * words + this.word; i < last; ++i, at += words) {
                 if ((receivers[at] & mask) != 0L) {
-                    this.write(connection, section, i);
+                    final int position = start + i;
+                    final byte[] frame = this.encoder == null ? null : section.frame(i, this.encoder, this.threshold, this.keepBytes);
+                    if (this.hasToPassOn(frame)) {
+                        this.logIndex = position;
+                        this.passOn(connection);
+                        continue next; // look at everything again
+                    }
+                    this.logIndex = position + 1;
+                    this.write(connection, section.packets[i], frame);
+                    if (this.logIndex != position + 1) {
+                        continue next;
+                    }
                 }
             }
-            logIndex += last - first;
-            this.logIndex = logIndex;
+            this.logIndex = start + last;
         }
     }
 
-    private void write(final Connection connection, final RegionPacketLog.Section section, final int index) {
-        final byte[] frame = this.encoder == null ? null : section.frame(index, this.encoder, this.threshold);
-        if (frame == null) {
-            this.write(connection, section.packets[index]);
-            return;
+    private byte @Nullable [] frame(final Packet<?> packet) {
+        if (this.directEncoder == null || !(packet instanceof final ReusedPacket reused)) {
+            return null;
         }
-        if (this.length + frame.length > this.bytes.length) {
-            this.passOn(connection);
-        }
-        System.arraycopy(frame, 0, this.bytes, this.length, frame.length);
-        this.length += frame.length;
-        ++this.count;
-        if (this.written != null) {
-            this.written.add(section.packets[index]);
-        }
+        return this.keepBytes ? PacketFrames.encodeOnce(this.directEncoder, packet, reused, this.threshold, this.log.token)
+            : PacketFrames.encode(this.directEncoder, packet, this.threshold);
+    }
+
+    /** @param frame the bytes of the next packet, or null if it has to pass the pipeline */
+    private boolean hasToPassOn(final byte @Nullable [] frame) {
+        return this.length != 0 && (frame == null || this.length + frame.length > this.bytes.length);
     }
 
     private void passOn(final Connection connection) {
-        if (this.length != 0) {
-            connection.canvas$outboundPipeline().write(this.bytes, this.length);
-            connection.canvas$countWritten(this.count);
+        final int length = this.length;
+        if (length != 0) {
+            final int count = this.count;
             this.length = 0;
             this.count = 0;
+            connection.canvas$write(this.bytes, length, count);
+            this.lookAtPipeline(connection);
         }
     }
 
-    private void write(final Connection connection, final Packet<?> packet) {
-        this.passOn(connection);
-        connection.canvas$write(packet);
+    private void write(final Connection connection, final Packet<?> packet, final byte @Nullable [] frame) {
+        if (frame != null) {
+            System.arraycopy(frame, 0, this.bytes, this.length, frame.length);
+            this.length += frame.length;
+            ++this.count;
+        } else {
+            connection.canvas$write(packet);
+            this.lookAtPipeline(connection);
+        }
         if (this.written != null) {
             this.written.add(packet);
         }

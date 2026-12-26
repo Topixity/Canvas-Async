@@ -25,10 +25,16 @@ import org.slf4j.Logger;
  */
 public final class ChunkDataPacker {
     private static final Logger LOGGER = LogUtils.getLogger();
-    private static final long PASS_INTERVAL_MILLIS = Math.max(1L, Long.getLong("canvas.coldchunks.intervalMillis", 10_000L));
+    private static final long PASS_INTERVAL_MILLIS = Math.max(1L, Long.getLong("canvas.coldchunks.intervalMillis", 5_000L));
     private static final long WORK_NANOS = TimeUnit.MILLISECONDS.toNanos(1L);
 
+    private static final long ERROR_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(1L);
+    private static final boolean VERIFY = Boolean.getBoolean("canvas.verify.coldchunks");
+
     private final SectionPacker packer = new SectionPacker();
+    private int passes;
+    private boolean failed;
+    private long lastError;
 
     private ChunkDataPacker() {
     }
@@ -50,9 +56,21 @@ public final class ChunkDataPacker {
             }
             try {
                 this.pass(server);
+                if (VERIFY && ++this.passes % 100 == 0) {
+                    LOGGER.info("Chunk data packer: {} arrays packed in {} passes", this.packer.packed, this.passes);
+                }
             } catch (final Throwable throwable) {
-                LOGGER.error("Failed to pack chunk data", throwable);
+                this.logError(throwable);
             }
+        }
+    }
+
+    private void logError(final Throwable throwable) {
+        final long now = System.nanoTime();
+        if (!this.failed || now - this.lastError >= ERROR_INTERVAL_NANOS) {
+            this.failed = true;
+            this.lastError = now;
+            LOGGER.error("Failed to pack chunk data, further errors are not logged for a minute", throwable);
         }
     }
 
@@ -60,7 +78,11 @@ public final class ChunkDataPacker {
         long start = System.nanoTime();
         for (final ServerLevel level : server.getAllLevels()) {
             for (final NewChunkHolder holder : ((ChunkSystemServerLevel)level).moonrise$getChunkTaskScheduler().chunkHolderManager.getChunkHolders()) {
-                this.processHolder(holder);
+                try {
+                    this.processHolder(holder);
+                } catch (final Throwable throwable) {
+                    this.logError(throwable); // go on with the other chunks
+                }
                 if (System.nanoTime() - start > WORK_NANOS) {
                     if (!server.isRunning()) {
                         return;

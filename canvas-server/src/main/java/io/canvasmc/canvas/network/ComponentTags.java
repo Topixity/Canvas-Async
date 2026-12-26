@@ -26,6 +26,7 @@ import org.jspecify.annotations.Nullable;
  */
 public final class ComponentTags {
 
+    private static final boolean DISABLED = Boolean.getBoolean("canvas.disableComponentTags");
     private static final Class<?> ADVENTURE_TEXT = net.kyori.adventure.text.Component.text("text").getClass();
     private static final Class<?> ADVENTURE_COLOR = TextColor.color(1).getClass();
     private static final HexFormat UPPER_CASE = HexFormat.of().withUpperCase();
@@ -37,6 +38,9 @@ public final class ComponentTags {
      * @return a new tag, or null if the codec has to be used
      */
     public static @Nullable Tag create(final Component component) {
+        if (DISABLED) {
+            return null;
+        }
         if (component instanceof final MutableComponent mutable) {
             return createVanilla(mutable);
         }

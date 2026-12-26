@@ -29,7 +29,7 @@ public final class BlockTags {
     public static final int REDSTONE_CONDUCTOR = 0x80;
 
     // the signal of the block and its redstone conductor predicate only depend on the block state
-    public static final int STATE_ONLY_SIGNAL = 0x200;
+    public static final int STATE_ONLY_SIGNAL = 0x400;
 
     // these getters were checked, other classes (block entities, unknown subclasses) do not get the flag
     private static final java.util.Set<Class<?>> STATE_ONLY_SIGNAL_CLASSES = java.util.Set.of(

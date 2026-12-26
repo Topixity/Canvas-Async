@@ -41,9 +41,12 @@ public final class RegionHeaderBackup {
     private RegionHeaderBackup() {
     }
 
-    public static ByteBuffer encode(final IntBuffer offsets) {
+    /**
+     * @param time has to be later than the one of every other copy in the file
+     */
+    public static ByteBuffer encode(final IntBuffer offsets, final long time) {
         final ByteBuffer buffer = ByteBuffer.allocate(SECTORS * SECTOR_BYTES);
-        buffer.putLong(MAGIC).putLong(System.currentTimeMillis()).putInt(0);
+        buffer.putLong(MAGIC).putLong(time).putInt(0);
         for (int i = 0; i < ENTRIES; ++i) {
             buffer.putInt(offsets.get(i));
         }

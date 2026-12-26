@@ -1,7 +1,9 @@
 package io.canvasmc.canvas.world.entity;
 
 import io.canvasmc.canvas.world.block.BlockTags;
+import net.minecraft.advancements.triggers.EnterBlockTrigger;
 import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.InsideBlockEffectApplier;
@@ -12,6 +14,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.material.WaterFluid;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * Cheap test for whether any block near an entity can react to the entity being inside of it.
@@ -29,7 +32,10 @@ public final class InsideBlockScan {
         BlockBehaviour.class, "entityInside",
         BlockState.class, Level.class, BlockPos.class, Entity.class, InsideBlockEffectApplier.class, boolean.class
     );
-    private static final ClassValue<Boolean> ENTITY_REACTS = overrides(Entity.class, "onInsideBlock", BlockState.class);
+    // ServerPlayer only triggers a criterion, see allInert
+    private static final ClassValue<Boolean> ENTITY_REACTS = overridesExcept(Entity.class, ServerPlayer.class, "onInsideBlock", BlockState.class);
+    private static final ClassValue<Boolean> OWN_BOUNDING_BOX = overrides(Entity.class, "makeBoundingBox", Vec3.class);
+    private static final ClassValue<Boolean> OWN_FLUID_BOX = overrides(Entity.class, "getFluidInteractionBox");
     // Player changes positive values only
     private static final ClassValue<Boolean> OWN_FIRE_TICKS = overridesExcept(Entity.class, Player.class, "setRemainingFireTicks", int.class);
     private static final ClassValue<Boolean> OWN_CLEAR_FIRE = overrides(Entity.class, "clearFire");
@@ -55,6 +61,20 @@ public final class InsideBlockScan {
     }
 
     /**
+     * Whether the bounding box at a position only depends on the dimensions.
+     */
+    public static boolean hasPlainBoundingBox(final Class<?> entity) {
+        return !OWN_BOUNDING_BOX.get(entity);
+    }
+
+    /**
+     * Whether the box for fluids is the bounding box, only a bit smaller, as long as the entity does not ride anything.
+     */
+    public static boolean hasPlainFluidBox(final Class<?> entity) {
+        return !OWN_FLUID_BOX.get(entity);
+    }
+
+    /**
      * Whether {@link Entity#clearFire()} does nothing for this class as long as the entity does not burn.
      */
     public static boolean hasPlainFireTicks(final Class<?> entity) {
@@ -62,7 +82,7 @@ public final class InsideBlockScan {
     }
 
     /**
-     * Whether the entity itself wants to know which blocks it is inside of.
+     * Whether the entity itself wants to know which blocks it is inside of, apart from the criterion trigger of players.
      */
     public static boolean tracksBlocks(final Class<?> entity) {
         return ENTITY_REACTS.get(entity);
@@ -70,14 +90,42 @@ public final class InsideBlockScan {
 
     /**
      * Returns true only if all blocks in the hull of both boxes have the given flag of {@link BlockTags}. Unloaded chunks count as air, like in the exact traversal.
+     * For players there also must not be a block which completes a criterion.
      */
     public static boolean allInert(final Entity entity, final AABB from, final AABB to, final int inertFlag) {
-        final int minX = Mth.floor(Math.min(from.minX, to.minX) - MARGIN);
-        final int minY = Mth.floor(Math.min(from.minY, to.minY) - MARGIN);
-        final int minZ = Mth.floor(Math.min(from.minZ, to.minZ) - MARGIN);
-        final int maxX = Mth.floor(Math.max(from.maxX, to.maxX) + MARGIN);
-        final int maxY = Mth.floor(Math.max(from.maxY, to.maxY) + MARGIN);
-        final int maxZ = Mth.floor(Math.max(from.maxZ, to.maxZ) + MARGIN);
+        return allInert(
+            entity,
+            Math.min(from.minX, to.minX), Math.min(from.minY, to.minY), Math.min(from.minZ, to.minZ),
+            Math.max(from.maxX, to.maxX), Math.max(from.maxY, to.maxY), Math.max(from.maxZ, to.maxZ),
+            inertFlag
+        );
+    }
+
+    /**
+     * Same for an entity with a plain bounding box, without creating the boxes.
+     */
+    public static boolean allInert(final Entity entity, final Vec3 from, final Vec3 to, final float width, final float height, final int inertFlag) {
+        final float halfWidth = width / 2.0F; // like EntityDimensions#makeBoundingBox
+        return allInert(
+            entity,
+            Math.min(from.x - halfWidth, to.x - halfWidth), Math.min(from.y, to.y), Math.min(from.z - halfWidth, to.z - halfWidth),
+            Math.max(from.x + halfWidth, to.x + halfWidth), Math.max(from.y + height, to.y + height), Math.max(from.z + halfWidth, to.z + halfWidth),
+            inertFlag
+        );
+    }
+
+    private static boolean allInert(
+        final Entity entity,
+        final double hullMinX, final double hullMinY, final double hullMinZ,
+        final double hullMaxX, final double hullMaxY, final double hullMaxZ,
+        final int inertFlag
+    ) {
+        final int minX = Mth.floor(hullMinX - MARGIN);
+        final int minY = Mth.floor(hullMinY - MARGIN);
+        final int minZ = Mth.floor(hullMinZ - MARGIN);
+        final int maxX = Mth.floor(hullMaxX + MARGIN);
+        final int maxY = Mth.floor(hullMaxY + MARGIN);
+        final int maxZ = Mth.floor(hullMaxZ + MARGIN);
         if (minX <= -MAX_COORDINATE || minZ <= -MAX_COORDINATE || maxX >= MAX_COORDINATE || maxZ >= MAX_COORDINATE) {
             return false;
         }
@@ -88,6 +136,8 @@ public final class InsideBlockScan {
             return false;
         }
 
+        final ServerPlayer player = entity instanceof ServerPlayer ? (ServerPlayer) entity : null;
+        BlockState lastState = null;
         LevelChunk chunk = null;
         int chunkX = 0;
         int chunkZ = 0;
@@ -104,8 +154,16 @@ public final class InsideBlockScan {
                     continue;
                 }
                 for (int y = minY; y <= maxY; y++) {
-                    if ((chunk.getBlockStateFinal(x, y, z).tagFlag & inertFlag) == 0) {
+                    final BlockState state = chunk.getBlockStateFinal(x, y, z);
+                    if ((state.tagFlag & inertFlag) == 0) {
                         return false;
+                    }
+                    // the exact traversal does not call onInsideBlock for air
+                    if (player != null && state != lastState && !state.isAir()) {
+                        if (EnterBlockTrigger.canvas$canMatch(player, state)) {
+                            return false;
+                        }
+                        lastState = state;
                     }
                 }
             }
