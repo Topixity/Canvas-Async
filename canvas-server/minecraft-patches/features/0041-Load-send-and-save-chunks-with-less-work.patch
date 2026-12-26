@@ -1,0 +1,1639 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:53:57 +0100
+Subject: [PATCH] Load, send and save chunks with less work
+
+- Send the same chunk packet to several players
+- Read and write chunk palettes and ticks without codecs
+- Count the blocks of a section by equal words
+- Compress region files with libdeflate
+- Cheaper light edge checks next to light sources
+- Search large ticket sets without reading the tickets
+- Compare packed chunk data with sent packets without unpacking it
+- Use one copy of uniform light in shared chunk packets
+- Check only the lit blocks at the edges of loaded chunks
+- Do not hand on an incomplete compressed chunk
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 1c745c2225fdadfe7fade7c6c048c76d6f051f22..1d5757c844ed466d699db4ca6ebb3431e8e788b4 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -46,8 +46,8 @@ import java.util.function.Function;
+ 
+ public final class RegionizedPlayerChunkLoader {
+ 
+-    public static final TicketType PLAYER_TICKET         = ChunkSystemTicketType.create("chunk_system:player_ticket", Long::compareTo, 0L, TicketType.FLAG_LOADING | TicketType.FLAG_SIMULATION | TicketType.FLAG_KEEP_DIMENSION_ACTIVE);
+-    public static final TicketType PLAYER_TICKET_DELAYED = ChunkSystemTicketType.create("chunk_system:player_ticket_delayed", Long::compareTo, 1L, TicketType.FLAG_LOADING | TicketType.FLAG_SIMULATION | TicketType.FLAG_KEEP_DIMENSION_ACTIVE);
++    public static final TicketType PLAYER_TICKET         = ChunkSystemTicketType.create("chunk_system:player_ticket", ChunkSystemTicketType.canvas$LONG_ORDER, 0L, TicketType.FLAG_LOADING | TicketType.FLAG_SIMULATION | TicketType.FLAG_KEEP_DIMENSION_ACTIVE);
++    public static final TicketType PLAYER_TICKET_DELAYED = ChunkSystemTicketType.create("chunk_system:player_ticket_delayed", ChunkSystemTicketType.canvas$LONG_ORDER, 1L, TicketType.FLAG_LOADING | TicketType.FLAG_SIMULATION | TicketType.FLAG_KEEP_DIMENSION_ACTIVE);
+ 
+     public static final int GENERATED_TICKET_LEVEL = ChunkHolderManager.FULL_LOADED_TICKET_LEVEL;
+     public static final int LOADED_TICKET_LEVEL = ChunkTaskScheduler.getTicketLevel(ChunkStatus.EMPTY);
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+index 89dc0ce3fa5700c0a025436ebb27ac8fd8bd4ce2..bd72f6e702d45a754a95dcef84cbdca3c9ccc283 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+@@ -73,6 +73,7 @@ public final class ChunkHolderManager {
+     public static final TicketType UNLOAD_COOLDOWN = ChunkSystemTicketType.create("chunk_system:unload_cooldown", null, 5L * 20L);
+ 
+     private static final long NO_TIMEOUT_MARKER = Long.MIN_VALUE;
++    public static final long canvas$NO_TIMEOUT_MARKER = NO_TIMEOUT_MARKER; // Canvas - large ticket sets
+     public final ReentrantAreaLock ticketLockArea;
+ 
+     private final ConcurrentChainedLong2ReferenceHashTable<TicketSet> tickets = ConcurrentChainedLong2ReferenceHashTable.createWithCapacity(ConcurrentChainedLong2ReferenceHashTable.defaultCapacity(), 0.25f);
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/ticket/ChunkSystemTicketType.java b/ca/spottedleaf/moonrise/patches/chunk_system/ticket/ChunkSystemTicketType.java
+index edc073ff1bbab9a07cc27de2308f2ddc149f958a..9bccfcc12bc82255b51ce0c4a4f052debd3aa678 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/ticket/ChunkSystemTicketType.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/ticket/ChunkSystemTicketType.java
+@@ -10,6 +10,8 @@ public interface ChunkSystemTicketType<T> {
+     // used only by neoforge
+     public static final long COUNTER_TYPER_NATURAL_SPAWNING_FORCED = 2L;
+ 
++    public static final Comparator<Long> canvas$LONG_ORDER = Long::compareTo; // Canvas - large ticket sets - types with this comparator are searched by the number
++
+     public static <T> TicketType create(final String name, final Comparator<T> identifierComparator) {
+         return create(name, identifierComparator, 0L);
+     }
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/util/stream/TicketSet.java b/ca/spottedleaf/moonrise/patches/chunk_system/util/stream/TicketSet.java
+index 899b00a5b5300436803ded0afc836616091db053..81f9389ed6dedeaf0f630e17196db0372f8bbd26 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/util/stream/TicketSet.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/util/stream/TicketSet.java
+@@ -2,6 +2,7 @@ package ca.spottedleaf.moonrise.patches.chunk_system.util.stream;
+ 
+ import ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkHolderManager;
+ import ca.spottedleaf.moonrise.patches.chunk_system.ticket.ChunkSystemTicket;
++import ca.spottedleaf.moonrise.patches.chunk_system.ticket.ChunkSystemTicketType;
+ import net.minecraft.server.level.Ticket;
+ import java.util.AbstractSet;
+ import java.util.Arrays;
+@@ -16,6 +17,82 @@ public final class TicketSet extends AbstractSet<Ticket> {
+     private Ticket[] tickets;
+     private int size;
+ 
++    // Canvas start - large ticket sets
++    // In a crowd a chunk has a ticket of every player around, all with the same level and type. Searching compared the identifiers, which are three objects away
++    // from the array. The keys are in the order of compareTo as far as they differ, so the tickets themselves are only looked at for equal keys.
++    private static final boolean VERIFY = Boolean.getBoolean("canvas.verify.ticketSet");
++    private static final int KEYS_FROM = 16;
++    private static final int ID_BITS = 62 - 8 - 15;
++    private static final long MAX_ID = (1L << ID_BITS) - 1L;
++
++    // null in small sets. keys[i] belongs to tickets[i]. (order << 1) | (1 if the ticket was added with a timeout)
++    private long[] keys;
++
++    private static long keyOf(final Ticket ticket) {
++        return (orderOf(ticket) << 1) | (((ChunkSystemTicket<?>)ticket).moonrise$getRemoveDelay() == ChunkHolderManager.canvas$NO_TIMEOUT_MARKER ? 0L : 1L);
++    }
++
++    private static long orderOf(final Ticket ticket) {
++        // everything out of range gets the same key as its neighbour in the order, never a wrong one
++        final int level = ticket.getTicketLevel();
++        if (level <= 0) {
++            return 0L;
++        }
++        if (level >= 255) {
++            return 255L << (15 + ID_BITS);
++        }
++        final ChunkSystemTicketType<?> type = (ChunkSystemTicketType<?>)(Object)ticket.getType();
++        final long typeId = type.moonrise$getId();
++        final long levelKey = (long)level << (15 + ID_BITS);
++        if (typeId <= 0L) {
++            return levelKey;
++        }
++        if (typeId >= (1L << 15) - 1L) {
++            return levelKey | (((1L << 15) - 1L) << ID_BITS);
++        }
++        final long typeKey = levelKey | (typeId << ID_BITS);
++        if (type.moonrise$getIdentifierComparator() != ChunkSystemTicketType.canvas$LONG_ORDER) {
++            return typeKey;
++        }
++        return typeKey | Math.clamp((Long)((ChunkSystemTicket<?>)ticket).moonrise$getIdentifier(), 0L, MAX_ID);
++    }
++
++    private int search(final Ticket key) {
++        final long[] keys = this.keys;
++        if (keys == null) {
++            return binarySearch(this.tickets, 0, this.size, key);
++        }
++        final long order = orderOf(key);
++        int start = 0;
++        int end = this.size - 1;
++        int ret = -1;
++        boolean found = false;
++        while (start <= end) {
++            final int middle = (start + end) >>> 1;
++            int cmp = Long.compare(keys[middle] >> 1, order);
++            if (cmp == 0) {
++                cmp = ((ChunkSystemTicket)this.tickets[middle]).compareTo(key);
++            }
++            if (cmp < 0) {
++                start = middle + 1;
++            } else if (cmp > 0) {
++                end = middle - 1;
++            } else {
++                ret = middle;
++                found = true;
++                break;
++            }
++        }
++        if (!found) {
++            ret = ~start;
++        }
++        if (VERIFY && ret != binarySearch(this.tickets, 0, this.size, key)) {
++            com.mojang.logging.LogUtils.getLogger().error("VERIFY ticketSet: found {} at {} in {}", key, ret, this);
++        }
++        return ret;
++    }
++    // Canvas end - large ticket sets
++
+     public TicketSet(final int initialCapacity) {
+         this.tickets = new Ticket[initialCapacity];
+     }
+@@ -63,6 +140,17 @@ public final class TicketSet extends AbstractSet<Ticket> {
+         }
+         newSize = Math.max(4, newSize);
+         this.tickets = Arrays.copyOf(this.tickets, newSize);
++        // Canvas start - large ticket sets
++        if (this.keys != null) {
++            this.keys = Arrays.copyOf(this.keys, newSize);
++        } else if (newSize > KEYS_FROM) {
++            final long[] keys = new long[newSize];
++            for (int i = 0; i < this.size; ++i) {
++                keys[i] = keyOf(this.tickets[i]);
++            }
++            this.keys = keys;
++        }
++        // Canvas end - large ticket sets
+     }
+ 
+     private void checkCapacity(final int size) {
+@@ -79,7 +167,9 @@ public final class TicketSet extends AbstractSet<Ticket> {
+         if (index != this.size) {
+             // make room
+             System.arraycopy(this.tickets, index, this.tickets, index + 1, this.size - index);
++            if (this.keys != null) System.arraycopy(this.keys, index, this.keys, index + 1, this.size - index); // Canvas - large ticket sets
+         }
++        if (this.keys != null) this.keys[index] = keyOf(ticket); // Canvas - large ticket sets
+ 
+         ++this.size;
+         this.tickets[index] = ticket;
+@@ -88,6 +178,7 @@ public final class TicketSet extends AbstractSet<Ticket> {
+     private void removeAt(final int index) {
+         if (index != --this.size) {
+             System.arraycopy(this.tickets, index + 1, this.tickets, index, this.size - index);
++            if (this.keys != null) System.arraycopy(this.keys, index + 1, this.keys, index, this.size - index); // Canvas - large ticket sets
+         }
+ 
+         this.tickets[this.size] = null;
+@@ -103,10 +194,11 @@ public final class TicketSet extends AbstractSet<Ticket> {
+     }
+ 
+     public Ticket replace(final Ticket object) {
+-        final int index = binarySearch(this.tickets, 0, this.size, object);
++        final int index = this.search(object); // Canvas - large ticket sets
+         if (index >= 0) {
+             final Ticket old = this.tickets[index];
+             this.tickets[index] = object;
++            if (this.keys != null) this.keys[index] = keyOf(object); // Canvas - large ticket sets
+             return old;
+         }
+ 
+@@ -115,7 +207,7 @@ public final class TicketSet extends AbstractSet<Ticket> {
+     }
+ 
+     public Ticket removeAndGet(final Ticket object) {
+-        final int idx = binarySearch(this.tickets, 0, this.size, object);
++        final int idx = this.search(object); // Canvas - large ticket sets
+ 
+         if (idx < 0) {
+             return null;
+@@ -148,7 +240,7 @@ public final class TicketSet extends AbstractSet<Ticket> {
+ 
+     @Override
+     public boolean add(final Ticket ticket) {
+-        final int index = binarySearch(this.tickets, 0, this.size, ticket);
++        final int index = this.search(ticket); // Canvas - large ticket sets
+ 
+         if (index >= 0) {
+             return false;
+@@ -160,7 +252,7 @@ public final class TicketSet extends AbstractSet<Ticket> {
+ 
+     @Override
+     public boolean remove(final Object value) {
+-        final int idx = binarySearch(this.tickets, 0, this.size, (Ticket)value);
++        final int idx = this.search((Ticket)value); // Canvas - large ticket sets
+ 
+         if (idx < 0) {
+             return false;
+@@ -177,8 +269,16 @@ public final class TicketSet extends AbstractSet<Ticket> {
+         int i = 0;
+         final int len = this.size;
+         final Ticket[] tickets = this.tickets;
++        final long[] keys = this.keys; // Canvas - large ticket sets
+ 
+         for (;;) {
++            // Canvas start - large ticket sets - nothing happens to tickets without a timeout
++            if (keys != null) {
++                while (i < len && (keys[i] & 1L) == 0L) {
++                    ++i;
++                }
++            }
++            // Canvas end - large ticket sets
+             if (i >= len) {
+                 return removed;
+             }
+@@ -197,7 +297,10 @@ public final class TicketSet extends AbstractSet<Ticket> {
+ 
+         for (; i < len; ++i) {
+             final Ticket curr = tickets[i];
+-            if (!ChunkHolderManager.tickTicket(curr)) { // if test throws we're screwed
++            // Canvas start - large ticket sets - nothing happens to tickets without a timeout
++            if ((keys != null && (keys[i] & 1L) == 0L) || !ChunkHolderManager.tickTicket(curr)) { // if test throws we're screwed
++                if (keys != null) keys[lastIndex] = keys[i];
++            // Canvas end - large ticket sets
+                 tickets[lastIndex++] = curr;
+             } else {
+                 array[removed++] = curr;
+diff --git a/ca/spottedleaf/moonrise/patches/fast_palette/FastHashMapPalette.java b/ca/spottedleaf/moonrise/patches/fast_palette/FastHashMapPalette.java
+index ca4758d09923ef180d05115eca8ed8123495c1a2..02a2fa6397a02073c7693bef36cbdd4569de57d8 100644
+--- a/ca/spottedleaf/moonrise/patches/fast_palette/FastHashMapPalette.java
++++ b/ca/spottedleaf/moonrise/patches/fast_palette/FastHashMapPalette.java
+@@ -204,6 +204,40 @@ public final class FastHashMapPalette<T> implements Palette<T> {
+         }
+     }
+ 
++    // Canvas start - share chunk packets between players
++    /**
++     * Compares the bytes at the index with what {@link #write(FriendlyByteBuf, IdMap)} would write.
++     *
++     * @return the index after them, or -1 if there is any difference
++     */
++    public int canvas$compareWritten(final byte[] written, int index, final IdMap<T> global) {
++        final int size = this.size;
++        if (this.bits != 0) {
++            // the size, as a VarInt
++            int writtenSize = 0;
++            for (int shift = 0;; shift += 7) {
++                if (shift >= 35 || index >= written.length) {
++                    return -1;
++                }
++                final byte part = written[index++];
++                writtenSize |= (part & 0x7F) << shift;
++                if (part >= 0) {
++                    break;
++                }
++            }
++            if (writtenSize != size) {
++                return -1;
++            }
++        }
++
++        final T[] values = this.idToValue;
++        for (int i = 0, len = this.bits == 0 ? 1 : size; i < len && index >= 0; ++i) {
++            index = net.minecraft.world.level.chunk.PalettedContainer.canvas$compareWrittenId(written, index, global, values[i]);
++        }
++        return index;
++    }
++    // Canvas end - share chunk packets between players
++
+     private int writeSizeLinearOrHash(final IdMap<T> global) {
+         int ret = VarInt.getByteSize(this.size);
+ 
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+index 5bde8eac6d8ff996975636e1603270326cffc060..618411df0d3131d893e4132f78d24a1d05140ffd 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+@@ -582,6 +582,32 @@ public final class SWMRNibbleArray {
+         return true;
+     }
+ 
++    // Canvas start - share chunk packets between players
++    /**
++     * Compares with what was sent for this array before.
++     *
++     * @param sent the sent data, or null if none was sent
++     * @param sentEmpty whether it was sent as empty
++     * @return whether {@link #toVanillaNibble()} would lead to the same again
++     */
++    // operation type: visible
++    public boolean canvas$isAsSent(final byte[] sent, final boolean sentEmpty) {
++        synchronized (this) {
++            switch (this.stateVisible) {
++                case INIT_STATE_HIDDEN:
++                case INIT_STATE_NULL:
++                    return sent == null && !sentEmpty;
++                case INIT_STATE_UNINIT:
++                    return sent == null && sentEmpty;
++                case INIT_STATE_INIT:
++                    return sent != null && !sentEmpty && java.util.Arrays.equals(this.canvas$peekVisible(), sent);
++                default:
++                    throw new IllegalStateException();
++            }
++        }
++    }
++    // Canvas end - share chunk packets between players
++
+     // operation type: visible
+     public DataLayer toVanillaNibble() {
+         // Canvas start - share light sections without own data - never changes, no lock needed
+@@ -627,56 +653,62 @@ public final class SWMRNibbleArray {
+         // Canvas end - pack unused chunk data
+     }
+ 
+-    // Canvas start - skip dark and fully lit rows in edge checks
++    // Canvas start - skip dark and fully lit blocks in edge checks
++    private static final VarHandle ROW = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
++
++    // one bit for each of the 16 values which is not zero
++    private static int notZero(long row) {
++        row |= row >>> 1;
++        row = (row | (row >>> 2)) & 0x1111111111111111L;
++        row = (row | (row >>> 3)) & 0x0303030303030303L;
++        row = (row | (row >>> 6)) & 0x000F000F000F000FL;
++        row = (row | (row >>> 12)) & 0x000000FF000000FFL;
++        return (int)(row | (row >>> 24)) & 0xFFFF;
++    }
++
+     /**
+-     * Summarises the side of this section that faces the given horizontal direction. Bit {@code y} is set when the light on that height is zero for
+-     * all blocks at the side and for all blocks next to them inside the section. Bit {@code 16 + y} is set when it is 15 for all blocks at the side.
++     * Looks at the side of this section that faces the given horizontal direction, one int for each height, one bit for each block along it.
++     *
++     * @param dark bit {@code i}: the light is 0, bit {@code 16 + i}: the light is 15
++     * @param dim  bit {@code i}: the light is 0 or 1, which means that it does not reach other blocks. Bit {@code 16 + i}: the same for the block next to it
++     *             inside the section
+      */
+     // operation type: updating
+-    int canvas$summariseEdge(final int offX, final int offZ) {
+-        final byte[] bytes = this.getUpdatingData(); // Canvas - pack unused chunk data
++    void canvas$readEdge(final int offX, final int offZ, final int[] dark, final int[] dim) {
++        final byte[] bytes = this.getUpdatingData();
+         if (bytes == null || bytes == SHARED_ZERO) {
+-            return 0xFFFF;
++            Arrays.fill(dark, 0xFFFF);
++            Arrays.fill(dim, -1);
++            return;
+         }
+         if (bytes == SHARED_FULL) {
+-            return 0xFFFF << 16;
+-        }
+-        int ret = 0;
+-        if (offX != 0) {
+-            // the block at the side and the one next to it are in the same byte
+-            final int start = offX < 0 ? 0 : 7;
+-            final int side = offX < 0 ? 0x0F : 0xF0;
+-            for (int y = 0; y < 16; ++y) {
+-                int or = 0;
+-                int and = -1;
+-                for (int index = (y << 7) | start, end = index + 128; index < end; index += 8) {
++            Arrays.fill(dark, 0xFFFF << 16);
++            Arrays.fill(dim, 0);
++            return;
++        }
++        for (int y = 0; y < 16; ++y) {
++            final long side;
++            final long inside;
++            if (offX != 0) {
++                // the block at the side and the one next to it are in the same byte
++                long low = 0L;
++                long high = 0L;
++                for (int z = 0, index = (y << 7) | (offX < 0 ? 0 : 7); z < 16; ++z, index += 8) {
+                     final int value = bytes[index];
+-                    or |= value;
+-                    and &= value;
+-                }
+-                if (or == 0) {
+-                    ret |= 1 << y;
+-                }
+-                if ((and & side) == side) {
+-                    ret |= 1 << (16 + y);
+-                }
+-            }
+-        } else {
+-            final int side = offZ < 0 ? 0 : 15 << 3;
+-            final int inside = offZ < 0 ? 1 << 3 : 14 << 3;
+-            for (int y = 0; y < 16; ++y) {
+-                final long row = (long)LONG_VIEW.get(bytes, (y << 7) | side);
+-                if ((row | (long)LONG_VIEW.get(bytes, (y << 7) | inside)) == 0L) {
+-                    ret |= 1 << y;
+-                }
+-                if (row == -1L) {
+-                    ret |= 1 << (16 + y);
++                    low |= (long)(value & 0xF) << (z << 2);
++                    high |= (long)((value >>> 4) & 0xF) << (z << 2);
+                 }
++                side = offX < 0 ? low : high;
++                inside = offX < 0 ? high : low;
++            } else {
++                side = (long)ROW.get(bytes, (y << 7) | (offZ < 0 ? 0 : 15 << 3));
++                inside = (long)ROW.get(bytes, (y << 7) | (offZ < 0 ? 1 << 3 : 14 << 3));
+             }
++            dark[y] = notZero(side) ^ 0xFFFF | (notZero(~side) ^ 0xFFFF) << 16;
++            dim[y] = notZero(side & 0xEEEEEEEEEEEEEEEEL) ^ 0xFFFF | (notZero(inside & 0xEEEEEEEEEEEEEEEEL) ^ 0xFFFF) << 16;
+         }
+-        return ret;
+     }
+-    // Canvas end - skip dark and fully lit rows in edge checks
++    // Canvas end - skip dark and fully lit blocks in edge checks
+ 
+     // operation type: visible
+     public int getVisible(final int x, final int y, final int z) {
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/SkyStarLightEngine.java b/ca/spottedleaf/moonrise/patches/starlight/light/SkyStarLightEngine.java
+index d3d1831ff4fabd87d4b18da0b28a0d75d82dfbc7..f92ff8022c11a27835f043009b3856e314b0ffab 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/SkyStarLightEngine.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/SkyStarLightEngine.java
+@@ -312,6 +312,11 @@ public final class SkyStarLightEngine extends StarLightEngine {
+ 
+         final BlockState conditionallyOpaqueState;
+         final int opacity = Math.max(1, centerState.getLightDampening());
++        // Canvas start - skip dark and fully lit blocks in edge checks
++        if (opacity >= 15) {
++            return 0; // nothing gets in, do not look at the blocks around it
++        }
++        // Canvas end - skip dark and fully lit blocks in edge checks
+         if (((StarlightAbstractBlockState)centerState).starlight$isConditionallyFullOpaque()) {
+             conditionallyOpaqueState = centerState;
+         } else {
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
+index 2e8a9cc9f23eccc5d1911b793dccbb57982026ab..065dc88fd69e6f2f9dd28d4a979834e9cd2c8b22 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
+@@ -516,7 +516,7 @@ public abstract class StarLightEngine {
+     protected final int[] chunkCheckDelayedUpdatesNeighbour = new int[16 * 16];
+     private boolean canvas$edgesChanged; // Canvas - do not save chunks which were only loaded - whether an edge check found a wrong light level
+ 
+-    // Canvas start - skip dark and fully lit rows in edge checks
++    // Canvas start - skip dark and fully lit blocks in edge checks
+     private static final java.util.function.Predicate<BlockState> EMITS_LIGHT = state -> state.getLightEmission() != 0;
+ 
+     private boolean canvas$mayEmitLight(final int chunkX, final int chunkY, final int chunkZ) {
+@@ -526,7 +526,48 @@ public abstract class StarLightEngine {
+         final LevelChunkSection section = this.getChunkSection(chunkX, chunkY, chunkZ);
+         return section != null && !section.hasOnlyAir() && section.maybeHas(EMITS_LIGHT);
+     }
+-    // Canvas end - skip dark and fully lit rows in edge checks
++
++    private static final boolean VERIFY_EDGES = Boolean.getBoolean("canvas.verify.lightEdges");
++
++    private final int[] canvas$currDark = new int[16];
++    private final int[] canvas$currDim = new int[16];
++    private final int[] canvas$neighbourDark = new int[16];
++    private final int[] canvas$neighbourDim = new int[16];
++
++    /**
++     * The blocks of a row at the side of a section which get no light from the four blocks around them in the same plane and from the one inside.
++     * The blocks at the rim of the section are never included, some blocks around them are in other sections.
++     */
++    private static int canvas$noLightAround(final int[] dim, final int y) {
++        if (y == 0 || y == 15) {
++            return 0;
++        }
++        final int row = dim[y];
++        return dim[y - 1] & dim[y + 1] & (row >>> 16) & ((row & 0xFFFF) << 1) & ((row & 0xFFFF) >>> 1);
++    }
++
++    private int canvas$removeEmitting(int positions, final int startX, final int y, final int startZ, final int incX, final int incZ) {
++        for (int todo = positions; todo != 0; todo &= todo - 1) {
++            final int i = Integer.numberOfTrailingZeros(todo);
++            if (this.getBlockState(startX + i * incX, y, startZ + i * incZ).getLightEmission() != 0) {
++                positions &= ~(1 << i);
++            }
++        }
++        return positions;
++    }
++
++    private void canvas$verifySkipped(final LightChunkGetter lightAccess, final int skipped, final int startX, final int y, final int startZ, final int incX, final int incZ) {
++        for (int todo = skipped; todo != 0; todo &= todo - 1) {
++            final int i = Integer.numberOfTrailingZeros(todo);
++            final int x = startX + i * incX;
++            final int z = startZ + i * incZ;
++            final int level = this.getLightLevel(x, y, z);
++            if (this.calculateLightValue(lightAccess, x, y, z, level) != level) {
++                com.mojang.logging.LogUtils.getLogger().error("VERIFY lightEdges: wrong light {} at {} {} {} was not noticed", level, x, y, z);
++            }
++        }
++    }
++    // Canvas end - skip dark and fully lit blocks in edge checks
+ 
+     protected void checkChunkEdge(final LightChunkGetter lightAccess, final ChunkAccess chunk,
+                                   final int chunkX, final int chunkY, final int chunkZ) {
+@@ -583,53 +624,68 @@ public abstract class StarLightEngine {
+                 startX = chunkX << 4;
+             }
+ 
+-            // Canvas start - skip dark and fully lit rows in edge checks
+-            // calculateLightValue returns the expected value for sky light of 15, and for 0 when nothing around the position is lit and the
+-            // block does not emit light. most rows are one or the other over their whole length, on both sides of the edge.
+-            final int edges = currNibble.canvas$summariseEdge(neighbourOffX, neighbourOffZ) & neighbourNibble.canvas$summariseEdge(-neighbourOffX, -neighbourOffZ);
+-            final int fullRows = this.skylightPropagator ? edges >>> 16 : 0;
+-            int darkRows = edges & 0xFFFF;
+-            // the rows above and below have to be dark as well. the lowest and the highest row have one of them in another section
+-            darkRows &= (darkRows << 1) & (darkRows >>> 1);
+-            if (darkRows != 0 && (this.canvas$mayEmitLight(chunkX, chunkY, chunkZ) || this.canvas$mayEmitLight(chunkX + neighbourOffX, chunkY, chunkZ + neighbourOffZ))) {
+-                darkRows = 0;
+-            }
+-            // Canvas end - skip dark and fully lit rows in edge checks
++            // Canvas start - skip dark and fully lit blocks in edge checks
++            // calculateLightValue returns the expected value for sky light of 15, and for 0 when no light reaches the position and the block does
++            // not emit light. that is the case for most positions, and does not need the blocks around.
++            final int[] currDark = this.canvas$currDark;
++            final int[] currDim = this.canvas$currDim;
++            final int[] neighbourDark = this.canvas$neighbourDark;
++            final int[] neighbourDim = this.canvas$neighbourDim;
++            currNibble.canvas$readEdge(neighbourOffX, neighbourOffZ, currDark, currDim);
++            neighbourNibble.canvas$readEdge(-neighbourOffX, -neighbourOffZ, neighbourDark, neighbourDim);
++            final boolean currMayEmit = this.canvas$mayEmitLight(chunkX, chunkY, chunkZ);
++            final boolean neighbourMayEmit = this.canvas$mayEmitLight(chunkX + neighbourOffX, chunkY, chunkZ + neighbourOffZ);
+             int centerDelayedChecks = 0;
+             int neighbourDelayedChecks = 0;
+-            for (int currY = chunkY << 4, maxY = currY | 15; currY <= maxY; ++currY) {
+-                // Canvas start - skip dark and fully lit rows in edge checks
+-                if ((fullRows & (1 << (currY & 15))) != 0) {
+-                    continue;
++            for (int y = 0; y < 16; ++y) {
++                final int currY = (chunkY << 4) | y;
++                int currSkip = currDark[y] & canvas$noLightAround(currDim, y) & neighbourDim[y] & 0xFFFF;
++                int neighbourSkip = neighbourDark[y] & canvas$noLightAround(neighbourDim, y) & currDim[y] & 0xFFFF;
++                if (currMayEmit && currSkip != 0) {
++                    currSkip = this.canvas$removeEmitting(currSkip, startX, currY, startZ, incX, incZ);
++                }
++                if (neighbourMayEmit && neighbourSkip != 0) {
++                    neighbourSkip = this.canvas$removeEmitting(neighbourSkip, startX + neighbourOffX, currY, startZ + neighbourOffZ, incX, incZ);
+                 }
+-                // the ends of a row are next to other chunks
+-                final int step = (darkRows & (1 << (currY & 15))) != 0 ? 15 : 1;
+-                for (int i = 0, currX = startX, currZ = startZ; i < 16; i += step, currX += incX * step, currZ += incZ * step) {
+-                // Canvas end - skip dark and fully lit rows in edge checks
++                if (this.skylightPropagator) {
++                    currSkip |= currDark[y] >>> 16;
++                    neighbourSkip |= neighbourDark[y] >>> 16;
++                }
++                if (VERIFY_EDGES) {
++                    this.canvas$verifySkipped(lightAccess, currSkip, startX, currY, startZ, incX, incZ);
++                    this.canvas$verifySkipped(lightAccess, neighbourSkip, startX + neighbourOffX, currY, startZ + neighbourOffZ, incX, incZ);
++                }
++                for (int todo = (currSkip & neighbourSkip) ^ 0xFFFF; todo != 0; todo &= todo - 1) {
++                    final int i = Integer.numberOfTrailingZeros(todo);
++                    final int currX = startX + i * incX;
++                    final int currZ = startZ + i * incZ;
++                    // Canvas end - skip dark and fully lit blocks in edge checks
+                     final int neighbourX = currX + neighbourOffX;
+                     final int neighbourZ = currZ + neighbourOffZ;
+ 
+-                    final int currentIndex = (currX & 15) |
+-                            ((currZ & 15)) << 4 |
+-                            ((currY & 15) << 8);
+-                    final int currentLevel = currNibble.getUpdating(currentIndex);
+-
+-                    final int neighbourIndex =
+-                            (neighbourX & 15) |
+-                            ((neighbourZ & 15)) << 4 |
+-                            ((currY & 15) << 8);
+-                    final int neighbourLevel = neighbourNibble.getUpdating(neighbourIndex);
+-
+                     // the checks are delayed because the checkBlock method clobbers light values - which then
+                     // affect later calculate light value operations. While they don't affect it in a behaviourly significant
+                     // way, they do have a negative performance impact due to simply queueing more values
+ 
+-                    if (this.calculateLightValue(lightAccess, currX, currY, currZ, currentLevel) != currentLevel) {
+-                        this.chunkCheckDelayedUpdatesCenter[centerDelayedChecks++] = currentIndex;
++                    if ((currSkip & (1 << i)) == 0) { // Canvas - skip dark and fully lit blocks in edge checks
++                        final int currentIndex = (currX & 15) |
++                                ((currZ & 15)) << 4 |
++                                ((currY & 15) << 8);
++                        final int currentLevel = currNibble.getUpdating(currentIndex);
++                        if (this.calculateLightValue(lightAccess, currX, currY, currZ, currentLevel) != currentLevel) {
++                            this.chunkCheckDelayedUpdatesCenter[centerDelayedChecks++] = currentIndex;
++                        }
+                     }
+ 
+-                    if (this.calculateLightValue(lightAccess, neighbourX, currY, neighbourZ, neighbourLevel) != neighbourLevel) {
+-                        this.chunkCheckDelayedUpdatesNeighbour[neighbourDelayedChecks++] = neighbourIndex;
++                    if ((neighbourSkip & (1 << i)) == 0) { // Canvas - skip dark and fully lit blocks in edge checks
++                        final int neighbourIndex =
++                                (neighbourX & 15) |
++                                ((neighbourZ & 15)) << 4 |
++                                ((currY & 15) << 8);
++                        final int neighbourLevel = neighbourNibble.getUpdating(neighbourIndex);
++                        if (this.calculateLightValue(lightAccess, neighbourX, currY, neighbourZ, neighbourLevel) != neighbourLevel) {
++                            this.chunkCheckDelayedUpdatesNeighbour[neighbourDelayedChecks++] = neighbourIndex;
++                        }
+                     }
+                 }
+             }
+diff --git a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+index 1cc877d37a271bc7fd3685afe076810cfe18fa8e..86f6ac6365d3be6eb70f48f90b9fec042627f44f 100644
+--- a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
++++ b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+@@ -67,6 +67,11 @@ public class ClientboundLevelChunkPacketData {
+         this(levelChunk, null);
+     }
+     public ClientboundLevelChunkPacketData(final LevelChunk levelChunk, final io.papermc.paper.antixray.ChunkPacketInfo<net.minecraft.world.level.block.state.BlockState> chunkPacketInfo) {
++    // Canvas start - share chunk packets between players
++        this(levelChunk, chunkPacketInfo, null);
++    }
++    ClientboundLevelChunkPacketData(final LevelChunk levelChunk, final io.papermc.paper.antixray.ChunkPacketInfo<net.minecraft.world.level.block.state.BlockState> chunkPacketInfo, final @Nullable BlockEntities blockEntities) {
++    // Canvas end - share chunk packets between players
+         // Paper end - Anti-Xray - Add chunk packet info
+         this.heightmaps = levelChunk.getHeightmaps()
+             .stream()
+@@ -78,6 +83,13 @@ public class ClientboundLevelChunkPacketData {
+             chunkPacketInfo.setBuffer(this.buffer);
+         }
+         extractChunkData(new FriendlyByteBuf(this.getWriteBuffer()), levelChunk, chunkPacketInfo);
++        // Canvas start - share chunk packets between players
++        final List<ClientboundLevelChunkPacketData.BlockEntityInfo> preparedBlockEntities = blockEntities == null ? null : blockEntities.infos;
++        if (preparedBlockEntities != null) {
++            this.blockEntitiesData = preparedBlockEntities;
++            return;
++        }
++        // Canvas end - share chunk packets between players
+         this.blockEntitiesData = Lists.newArrayList();
+         int totalTileEntities = 0; // Paper - Handle oversized block entities in chunks
+ 
+@@ -103,6 +115,98 @@ public class ClientboundLevelChunkPacketData {
+         this.blockEntitiesData = blockEntitiesData;
+     }
+ 
++    // Canvas start - share chunk packets between players
++    /**
++     * The block entities of a chunk as they are sent, collected before it is known whether the last packet can be used again.
++     */
++    record BlockEntities(List<ClientboundLevelChunkPacketData.BlockEntityInfo> infos) {
++
++        /**
++         * @return null when there are so many that some are sent in packets of their own
++         */
++        static @Nullable BlockEntities collect(final LevelChunk levelChunk) {
++            final BlockEntity[] blockEntities = levelChunk.canvas$getAllBlockEntities();
++            if (blockEntities.length > BLOCK_ENTITY_LIMIT) {
++                return null;
++            }
++            final List<ClientboundLevelChunkPacketData.BlockEntityInfo> infos = new java.util.ArrayList<>(blockEntities.length);
++            for (final BlockEntity blockEntity : blockEntities) {
++                infos.add(ClientboundLevelChunkPacketData.BlockEntityInfo.create(blockEntity));
++            }
++            return new BlockEntities(infos);
++        }
++    }
++
++    /**
++     * Set for a packet which may be sent to more than one player: the packet itself. This object could be used for another packet, the encoded forms below are
++     * only for that one.
++     */
++    @Nullable ClientboundLevelChunkWithLightPacket canvas$sharedBy;
++    volatile byte @Nullable [] canvas$encodedBody;
++    volatile @Nullable CompressedBody canvas$compressedBody;
++
++    record CompressedBody(byte[] compressed, int uncompressedLength) {
++    }
++
++    /**
++     * Compares the content of this packet with what the constructor would create for the chunk now.
++     */
++    boolean canvas$matches(final LevelChunk levelChunk, final BlockEntities blockEntities) {
++        if (!this.ready || !this.extraPackets.isEmpty() || !blockEntities.infos.equals(this.blockEntitiesData)) {
++            return false;
++        }
++
++        int heightmaps = 0;
++        for (final Entry<Heightmap.Types, Heightmap> entry : levelChunk.getHeightmaps()) {
++            if (entry.getKey().sendToClient()) {
++                ++heightmaps;
++                if (!java.util.Arrays.equals(this.heightmaps.get(entry.getKey()), entry.getValue().getRawData())) {
++                    return false;
++                }
++            }
++        }
++        if (heightmaps != this.heightmaps.size()) {
++            return false;
++        }
++
++        final byte[] buffer = this.buffer;
++        int index = 0;
++        for (final LevelChunkSection section : levelChunk.getSections()) {
++            index = section.canvas$compareWritten(buffer, index);
++            if (index < 0) {
++                return false;
++            }
++        }
++        return index == buffer.length;
++    }
++
++    /**
++     * Whether both would be sent as the same bytes, only for checks
++     */
++    boolean canvas$contentEquals(final ClientboundLevelChunkPacketData other) {
++        if (!java.util.Arrays.equals(this.buffer, other.buffer) || !this.blockEntitiesData.equals(other.blockEntitiesData)
++            || !this.heightmaps.keySet().equals(other.heightmaps.keySet()) || !this.extraPackets.equals(other.extraPackets)) {
++            return false;
++        }
++        for (final Entry<Heightmap.Types, long[]> entry : this.heightmaps.entrySet()) {
++            if (!java.util.Arrays.equals(entry.getValue(), other.heightmaps.get(entry.getKey()))) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    ClientboundLevelChunkPacketData canvas$privateCopy() {
++        final Map<Heightmap.Types, long[]> heightmaps = new java.util.HashMap<>();
++        this.heightmaps.forEach((type, data) -> heightmaps.put(type, data.clone()));
++        final List<ClientboundLevelChunkPacketData.BlockEntityInfo> blockEntities = new java.util.ArrayList<>(this.blockEntitiesData.size());
++        for (final ClientboundLevelChunkPacketData.BlockEntityInfo info : this.blockEntitiesData) {
++            blockEntities.add(new ClientboundLevelChunkPacketData.BlockEntityInfo(info.packedXZ, info.y, info.type, info.tag.map(CompoundTag::copy)));
++        }
++        return new ClientboundLevelChunkPacketData(heightmaps, this.buffer.clone(), blockEntities);
++    }
++    // Canvas end - share chunk packets between players
++
+     // Canvas start - allocate the buffer for chunks in the right size
+     int canvas$estimateSize() {
+         return this.buffer.length + this.blockEntitiesData.size() * 48;
+diff --git a/net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.java b/net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.java
+index 9d0b5db9742495478b9afd9cb2ed7317e18e60a3..f2e67820f4c1204e00c43b479a0803d028bde25d 100644
+--- a/net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.java
++++ b/net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.java
+@@ -12,7 +12,7 @@ import net.minecraft.world.level.lighting.LevelLightEngine;
+ import org.jspecify.annotations.Nullable;
+ 
+ public record ClientboundLevelChunkWithLightPacket(int x, int z, ClientboundLevelChunkPacketData chunkData, ClientboundLightUpdatePacketData lightData)
+-    implements Packet<ClientGamePacketListener> {
++    implements Packet<ClientGamePacketListener>, io.canvasmc.canvas.network.SharedBody { // Canvas - share chunk packets between players
+     public static final StreamCodec<RegistryFriendlyByteBuf, ClientboundLevelChunkWithLightPacket> STREAM_CODEC = StreamCodec.composite(
+         ByteBufCodecs.INT,
+         ClientboundLevelChunkWithLightPacket::x,
+@@ -70,6 +70,94 @@ public record ClientboundLevelChunkWithLightPacket(int x, int z, ClientboundLeve
+         // Paper end - Anti-Xray - Modify blocks
+     }
+ 
++    // Canvas start - share chunk packets between players
++    private static final boolean VERIFY = Boolean.getBoolean("canvas.verify.chunkPacket");
++    private static final org.slf4j.Logger LOGGER = com.mojang.logging.LogUtils.getLogger();
++
++    /**
++     * Creates the packet for the chunk, or returns the last one if it still has the same content. Only for the thread which ticks the chunk, and only
++     * without anti-xray.
++     * <p>
++     * The content of the last packet is compared with the live chunk, so it does not matter how the chunk was changed, and a packet that was changed by
++     * someone is not used again. Players in a crowd get the same chunks one after the other, and comparing is much cheaper than building.
++     *
++     * @param privateCopy if someone may modify the packet before it is encoded
++     */
++    public static ClientboundLevelChunkWithLightPacket canvas$create(final LevelChunk chunk, final LevelLightEngine lightEngine, final boolean privateCopy) {
++        final ClientboundLevelChunkPacketData.BlockEntities blockEntities;
++        if (chunk.getClass() != LevelChunk.class
++            || lightEngine.getClass() != net.minecraft.server.level.ThreadedLevelLightEngine.class
++            || lightEngine.starlight$getLightEngine().getAnyChunkNow(chunk.locX, chunk.locZ) != chunk
++            || (blockEntities = ClientboundLevelChunkPacketData.BlockEntities.collect(chunk)) == null) {
++            return new ClientboundLevelChunkWithLightPacket(chunk, lightEngine, null, null, false);
++        }
++
++        final java.lang.ref.WeakReference<ClientboundLevelChunkWithLightPacket> reference = chunk.canvas$lastPacket;
++        ClientboundLevelChunkWithLightPacket packet = reference == null ? null : reference.get();
++        if (packet == null || !packet.chunkData.canvas$matches(chunk, blockEntities) || !packet.lightData.canvas$matches(chunk, lightEngine)) {
++            final ChunkPos pos = chunk.getPos();
++            packet = new ClientboundLevelChunkWithLightPacket(
++                pos.x(), pos.z(), new ClientboundLevelChunkPacketData(chunk, null, blockEntities), new ClientboundLightUpdatePacketData(pos, lightEngine, null, null).canvas$shareUniform()
++            );
++            packet.chunkData.canvas$sharedBy = packet;
++            chunk.canvas$lastPacket = new java.lang.ref.WeakReference<>(packet);
++        } else if (VERIFY) {
++            final ClientboundLevelChunkWithLightPacket expected = new ClientboundLevelChunkWithLightPacket(chunk, lightEngine, null, null, false);
++            if (packet.x != expected.x || packet.z != expected.z || !packet.chunkData.canvas$contentEquals(expected.chunkData)) {
++                LOGGER.error("VERIFY chunkPacket: the shared packet of chunk {} is different", chunk.getPos());
++            } else if (!packet.lightData.canvas$contentEquals(expected.lightData) && packet.lightData.canvas$matches(chunk, lightEngine)) { // not if it changed just now
++                LOGGER.error("VERIFY chunkPacket: the light of the shared packet of chunk {} is different", chunk.getPos());
++            }
++        }
++        return privateCopy ? packet.canvas$privateCopy() : packet;
++    }
++
++    /**
++     * Whether this instance may be sent to several players, so nobody must modify it
++     */
++    public boolean canvas$isShared() {
++        return this.chunkData.canvas$sharedBy == this;
++    }
++
++    /**
++     * A copy which has nothing in common with this packet
++     */
++    public ClientboundLevelChunkWithLightPacket canvas$privateCopy() {
++        return new ClientboundLevelChunkWithLightPacket(this.x, this.z, this.chunkData.canvas$privateCopy(), this.lightData.canvas$privateCopy());
++    }
++
++    @Override
++    public byte @Nullable [] canvas$encodedBody() {
++        return this.canvas$isShared() ? this.chunkData.canvas$encodedBody : null;
++    }
++
++    @Override
++    public void canvas$setEncodedBody(final byte[] body) {
++        if (this.canvas$isShared()) {
++            this.chunkData.canvas$encodedBody = body;
++        }
++    }
++
++    @Override
++    public byte @Nullable [] canvas$compressedBody() {
++        final ClientboundLevelChunkPacketData.CompressedBody body = this.canvas$isShared() ? this.chunkData.canvas$compressedBody : null;
++        return body == null ? null : body.compressed();
++    }
++
++    @Override
++    public int canvas$uncompressedLength() {
++        final ClientboundLevelChunkPacketData.CompressedBody body = this.chunkData.canvas$compressedBody;
++        return body == null ? -1 : body.uncompressedLength();
++    }
++
++    @Override
++    public void canvas$setCompressedBody(final byte[] compressed, final int uncompressedLength) {
++        if (this.canvas$isShared()) {
++            this.chunkData.canvas$compressedBody = new ClientboundLevelChunkPacketData.CompressedBody(compressed, uncompressedLength);
++        }
++    }
++    // Canvas end - share chunk packets between players
++
+     @Override
+     public PacketType<ClientboundLevelChunkWithLightPacket> type() {
+         return GamePacketTypes.CLIENTBOUND_LEVEL_CHUNK_WITH_LIGHT;
+diff --git a/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java b/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java
+index aad961c2bb6dc51a8dfe225d3edd312191031fef..b582d2f9137a1cf4df3c83617853f14aeae29a9d 100644
+--- a/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java
++++ b/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java
+@@ -52,6 +52,89 @@ public record ClientboundLightUpdatePacketData(
+         }
+     }
+ 
++    // Canvas start - share chunk packets between players
++    /**
++     * Compares the content of this packet with what the constructor (without filters) would create for the chunk now. The light engine has to be the one
++     * of the level of the chunk, and the chunk has to be the loaded one.
++     */
++    boolean canvas$matches(final net.minecraft.world.level.chunk.LevelChunk chunk, final LevelLightEngine lightEngine) {
++        final ca.spottedleaf.moonrise.patches.starlight.light.StarLightInterface light = lightEngine.starlight$getLightEngine();
++        final ca.spottedleaf.moonrise.patches.starlight.chunk.StarlightChunk lightChunk = chunk;
++        final int sections = lightEngine.getLightSectionCount();
++        // see StarLightInterface#skyReader and blockReader
++        final boolean sky = light.hasSkyLight() && chunk.isLightCorrect()
++            && chunk.getPersistedStatus().isOrAfter(net.minecraft.world.level.chunk.status.ChunkStatus.LIGHT) && lightChunk.starlight$getSkyEmptinessMap() != null;
++        return canvas$matches(sky ? lightChunk.starlight$getSkyNibbles() : null, sections, this.skyYMask, this.emptySkyYMask, this.skyUpdates)
++            && canvas$matches(light.hasBlockLight() ? lightChunk.starlight$getBlockNibbles() : null, sections, this.blockYMask, this.emptyBlockYMask, this.blockUpdates);
++    }
++
++    private static boolean canvas$matches(
++        final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray @Nullable [] nibbles, final int sections,
++        final BitSet mask, final BitSet emptyMask, final List<byte[]> updates
++    ) {
++        if (nibbles == null) {
++            return mask.isEmpty() && emptyMask.isEmpty() && updates.isEmpty();
++        }
++        if (nibbles.length != sections || mask.length() > sections || emptyMask.length() > sections || mask.cardinality() != updates.size()) {
++            return false;
++        }
++        int update = 0;
++        for (int section = 0; section < sections; ++section) {
++            if (!nibbles[section].canvas$isAsSent(mask.get(section) ? updates.get(update++) : null, emptyMask.get(section))) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    /**
++     * Whether both would be sent as the same bytes, only for checks
++     */
++    boolean canvas$contentEquals(final ClientboundLightUpdatePacketData other) {
++        return this.skyYMask.equals(other.skyYMask) && this.blockYMask.equals(other.blockYMask) && this.emptySkyYMask.equals(other.emptySkyYMask)
++            && this.emptyBlockYMask.equals(other.emptyBlockYMask) && java.util.Arrays.deepEquals(this.skyUpdates.toArray(), other.skyUpdates.toArray())
++            && java.util.Arrays.deepEquals(this.blockUpdates.toArray(), other.blockUpdates.toArray());
++    }
++
++    // The arrays of all shared packets which are completely dark or lit. They stay in the caches of the cpu, so comparing them costs nothing, and they save most of
++    // the memory of a packet. Private copies have arrays of their own.
++    private static final byte[] DARK = new byte[2048];
++    private static final byte[] LIT = new byte[2048];
++
++    static {
++        java.util.Arrays.fill(LIT, (byte)0xFF);
++    }
++
++    /**
++     * Only for packets which nobody else has a reference to yet, and which nobody may modify afterwards
++     */
++    ClientboundLightUpdatePacketData canvas$shareUniform() {
++        this.skyUpdates.replaceAll(ClientboundLightUpdatePacketData::canvas$shareUniform);
++        this.blockUpdates.replaceAll(ClientboundLightUpdatePacketData::canvas$shareUniform);
++        return this;
++    }
++
++    private static byte[] canvas$shareUniform(final byte[] data) {
++        final byte[] shared = data[0] == 0 ? DARK : LIT;
++        return java.util.Arrays.equals(data, shared) ? shared : data;
++    }
++
++    ClientboundLightUpdatePacketData canvas$privateCopy() {
++        return new ClientboundLightUpdatePacketData(
++            (BitSet)this.skyYMask.clone(), (BitSet)this.blockYMask.clone(), (BitSet)this.emptySkyYMask.clone(), (BitSet)this.emptyBlockYMask.clone(),
++            canvas$privateCopy(this.skyUpdates), canvas$privateCopy(this.blockUpdates)
++        );
++    }
++
++    private static List<byte[]> canvas$privateCopy(final List<byte[]> updates) {
++        final List<byte[]> copy = new ArrayList<>(updates.size());
++        for (final byte[] data : updates) {
++            copy.add(data.clone());
++        }
++        return copy;
++    }
++    // Canvas end - share chunk packets between players
++
+     private void prepareSectionData(
+         final ChunkPos pos,
+         final LevelLightEngine lightEngine,
+diff --git a/net/minecraft/server/network/PlayerChunkSender.java b/net/minecraft/server/network/PlayerChunkSender.java
+index 196c01fe5f200ed57e6f23e0939cac616305571a..c8136438d504c2bfc353bb519ff4a3105a57263f 100644
+--- a/net/minecraft/server/network/PlayerChunkSender.java
++++ b/net/minecraft/server/network/PlayerChunkSender.java
+@@ -78,10 +78,28 @@ public class PlayerChunkSender {
+         }
+     }
+ 
++    // Canvas start - share chunk packets between players
++    /**
++     * Whether packets could be modified between here and the netty pipeline. Foreign handlers in the pipeline are looked for when it is written.
++     */
++    private static boolean canvas$needsPrivatePackets(final ServerGamePacketListenerImpl listener) {
++        final net.minecraft.network.Connection connection = listener.connection;
++        return listener.getClass() != ServerGamePacketListenerImpl.class
++            || connection.getClass() != net.minecraft.network.Connection.class
++            || connection.channel == null || !connection.channel.getClass().getName().startsWith("io.netty."); // some plugins wrap it
++    }
++    // Canvas end - share chunk packets between players
++
+     public static void sendChunk(final ServerGamePacketListenerImpl connection, final ServerLevel level, final LevelChunk chunk) { // Paper - rewrite chunk system - public
+         // Paper start - Anti-Xray
++        // Canvas start - share chunk packets between players
++        if (level.chunkPacketBlockController == io.papermc.paper.antixray.ChunkPacketBlockController.NO_OPERATION_INSTANCE) {
++            connection.send(ClientboundLevelChunkWithLightPacket.canvas$create(chunk, level.getLightEngine(), canvas$needsPrivatePackets(connection)));
++        } else {
++        // Canvas end - share chunk packets between players
+         final boolean shouldModify = level.chunkPacketBlockController.shouldModify(connection.player, chunk);
+         connection.send(new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), null, null, shouldModify));
++        } // Canvas - share chunk packets between players
+         // Paper end - Anti-Xray
+         // Paper start - PlayerChunkLoadEvent
+         if (io.papermc.paper.event.packet.PlayerChunkLoadEvent.getHandlerList().getRegisteredListeners().length > 0) {
+diff --git a/net/minecraft/util/SimpleBitStorage.java b/net/minecraft/util/SimpleBitStorage.java
+index fac39631ffdd24410569c3af79109e359de6ed7b..b173d6d33164b4380882ffeb2b8df82d58788d14 100644
+--- a/net/minecraft/util/SimpleBitStorage.java
++++ b/net/minecraft/util/SimpleBitStorage.java
+@@ -381,14 +381,63 @@ public class SimpleBitStorage implements BitStorage {
+ 
+         if (bits <= 6) {
+             // Canvas start - count first, collect the positions of randomly ticking blocks only if there are any
++            // most of the longs are equal to the one before, or have the same value at every position
+             final int[] counts = new int[1 << bits];
+-            int remaining = size;
+-            for (long value : data) {
+-                for (int li = Math.min(valuesPerLong, remaining); li > 0; --li) {
++            final int fullLongs = size / valuesPerLong; // the last one may have less values
++            long everyPosition = 0L;
++            for (int li = 0; li < valuesPerLong; ++li) {
++                everyPosition |= 1L << (li * bits);
++            }
++            // blocks next to each other are often the same: the last count is still on its way to memory, so the next one goes to another table
++            final int[] pairs = bits == 4 ? new int[2 << 8] : null; // two values at once
++            final int[] otherCounts = new int[1 << bits];
++            for (int i = 0; i < fullLongs;) {
++                long value = data[i];
++                int equal = 1;
++                while (++i < fullLongs && data[i] == value) {
++                    ++equal;
++                }
++                final long first = value & mask;
++                if (value == first * everyPosition) {
++                    counts[(int)first] += equal * valuesPerLong;
++                    continue;
++                }
++                if (pairs != null) {
++                    for (int li = 0; li < 4; ++li) {
++                        pairs[(int)(value & 0xFFL)] += equal;
++                        pairs[(1 << 8) | (int)((value >>> 8) & 0xFFL)] += equal;
++                        value >>>= 16;
++                    }
++                    continue;
++                }
++                int li = 0;
++                for (; li + 1 < valuesPerLong; li += 2) {
++                    counts[(int)(value & mask)] += equal;
++                    value >>>= bits;
++                    otherCounts[(int)(value & mask)] += equal;
++                    value >>>= bits;
++                }
++                if (li < valuesPerLong) {
++                    counts[(int)(value & mask)] += equal;
++                }
++            }
++            if (pairs != null) {
++                for (int i = 0; i < pairs.length; ++i) {
++                    final int count = pairs[i];
++                    counts[i & 15] += count;
++                    counts[(i >> 4) & 15] += count;
++                }
++            } else {
++                for (int i = 0; i < counts.length; ++i) {
++                    counts[i] += otherCounts[i];
++                }
++            }
++            if (fullLongs != data.length) {
++                long value = data[fullLongs];
++                for (int li = size - fullLongs * valuesPerLong; li > 0; --li) {
+                     ++counts[(int)(value & mask)];
+                     value >>>= bits;
+                 }
+-                remaining -= valuesPerLong;
+             }
+ 
+             final java.util.List<ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry> ret = new java.util.ArrayList<>(1 << bits);
+@@ -411,6 +460,11 @@ public class SimpleBitStorage implements BitStorage {
+             if (anyTicking) {
+                 int index = 0;
+                 for (long value : data) {
++                    final long first = value & mask;
++                    if (value == first * everyPosition && ticking[(int)first] == null) {
++                        index += valuesPerLong;
++                        continue;
++                    }
+                     for (int li = Math.min(valuesPerLong, size - index); li > 0; --li, ++index) {
+                         final ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry entry = ticking[(int)(value & mask)];
+                         value >>>= bits;
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 17634b3d44dfd605236be02634c0436ac0a37d6c..748a1b35812441d91b65c60b6a554f5ec58499f4 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -107,6 +107,12 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+     // Paper start
+     boolean loadedTicketLevel;
+     // Paper end
++    // Canvas start - share chunk packets between players
++    /**
++     * The last packet with the content of this chunk, for the thread that ticks it. Usually only the outbound queues keep it alive, so it takes no memory for long.
++     */
++    public java.lang.ref.@Nullable WeakReference<net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket> canvas$lastPacket;
++    // Canvas end - share chunk packets between players
+     // Paper start - rewrite chunk system
+     private boolean postProcessingDone;
+     private ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder chunkAndHolder;
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index ba24dc0e0fc8ffb36614068e1ba7e5ae2cd94fdc..77250d84fa5c26d7439e3e6b483d54160da8fa3d 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -433,6 +433,27 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         this.biomes.write(buffer, null, chunkSectionIndex); // Paper - Anti-Xray
+     }
+ 
++    // Canvas start - share chunk packets between players
++    /**
++     * Compares the bytes at the index with what {@link #write(FriendlyByteBuf)} would write.
++     *
++     * @return the index after them, or -1 if there is any difference
++     */
++    public final int canvas$compareWritten(final byte[] written, final int index) {
++        // unknown subclasses may write something else
++        if (this.getClass() != LevelChunkSection.class || this.states.getClass() != PalettedContainer.class || this.biomes.getClass() != PalettedContainer.class) {
++            return -1;
++        }
++        if (written.length - index < 4
++            || written[index] != (byte)(this.nonEmptyBlockCount >> 8) || written[index + 1] != (byte)this.nonEmptyBlockCount
++            || written[index + 2] != (byte)(this.fluidCount >> 8) || written[index + 3] != (byte)this.fluidCount) {
++            return -1;
++        }
++        final int afterStates = this.states.canvas$compareWritten(written, index + 4);
++        return afterStates < 0 ? -1 : ((PalettedContainer<Holder<Biome>>)this.biomes).canvas$compareWritten(written, afterStates);
++    }
++    // Canvas end - share chunk packets between players
++
+     public int getSerializedSize() {
+         return 4 + this.states.getSerializedSize() + this.biomes.getSerializedSize();
+     }
+diff --git a/net/minecraft/world/level/chunk/PaletteEntryCache.java b/net/minecraft/world/level/chunk/PaletteEntryCache.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c160a92783971eccffbb49642c4fb4f26f08383
+--- /dev/null
++++ b/net/minecraft/world/level/chunk/PaletteEntryCache.java
+@@ -0,0 +1,92 @@
++package net.minecraft.world.level.chunk;
++
++import com.mojang.serialization.Codec;
++import com.mojang.serialization.DataResult;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.function.Function;
++import net.minecraft.nbt.CompoundTag;
++import net.minecraft.nbt.NbtOps;
++import net.minecraft.nbt.StringTag;
++import net.minecraft.nbt.Tag;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * Translates the palette entries (and the names in the ticks) of saved chunks. Their codecs try several forms and look up every property by name, which was the largest part of parsing a
++ * chunk, while the result only depends on the tag. So the codec is used once per different entry, and only results without any error are remembered.
++ */
++public final class PaletteEntryCache<T> {
++
++    // more than there are block states. entries that mean the same can be written in different ways, so this has to have an end
++    private static final int MAX_ENTRIES = 1 << 16;
++
++    private final Codec<T> codec;
++    private final @Nullable Function<String, @Nullable T> byName;
++    // the key is the String of a StringTag, or a CompoundTag of our own that nobody changes
++    private final ConcurrentHashMap<Object, T> values = new ConcurrentHashMap<>();
++    // the tags in here must not be handed out if they can be changed
++    private final ConcurrentHashMap<T, Tag> tags = new ConcurrentHashMap<>();
++
++    /**
++     * The codecs of the containers this belongs to: with other codecs it must not be used.
++     */
++    final Object containerCodec;
++
++    /**
++     * @param byName finds the value of a string, for values which are not known forever. Must return null for everything which the codec would not accept.
++     */
++    public PaletteEntryCache(final Codec<T> codec, final Object containerCodec, final @Nullable Function<String, @Nullable T> byName) {
++        this.codec = codec;
++        this.containerCodec = containerCodec;
++        this.byName = byName;
++    }
++
++    /**
++     * @return the value, or null if the codec has to look at it
++     */
++    public @Nullable T read(final Tag tag) {
++        final Object key;
++        if (tag instanceof StringTag(String name)) {
++            if (this.byName != null) {
++                return this.byName.apply(name);
++            }
++            key = name;
++        } else if (tag instanceof CompoundTag) {
++            key = tag;
++        } else {
++            return null;
++        }
++
++        final T known = this.values.get(key);
++        if (known != null) {
++            return known;
++        }
++
++        final DataResult<T> result = this.codec.parse(NbtOps.INSTANCE, tag);
++        if (!(result instanceof DataResult.Success<T> success)) {
++            return null;
++        }
++        final T value = success.value();
++        if (value != null && this.values.size() < MAX_ENTRIES) {
++            this.values.putIfAbsent(key instanceof CompoundTag compound ? compound.copy() : key, value);
++        }
++        return value;
++    }
++
++    /**
++     * @return the tag, or null if the codec has to look at it
++     */
++    public @Nullable Tag write(final T value) {
++        Tag tag = this.tags.get(value);
++        if (tag == null) {
++            final DataResult<Tag> result = this.codec.encodeStart(NbtOps.INSTANCE, value);
++            if (!(result instanceof DataResult.Success<Tag> success)) {
++                return null;
++            }
++            tag = success.value();
++            if (this.tags.size() < MAX_ENTRIES) {
++                this.tags.putIfAbsent(value, tag);
++            }
++        }
++        return tag.copy(); // the same instance for a string
++    }
++}
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index a619a94e01d389d78516999a15bb4e427d242757..d4e919ce6a22b4b167538ade8b67a39f3b0c46fe 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -356,6 +356,64 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         }
+     }
+ 
++    // Canvas start - share chunk packets between players
++    private static final java.lang.invoke.VarHandle WRITTEN_LONG = java.lang.invoke.MethodHandles.byteArrayViewVarHandle(long[].class, java.nio.ByteOrder.BIG_ENDIAN);
++
++    /**
++     * Compares the bytes at the index with what {@link #write(FriendlyByteBuf)} would write.
++     *
++     * @return the index after them, or -1 if there is any difference
++     */
++    final int canvas$compareWritten(final byte[] written, final int index) {
++        final PalettedContainer.Data<T> data = this.data;
++        final BitStorage storage = data.storage;
++        if (index >= written.length || written[index] != (byte)storage.getBits()) {
++            return -1;
++        }
++
++        final IdMap<T> globalMap = this.strategy.globalMap();
++        final Palette<T> palette = data.palette;
++        int next = index + 1;
++        if (palette instanceof ca.spottedleaf.moonrise.patches.fast_palette.FastHashMapPalette<T> hashMapPalette) {
++            next = hashMapPalette.canvas$compareWritten(written, next, globalMap);
++        } else if (palette instanceof SingleValuePalette<T>) {
++            next = canvas$compareWrittenId(written, next, globalMap, palette.valueFor(0));
++        } else if (!(palette instanceof GlobalPalette<T>)) { // which writes nothing
++            return -1;
++        }
++        if (next < 0) {
++            return -1;
++        }
++
++        final long[] raw = storage.canvas$peekRaw();
++        if (written.length - next < raw.length * Long.BYTES) {
++            return -1;
++        }
++        long difference = 0L;
++        for (int i = 0; i < raw.length; ++i) {
++            difference |= raw[i] ^ (long)WRITTEN_LONG.get(written, next + (i << 3));
++        }
++        return difference == 0L ? next + raw.length * Long.BYTES : -1;
++    }
++
++    /**
++     * Compares one id. The value is looked up by the written id: that is an array access, and every id belongs to one value.
++     *
++     * @return the index after the id, or -1 if it is the id of something else
++     */
++    public static <T> int canvas$compareWrittenId(final byte[] written, int index, final IdMap<T> globalMap, final T value) {
++        int id = 0;
++        for (int shift = 0; shift < 35 && index < written.length; shift += 7) {
++            final byte part = written[index++];
++            id |= (part & 0x7F) << shift;
++            if (part >= 0) {
++                return value != null && globalMap.byId(id) == value ? index : -1;
++            }
++        }
++        return -1;
++    }
++    // Canvas end - share chunk packets between players
++
+     @VisibleForTesting
+     public static <T> DataResult<PalettedContainer<T>> unpack(final Strategy<T> strategy, final PalettedContainerRO.PackedData<T> discData, final T defaultValue, final T @Nullable [] presetValues) { // Paper - Anti-Xray
+         List<T> paletteEntries = discData.paletteEntries();
+@@ -399,6 +457,99 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         return DataResult.success(new PalettedContainer<>(strategy, storedConfiguration, storage, palette, paletteEntries, defaultValue, presetValues)); // Paper - Anti-Xray - Add preset values
+     }
+ 
++    // Canvas start - translate palettes of saved chunks without codecs
++    private static final boolean VERIFY_CODEC = Boolean.getBoolean("canvas.verify.chunkCodec");
++    private static final org.slf4j.Logger LOGGER = com.mojang.logging.LogUtils.getLogger();
++
++    /**
++     * Reads what the codec of the container would read
++     *
++     * @return the container, or null if there is anything unusual: then the codec has to be used, which reports it
++     */
++    public static <T> @Nullable PalettedContainer<T> canvas$read(final net.minecraft.nbt.CompoundTag tag, final Strategy<T> strategy, final T defaultValue,
++                                                                 final T @Nullable [] presetValues, final Codec<PalettedContainer<T>> codec) {
++        final PaletteEntryCache<T> cache = strategy.canvas$entries;
++        if (cache == null || !(tag.get("palette") instanceof net.minecraft.nbt.ListTag palette) || palette.isEmpty()) {
++            return null;
++        }
++
++        final net.minecraft.nbt.Tag data = tag.get("data");
++        final Optional<LongStream> storage;
++        if (data == null) {
++            storage = Optional.empty();
++        } else if (data instanceof net.minecraft.nbt.LongArrayTag longs) {
++            storage = Optional.of(Arrays.stream(longs.getAsLongArray()));
++        } else {
++            return null;
++        }
++
++        final int size = palette.size();
++        final List<T> entries = new java.util.ArrayList<>(size);
++        for (int i = 0; i < size; ++i) {
++            final T entry = cache.read(palette.get(i));
++            if (entry == null) {
++                return null;
++            }
++            entries.add(entry);
++        }
++
++        final PalettedContainer<T> ret = unpack(strategy, new PalettedContainerRO.PackedData<>(entries, storage), defaultValue, presetValues).result().orElse(null);
++        if (VERIFY_CODEC && ret != null) {
++            final PalettedContainer<T> expected = codec.parse(net.minecraft.nbt.NbtOps.INSTANCE, tag).getOrThrow();
++            if (!ret.canvas$isSame(expected)) {
++                LOGGER.error("VERIFY chunkCodec: read something else from {}", tag);
++            }
++        }
++        return ret;
++    }
++
++    private boolean canvas$isSame(final PalettedContainer<T> other) {
++        final PalettedContainer.Data<T> data = this.data;
++        final PalettedContainer.Data<T> otherData = other.data;
++        if (!data.configuration.equals(otherData.configuration) || data.palette.getClass() != otherData.palette.getClass() || data.palette.getSize() != otherData.palette.getSize()
++            || data.storage.getBits() != otherData.storage.getBits() || !Arrays.equals(data.storage.getRaw(), otherData.storage.getRaw())) {
++            return false;
++        }
++        if (!(data.palette instanceof GlobalPalette<T>)) {
++            for (int i = 0; i < data.palette.getSize(); ++i) {
++                if (data.palette.valueFor(i) != otherData.palette.valueFor(i)) {
++                    return false;
++                }
++            }
++        }
++        return true;
++    }
++
++    /**
++     * Writes what the codec of the container would write
++     *
++     * @return the tag, or null if there is anything unusual: then the codec has to be used
++     */
++    public static <T> net.minecraft.nbt.@Nullable CompoundTag canvas$write(final PalettedContainerRO<T> container, final Strategy<T> strategy, final Codec<? extends PalettedContainerRO<T>> codec) {
++        final PaletteEntryCache<T> cache = strategy.canvas$entries;
++        if (cache == null) {
++            return null;
++        }
++        final PalettedContainerRO.PackedData<T> packed = container.pack(strategy);
++        final net.minecraft.nbt.ListTag palette = new net.minecraft.nbt.ListTag();
++        for (final T value : packed.paletteEntries()) {
++            final net.minecraft.nbt.Tag entry = value == null ? null : cache.write(value);
++            if (entry == null) {
++                return null;
++            }
++            palette.add(entry);
++        }
++
++        final net.minecraft.nbt.CompoundTag ret = new net.minecraft.nbt.CompoundTag();
++        ret.put("palette", palette);
++        packed.storage().ifPresent(data -> ret.put("data", new net.minecraft.nbt.LongArrayTag(data.toArray())));
++        if (VERIFY_CODEC && !((Codec<PalettedContainerRO<T>>)codec).encodeStart(net.minecraft.nbt.NbtOps.INSTANCE, container).getOrThrow().equals(ret)) {
++            LOGGER.error("VERIFY chunkCodec: wrote something else, {}", ret);
++        }
++        return ret;
++    }
++    // Canvas end - translate palettes of saved chunks without codecs
++
+     // Paper start - optimise PalettedContainer packing
+     private static final ThreadLocal<ca.spottedleaf.moonrise.patches.bitstorage.PaletteReadoutCache> READOUT_CACHE = ThreadLocal.withInitial(() -> {
+         return new ca.spottedleaf.moonrise.patches.bitstorage.PaletteReadoutCache();
+diff --git a/net/minecraft/world/level/chunk/PalettedContainerFactory.java b/net/minecraft/world/level/chunk/PalettedContainerFactory.java
+index cd20a791b101548367ed53080f78e78bc7aa5d39..d4e633e3cdfead5d8359b7ee78b93e3f94dd55ab 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainerFactory.java
++++ b/net/minecraft/world/level/chunk/PalettedContainerFactory.java
+@@ -26,7 +26,8 @@ public record PalettedContainerFactory(
+         Registry<Biome> biomes = registries.lookupOrThrow(Registries.BIOME);
+         Strategy<Holder<Biome>> biomeStrategy = Strategy.createForBiomes(biomes.asHolderIdMap());
+         Holder.Reference<Biome> defaultBiome = biomes.getOrThrow(Biomes.PLAINS);
+-        return new PalettedContainerFactory(
++        // Canvas start - translate palettes of saved chunks without codecs
++        final PalettedContainerFactory factory = new PalettedContainerFactory(
+             blockStateStrategy,
+             defaultBlockState,
+             PalettedContainer.codecRW(BlockState.CODEC, blockStateStrategy, defaultBlockState, null), // Paper - Anti-Xray
+@@ -35,8 +36,36 @@ public record PalettedContainerFactory(
+             PalettedContainer.codecRO(biomes.holderByNameCodec(), biomeStrategy, defaultBiome)
+             , PalettedContainer.codecRW(biomes.holderByNameCodec(), biomeStrategy, defaultBiome, null) // Paper // Paper - Anti-Xray
+         );
++        blockStateStrategy.canvas$entries = new PaletteEntryCache<>(BlockState.CODEC, factory.blockStatesContainerCodec, null);
++        final java.util.concurrent.ConcurrentHashMap<String, net.minecraft.resources.Identifier> biomeIds = new java.util.concurrent.ConcurrentHashMap<>();
++        biomeStrategy.canvas$entries = new PaletteEntryCache<>(biomes.holderByNameCodec(), factory.biomeContainerRWCodec, name -> {
++            net.minecraft.resources.Identifier id = biomeIds.get(name);
++            if (id == null) {
++                id = net.minecraft.resources.Identifier.tryParse(name);
++                if (id == null) {
++                    return null;
++                }
++                final Holder.Reference<Biome> biome = biomes.get(id).orElse(null);
++                if (biome != null) {
++                    biomeIds.put(name, id);
++                }
++                return biome;
++            }
++            // always ask the registry
++            return biomes.get(id).orElse(null);
++        });
++        return factory;
+     }
+ 
++    /**
++     * Whether the containers can be read and written with {@link PalettedContainer#canvas$read} and {@link PalettedContainer#canvas$write}
++     */
++    public boolean canvas$hasKnownCodecs() {
++        return this.blockStatesStrategy.canvas$entries != null && this.blockStatesStrategy.canvas$entries.containerCodec == this.blockStatesContainerCodec
++            && this.biomeStrategy.canvas$entries != null && this.biomeStrategy.canvas$entries.containerCodec == this.biomeContainerRWCodec;
++    }
++    // Canvas end - translate palettes of saved chunks without codecs
++
+     public PalettedContainer<BlockState> createForBlockStates() {
+         // Paper start - Anti-Xray
+         return new PalettedContainer<>(this.defaultBlockState, this.blockStatesStrategy, null);
+diff --git a/net/minecraft/world/level/chunk/Strategy.java b/net/minecraft/world/level/chunk/Strategy.java
+index 63784429d4f25e68d6a5875d03f6b553568a69da..89949d08aed16e6540114adcf51d511c4e29b2cd 100644
+--- a/net/minecraft/world/level/chunk/Strategy.java
++++ b/net/minecraft/world/level/chunk/Strategy.java
+@@ -62,6 +62,8 @@ public abstract class Strategy<T> {
+         };
+     }
+ 
++    @org.jspecify.annotations.Nullable PaletteEntryCache<T> canvas$entries; // Canvas - translate palettes of saved chunks without codecs
++
+     // Canvas start - share the data of uniform containers
+     // One entry per value that ever filled a whole container (air, stone, water, the biomes, ...)
+     private final java.util.concurrent.ConcurrentHashMap<T, PalettedContainer.Data<T>> canvas$uniformData = new java.util.concurrent.ConcurrentHashMap<>();
+diff --git a/net/minecraft/world/level/chunk/storage/RegionFileVersion.java b/net/minecraft/world/level/chunk/storage/RegionFileVersion.java
+index 2dac66514278317deb2d6bf222888a885c0479b8..c88d382fc756240ddd8df2573dcd7f050937d674 100644
+--- a/net/minecraft/world/level/chunk/storage/RegionFileVersion.java
++++ b/net/minecraft/world/level/chunk/storage/RegionFileVersion.java
+@@ -28,7 +28,7 @@ public class RegionFileVersion {
+     );
+     public static final RegionFileVersion VERSION_DEFLATE = register(
+         new RegionFileVersion(
+-            2, "deflate", in -> new FastBufferedInputStream(new InflaterInputStream(in)), out -> new BufferedOutputStream(new DeflaterOutputStream(out))
++            2, "deflate", in -> new FastBufferedInputStream(new InflaterInputStream(in)), io.canvasmc.canvas.storage.RegionCompressor::deflate // Canvas - compress region files with libdeflate
+         )
+     );
+     public static final RegionFileVersion VERSION_NONE = register(new RegionFileVersion(3, "none", FastBufferedInputStream::new, BufferedOutputStream::new));
+diff --git a/net/minecraft/world/level/chunk/storage/SerializableChunkData.java b/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+index d538deea746cb295a586273c37b065c7ebc090bd..310933c2d65753253fdfb73f3cf9844b0a128102 100644
+--- a/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
++++ b/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+@@ -96,6 +96,81 @@ public record SerializableChunkData(
+     private static final Codec<List<SavedTick<Block>>> BLOCK_TICKS_CODEC = SavedTick.codec(BuiltInRegistries.BLOCK.byNameCodec()).listOf();
+     private static final Codec<List<SavedTick<Fluid>>> FLUID_TICKS_CODEC = SavedTick.codec(BuiltInRegistries.FLUID.byNameCodec()).listOf();
+     private static final Logger LOGGER = LogUtils.getLogger();
++
++    // Canvas start - translate the ticks of saved chunks without codecs
++    private static final boolean VERIFY_CODEC = Boolean.getBoolean("canvas.verify.chunkCodec");
++    private static final net.minecraft.world.level.chunk.PaletteEntryCache<Block> BLOCK_NAMES = new net.minecraft.world.level.chunk.PaletteEntryCache<>(BuiltInRegistries.BLOCK.byNameCodec(), BLOCK_TICKS_CODEC, null);
++    private static final net.minecraft.world.level.chunk.PaletteEntryCache<Fluid> FLUID_NAMES = new net.minecraft.world.level.chunk.PaletteEntryCache<>(BuiltInRegistries.FLUID.byNameCodec(), FLUID_TICKS_CODEC, null);
++
++    private static <T> List<SavedTick<T>> readTicks(final CompoundTag chunkData, final String key, final Codec<List<SavedTick<T>>> codec,
++                                                    final net.minecraft.world.level.chunk.PaletteEntryCache<T> names, final ChunkPos chunkPos) {
++        final List<SavedTick<T>> ret = readKnownTicks(chunkData.get(key), names, chunkPos);
++        if (ret != null && !VERIFY_CODEC) {
++            return ret;
++        }
++        final List<SavedTick<T>> expected = SavedTick.filterTickListForChunk(chunkData.read(key, codec).orElse(List.of()), chunkPos);
++        if (ret != null && !ret.equals(expected)) {
++            LOGGER.error("VERIFY chunkCodec: read other ticks in chunk {}: {}, expected {}", chunkPos, ret, expected);
++        }
++        return expected;
++    }
++
++    /**
++     * @return the ticks inside of the chunk, or null if there is anything unusual: then the codec has to be used, which reports it
++     */
++    private static <T> @Nullable List<SavedTick<T>> readKnownTicks(final net.minecraft.nbt.@Nullable Tag tag, final net.minecraft.world.level.chunk.PaletteEntryCache<T> names, final ChunkPos chunkPos) {
++        if (tag == null) {
++            return List.of();
++        }
++        if (!(tag instanceof ListTag list)) {
++            return null;
++        }
++        final int size = list.size();
++        final List<SavedTick<T>> ret = new ArrayList<>(size);
++        final long posKey = chunkPos.pack();
++        for (int i = 0; i < size; ++i) {
++            if (!(list.get(i) instanceof CompoundTag tick) || !(tick.get("i") instanceof net.minecraft.nbt.StringTag name)
++                || !(tick.get("x") instanceof net.minecraft.nbt.IntTag x) || !(tick.get("y") instanceof net.minecraft.nbt.IntTag y) || !(tick.get("z") instanceof net.minecraft.nbt.IntTag z)
++                || !(tick.get("t") instanceof net.minecraft.nbt.IntTag delay) || !(tick.get("p") instanceof net.minecraft.nbt.IntTag priority)) {
++                return null;
++            }
++            final T type = names.read(name);
++            if (type == null) {
++                return null;
++            }
++            final BlockPos pos = new BlockPos(x.intValue(), y.intValue(), z.intValue());
++            if (ChunkPos.pack(pos) == posKey) {
++                ret.add(new SavedTick<>(type, pos, delay.intValue(), net.minecraft.world.ticks.TickPriority.byValue(priority.intValue())));
++            }
++        }
++        return java.util.Collections.unmodifiableList(ret);
++    }
++
++    private static <T> void writeTicks(final CompoundTag chunkData, final String key, final Codec<List<SavedTick<T>>> codec,
++                                       final net.minecraft.world.level.chunk.PaletteEntryCache<T> names, final List<SavedTick<T>> ticks) {
++        final ListTag list = new ListTag();
++        for (final SavedTick<T> tick : ticks) {
++            final net.minecraft.nbt.Tag name = names.write(tick.type());
++            if (name == null) {
++                chunkData.store(key, codec, ticks);
++                return;
++            }
++            final CompoundTag tag = new CompoundTag();
++            tag.put("i", name);
++            tag.putInt("x", tick.pos().getX());
++            tag.putInt("y", tick.pos().getY());
++            tag.putInt("z", tick.pos().getZ());
++            tag.putInt("t", tick.delay());
++            tag.putInt("p", tick.priority().getValue());
++            list.add(tag);
++        }
++        if (VERIFY_CODEC && !codec.encodeStart(NbtOps.INSTANCE, ticks).getOrThrow().equals(list)) {
++            LOGGER.error("VERIFY chunkCodec: wrote other ticks: {}", list);
++        }
++        chunkData.put(key, list);
++    }
++    // Canvas end - translate the ticks of saved chunks without codecs
++
+     private static final String TAG_UPGRADE_DATA = "UpgradeData";
+     private static final String BLOCK_TICKS_TAG = "block_ticks";
+     private static final String FLUID_TICKS_TAG = "fluid_ticks";
+@@ -155,8 +230,8 @@ public record SerializableChunkData(
+                 heightmapsTag.getLongArray(type.getSerializationKey()).ifPresent(longs -> heightmaps.put(type, longs));
+             }
+         });
+-        List<SavedTick<Block>> blockTicks = SavedTick.filterTickListForChunk(chunkData.read("block_ticks", BLOCK_TICKS_CODEC).orElse(List.of()), chunkPos);
+-        List<SavedTick<Fluid>> fluidTicks = SavedTick.filterTickListForChunk(chunkData.read("fluid_ticks", FLUID_TICKS_CODEC).orElse(List.of()), chunkPos);
++        List<SavedTick<Block>> blockTicks = readTicks(chunkData, "block_ticks", BLOCK_TICKS_CODEC, BLOCK_NAMES, chunkPos); // Canvas - translate the ticks of saved chunks without codecs
++        List<SavedTick<Fluid>> fluidTicks = readTicks(chunkData, "fluid_ticks", FLUID_TICKS_CODEC, FLUID_NAMES, chunkPos); // Canvas - translate the ticks of saved chunks without codecs
+         ChunkAccess.PackedTicks packedTicks = new ChunkAccess.PackedTicks(blockTicks, fluidTicks);
+         ListTag postProcessTags = chunkData.getListOrEmpty("PostProcessing");
+         ShortList[] postProcessingSections = new ShortList[postProcessTags.size()];
+@@ -182,6 +257,8 @@ public record SerializableChunkData(
+         Codec<PalettedContainer<Holder<Biome>>> biomesCodec = containerFactory.biomeContainerRWCodec(); // CraftBukkit - read/write
+         Codec<PalettedContainer<BlockState>> blockStatesCodec = containerFactory.blockStatesContainerCodec();
+ 
++        final boolean knownCodecs = containerFactory.canvas$hasKnownCodecs(); // Canvas - translate palettes of saved chunks without codecs
++
+         for (int i = 0; i < sectionTags.size(); i++) {
+             Optional<CompoundTag> maybeSectionTag = sectionTags.getCompound(i);
+             if (!maybeSectionTag.isEmpty()) {
+@@ -191,14 +268,24 @@ public record SerializableChunkData(
+                 if (y >= levelHeight.getMinSectionY() && y <= levelHeight.getMaxSectionY()) {
+                     final BlockState[] presetBlockStates = serverLevel.chunkPacketBlockController.getPresetBlockStates(serverLevel, chunkPos, y); // Paper - Anti-Xray - Add preset block states
+                     final Codec<PalettedContainer<BlockState>> antiXrayBlockStateCodec = presetBlockStates == null ? blockStatesCodec : PalettedContainer.codecRW(BlockState.CODEC, containerFactory.blockStatesStrategy(), net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), presetBlockStates); // Paper - Anti-Xray
+-                    PalettedContainer<BlockState> blocks = sectionTag.getCompound("block_states")
++                    // Canvas start - translate palettes of saved chunks without codecs
++                    PalettedContainer<BlockState> blocks = knownCodecs && sectionTag.get("block_states") instanceof CompoundTag blocksTag
++                        ? PalettedContainer.canvas$read(blocksTag, containerFactory.blockStatesStrategy(), net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), presetBlockStates, antiXrayBlockStateCodec)
++                        : null;
++                    if (blocks == null) blocks = sectionTag.getCompound("block_states")
++                    // Canvas end - translate palettes of saved chunks without codecs
+                         .map(
+                             container -> antiXrayBlockStateCodec.parse(NbtOps.INSTANCE, container) // Paper - Anti-Xray
+                                 .promotePartial(msg -> logErrors(chunkPos, y, msg))
+                                 .getOrThrow(SerializableChunkData.ChunkReadException::new)
+                         )
+                         .orElseGet(containerFactory::createForBlockStates);
+-                    PalettedContainer<Holder<Biome>> biomes = sectionTag.getCompound("biomes") // CraftBukkit - read/write
++                    // Canvas start - translate palettes of saved chunks without codecs
++                    PalettedContainer<Holder<Biome>> biomes = knownCodecs && sectionTag.get("biomes") instanceof CompoundTag biomesTag
++                        ? PalettedContainer.canvas$read(biomesTag, containerFactory.biomeStrategy(), containerFactory.defaultBiome(), null, biomesCodec)
++                        : null;
++                    if (biomes == null) biomes = sectionTag.getCompound("biomes") // CraftBukkit - read/write
++                    // Canvas end - translate palettes of saved chunks without codecs
+                         .map(
+                             container -> biomesCodec.parse(NbtOps.INSTANCE, container)
+                                 .promotePartial(msg -> logErrors(chunkPos, y, msg))
+@@ -560,12 +647,26 @@ public record SerializableChunkData(
+         Codec<PalettedContainer<BlockState>> blockStatesCodec = this.containerFactory.blockStatesContainerCodec();
+         Codec<PalettedContainerRO<Holder<Biome>>> biomeCodec = this.containerFactory.biomeContainerCodec();
+ 
++        final boolean knownCodecs = this.containerFactory.canvas$hasKnownCodecs(); // Canvas - translate palettes of saved chunks without codecs
++
+         for (SerializableChunkData.SectionData section : this.sectionData) {
+             CompoundTag sectionTag = new CompoundTag();
+             LevelChunkSection chunkSection = section.chunkSection;
+             if (chunkSection != null) {
+-                sectionTag.store("block_states", blockStatesCodec, chunkSection.getStates());
+-                sectionTag.store("biomes", biomeCodec, chunkSection.getBiomes());
++                // Canvas start - translate palettes of saved chunks without codecs
++                final CompoundTag blocksTag = knownCodecs ? PalettedContainer.canvas$write(chunkSection.getStates(), this.containerFactory.blockStatesStrategy(), blockStatesCodec) : null;
++                if (blocksTag != null) {
++                    sectionTag.put("block_states", blocksTag);
++                } else {
++                    sectionTag.store("block_states", blockStatesCodec, chunkSection.getStates());
++                }
++                final CompoundTag biomesTag = knownCodecs ? PalettedContainer.canvas$write(chunkSection.getBiomes(), this.containerFactory.biomeStrategy(), biomeCodec) : null;
++                if (biomesTag != null) {
++                    sectionTag.put("biomes", biomesTag);
++                } else {
++                    sectionTag.store("biomes", biomeCodec, chunkSection.getBiomes());
++                }
++                // Canvas end - translate palettes of saved chunks without codecs
+             }
+ 
+             if (section.blockLight != null) {
+@@ -632,8 +733,8 @@ public record SerializableChunkData(
+     }
+ 
+     private static void saveTicks(final CompoundTag levelData, final ChunkAccess.PackedTicks ticksForSerialization) {
+-        levelData.store("block_ticks", BLOCK_TICKS_CODEC, ticksForSerialization.blocks());
+-        levelData.store("fluid_ticks", FLUID_TICKS_CODEC, ticksForSerialization.fluids());
++        writeTicks(levelData, "block_ticks", BLOCK_TICKS_CODEC, BLOCK_NAMES, ticksForSerialization.blocks()); // Canvas - translate the ticks of saved chunks without codecs
++        writeTicks(levelData, "fluid_ticks", FLUID_TICKS_CODEC, FLUID_NAMES, ticksForSerialization.fluids()); // Canvas - translate the ticks of saved chunks without codecs
+     }
+ 
+     public static ChunkStatus getChunkStatusFromTag(final @Nullable CompoundTag tag) {
