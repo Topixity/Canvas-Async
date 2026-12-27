@@ -17,11 +17,15 @@
 >
 > | | before | after |
 > |---|---|---|
-> | smallest sensible heap, 300 scattered players, ZGC | 8 GB | 4 GB |
-> | smallest heap, 300 scattered players, G1 | 6 GB | 3 GB |
-> | CPU, 200 players in one place | 2.2 cores | 1.4 cores |
-> | CPU, 300 scattered players | 5.7 cores | 4.7 cores |
-> | loading 92,450 chunks from the disk | 47 s | 18 s |
+> | tick, 300 players in one place | 39 ms | 18 ms |
+> | tick, 500 players in one place | 81 ms (only 411 of them got in) | 29 ms |
+> | tick, 300 players who fight in one place | 45 ms | 22 ms |
+> | network threads, per packet sent | not measured | 0.29 µs |
+> | live heap, 300 scattered players | 5.7 GB | 1.8 GB |
+> | CPU, 300 scattered players | 6.4 cores | 4.0 cores |
+> | smallest heap for 300 scattered players, ZGC | 8 GB | 4 GB |
+> | generating 92,450 chunks | 312 s | 169 s |
+> | loading 92,450 chunks from the disk | 36 s | 15 s |
 >
 > The behaviour of the game stays the same: 30 scenes with fights, every kind of mob, vehicles, displays, items, redstone, menus, growth, spawning, portals and moving regions were played tick by tick on the old and the new build, and every entity, block, packet, event and random number was compared. Known differences from Canvas: groups of mobs can walk out of the chunk they spawn in, as in vanilla, and the positions on the locator bar are looked at once per tick instead of on every move.
 >
