@@ -1,0 +1,556 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:52:59 +0100
+Subject: [PATCH] Optimise block ticking, fluids, redstone and block entities
+
+- Do not create BlockPhysicsEvent on neighbor updates without listeners
+- Check region ownership once per six-way neighbor update
+- Resolve redstone signals without repeated chunk lookups and positions
+- Search for comparators without repeated chunk and ownership lookups
+- Create the scheduled tick collections of a chunk on demand
+- Reuse the recipe result in lit furnaces
+- Resolve chests for hoppers directly and skip empty sources early
+- Evaluate the comparator input once per update
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/world/item/crafting/RecipeManager.java b/net/minecraft/world/item/crafting/RecipeManager.java
+index 52d8b5df16b0619f9b6f1c52c77cdb2c49ddf2d0..9df97317b966d0b71434739495f91627526f056a 100644
+--- a/net/minecraft/world/item/crafting/RecipeManager.java
++++ b/net/minecraft/world/item/crafting/RecipeManager.java
+@@ -225,7 +225,7 @@ public class RecipeManager implements RecipeAccess {
+                     RecipeHolder<T> unpackedResult = result.get();
+                     this.lastRecipe = unpackedResult.id();
+                     this.lastInput = input; // Paper - track last input for correct cache invalidation
+-                    return Optional.of(unpackedResult);
++                    return result; // Canvas - do not wrap again
+                 } else {
+                     return Optional.empty();
+                 }
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index fd6be5d7e456f30720827461735d95f51613e49c..f71b519fd5e6ca0b89622c6df13fe5fbf7f789cb 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -180,6 +180,112 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         return this.signalsDisabled;
+     }
+     // Canvas end - per-world redstone toggle
++    // Canvas start - optimize signal lookups
++    // Same results and direction order as SignalGetter, but the chunk is resolved once and no position is created for
++    // blocks that can not emit a signal.
++
++    /**
++     * Returns the loaded chunk at the position, or null if the generic lookups have to be used (chunk not loaded, or
++     * block states are being captured).
++     */
++    public final @Nullable LevelChunk canvas$getSignalChunk(final BlockPos pos) {
++        return this.getCurrentWorldData().captureTreeGeneration ? null : this.getChunkIfLoaded(pos.getX() >> 4, pos.getZ() >> 4);
++    }
++
++    public final BlockState canvas$getSignalState(final LevelChunk chunk, final int x, final int y, final int z) {
++        return (x >> 4) == chunk.locX && (z >> 4) == chunk.locZ ? chunk.getBlockStateFinal(x, y, z) : this.getBlockState(new BlockPos(x, y, z));
++    }
++
++    public final boolean canvas$isRedstoneConductor(final BlockState state, final int x, final int y, final int z) {
++        final int flags = state.tagFlag;
++        return (flags & io.canvasmc.canvas.world.block.BlockTags.CONSTANT_REDSTONE_CONDUCTOR) != 0
++            ? (flags & io.canvasmc.canvas.world.block.BlockTags.REDSTONE_CONDUCTOR) != 0
++            : state.isRedstoneConductor(this, new BlockPos(x, y, z));
++    }
++
++    private int canvas$getDirectSignal(final LevelChunk chunk, final int x, final int y, final int z, final Direction direction) {
++        final BlockState state = this.canvas$getSignalState(chunk, x, y, z);
++        return (state.tagFlag & io.canvasmc.canvas.world.block.BlockTags.NO_SIGNAL) != 0
++            ? net.minecraft.world.level.redstone.Redstone.SIGNAL_MIN
++            : state.getDirectSignal(this, new BlockPos(x, y, z), direction);
++    }
++
++    private int canvas$getDirectSignalTo(final LevelChunk chunk, final int x, final int y, final int z) {
++        int result = Math.max(0, this.canvas$getDirectSignal(chunk, x, y - 1, z, Direction.DOWN));
++        if (result >= net.minecraft.world.level.redstone.Redstone.SIGNAL_MAX) return result;
++        result = Math.max(result, this.canvas$getDirectSignal(chunk, x, y + 1, z, Direction.UP));
++        if (result >= net.minecraft.world.level.redstone.Redstone.SIGNAL_MAX) return result;
++        result = Math.max(result, this.canvas$getDirectSignal(chunk, x, y, z - 1, Direction.NORTH));
++        if (result >= net.minecraft.world.level.redstone.Redstone.SIGNAL_MAX) return result;
++        result = Math.max(result, this.canvas$getDirectSignal(chunk, x, y, z + 1, Direction.SOUTH));
++        if (result >= net.minecraft.world.level.redstone.Redstone.SIGNAL_MAX) return result;
++        result = Math.max(result, this.canvas$getDirectSignal(chunk, x - 1, y, z, Direction.WEST));
++        if (result >= net.minecraft.world.level.redstone.Redstone.SIGNAL_MAX) return result;
++        return Math.max(result, this.canvas$getDirectSignal(chunk, x + 1, y, z, Direction.EAST));
++    }
++
++    private int canvas$getSignal(final LevelChunk chunk, final int x, final int y, final int z, final Direction direction) {
++        final BlockState state = this.canvas$getSignalState(chunk, x, y, z);
++        final int signal = (state.tagFlag & io.canvasmc.canvas.world.block.BlockTags.NO_SIGNAL) != 0
++            ? net.minecraft.world.level.redstone.Redstone.SIGNAL_MIN
++            : state.getSignal(this, new BlockPos(x, y, z), direction);
++        return this.canvas$isRedstoneConductor(state, x, y, z) ? Math.max(signal, this.canvas$getDirectSignalTo(chunk, x, y, z)) : signal;
++    }
++
++    @Override
++    public int getDirectSignalTo(final BlockPos pos) {
++        if (this.signalsDisabled()) return net.minecraft.world.level.redstone.Redstone.SIGNAL_MIN;
++        final LevelChunk chunk = this.canvas$getSignalChunk(pos);
++        return chunk == null ? LevelAccessor.super.getDirectSignalTo(pos) : this.canvas$getDirectSignalTo(chunk, pos.getX(), pos.getY(), pos.getZ());
++    }
++
++    @Override
++    public int getSignal(final BlockPos pos, final Direction direction) {
++        if (this.signalsDisabled()) return net.minecraft.world.level.redstone.Redstone.SIGNAL_MIN;
++        final LevelChunk chunk = this.canvas$getSignalChunk(pos);
++        return chunk == null ? LevelAccessor.super.getSignal(pos, direction) : this.canvas$getSignal(chunk, pos.getX(), pos.getY(), pos.getZ(), direction);
++    }
++
++    @Override
++    public boolean hasNeighborSignal(final BlockPos blockPos) {
++        if (this.signalsDisabled()) return false;
++        final LevelChunk chunk = this.canvas$getSignalChunk(blockPos);
++        if (chunk == null) {
++            return LevelAccessor.super.hasNeighborSignal(blockPos);
++        }
++        final int x = blockPos.getX();
++        final int y = blockPos.getY();
++        final int z = blockPos.getZ();
++        return this.canvas$getSignal(chunk, x, y - 1, z, Direction.DOWN) > 0
++            || this.canvas$getSignal(chunk, x, y + 1, z, Direction.UP) > 0
++            || this.canvas$getSignal(chunk, x, y, z - 1, Direction.NORTH) > 0
++            || this.canvas$getSignal(chunk, x, y, z + 1, Direction.SOUTH) > 0
++            || this.canvas$getSignal(chunk, x - 1, y, z, Direction.WEST) > 0
++            || this.canvas$getSignal(chunk, x + 1, y, z, Direction.EAST) > 0;
++    }
++
++    @Override
++    public int getBestNeighborSignal(final BlockPos pos) {
++        if (this.signalsDisabled()) return net.minecraft.world.level.redstone.Redstone.SIGNAL_MIN;
++        final LevelChunk chunk = this.canvas$getSignalChunk(pos);
++        if (chunk == null) {
++            return LevelAccessor.super.getBestNeighborSignal(pos);
++        }
++        int best = net.minecraft.world.level.redstone.Redstone.SIGNAL_MIN;
++        for (final Direction direction : SignalGetter.DIRECTIONS) {
++            final int signal = this.canvas$getSignal(
++                chunk, pos.getX() + direction.getStepX(), pos.getY() + direction.getStepY(), pos.getZ() + direction.getStepZ(), direction
++            );
++            if (signal >= net.minecraft.world.level.redstone.Redstone.SIGNAL_MAX) {
++                return net.minecraft.world.level.redstone.Redstone.SIGNAL_MAX;
++            }
++            if (signal > best) {
++                best = signal;
++            }
++        }
++        return best;
++    }
++    // Canvas end - optimize signal lookups
+ 
+     public static @Nullable BlockPos lastPhysicsProblem; // Spigot
+     // public final Map<ServerExplosion.CacheKey, Float> explosionDensityCache = new java.util.HashMap<>(); // Paper - Optimize explosions // Folia - region threading
+@@ -2122,9 +2228,12 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+     public abstract Collection<EnderDragonPart> dragonParts();
+ 
+     public void blockEntityChanged(final BlockPos pos) {
+-        if (this.hasChunkAt(pos)) {
+-            this.getChunkAt(pos).markUnsaved();
++        // Canvas start - resolve the chunk only once
++        final LevelChunk chunk = this.getChunkIfLoaded(pos);
++        if (chunk != null) {
++            chunk.markUnsaved();
+         }
++        // Canvas end - resolve the chunk only once
+     }
+ 
+     public void onBlockEntityAdded(final BlockEntity blockEntity) {
+@@ -2275,7 +2384,31 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+     public abstract Scoreboard getScoreboard();
+ 
+     public void updateNeighbourForOutputSignal(final BlockPos pos, final Block changedBlock) {
++        // Canvas start - optimize output signal updates
++        // runs on every container change, and nearly always there is no comparator around
++        final LevelChunk chunk = ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this, pos, 26) ? this.canvas$getSignalChunk(pos) : null;
++        // Canvas end - optimize output signal updates
+         for (Direction direction : Direction.Plane.HORIZONTAL) {
++            // Canvas start - optimize output signal updates
++            int x = pos.getX() + direction.getStepX();
++            int z = pos.getZ() + direction.getStepZ();
++            if (chunk != null && (x >> 4) == chunk.locX && (z >> 4) == chunk.locZ) {
++                BlockState neighborState = chunk.getBlockStateFinal(x, pos.getY(), z);
++                if (!neighborState.is(Blocks.COMPARATOR)) {
++                    if (!this.canvas$isRedstoneConductor(neighborState, x, pos.getY(), z)) {
++                        continue;
++                    }
++                    x += direction.getStepX();
++                    z += direction.getStepZ();
++                    neighborState = this.canvas$getSignalState(chunk, x, pos.getY(), z);
++                    if (!neighborState.is(Blocks.COMPARATOR)) {
++                        continue;
++                    }
++                }
++                this.neighborChanged(neighborState, new BlockPos(x, pos.getY(), z), changedBlock, null, false);
++                continue;
++            }
++            // Canvas end - optimize output signal updates
+             BlockPos relativePos = pos.relative(direction);
+             if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this, relativePos, 25) && this.hasChunkAt(relativePos)) { // Folia - block updates in unloaded chunks
+                 BlockState state = this.getBlockState(relativePos);
+diff --git a/net/minecraft/world/level/block/ChestBlock.java b/net/minecraft/world/level/block/ChestBlock.java
+index bc3f961a6ece44a88a637130722134e1686e0387..1d5278e84792df00bd5824a193227f8f443dfd94 100644
+--- a/net/minecraft/world/level/block/ChestBlock.java
++++ b/net/minecraft/world/level/block/ChestBlock.java
+@@ -295,6 +295,30 @@ public class ChestBlock extends AbstractChestBlock<ChestBlockEntity> implements
+     ) {
+         // when conducting tests, the code bellow the injected code took ~17.1ms out of the ~40.45ms total
+         // to tick the hoppers in our testing environment. ~20.14ms was from this method
++        // the caller already has the block entity at this position, so the combiner (second lookup of the same block
++        // entity, lambdas, result wrapper) is only needed if something can block the chest; keep in sync with
++        // DoubleBlockCombiner#combineWithNeigbour
++        final BlockEntityType<? extends ChestBlockEntity> type = block.blockEntityType();
++        if (ignoreBeingBlocked && container instanceof ChestBlockEntity chest && chest.getType() == type) {
++            final ChestType chestType = state.getValue(TYPE);
++            if (chestType == ChestType.SINGLE) {
++                return chest;
++            }
++            final BlockPos neighborPos = pos.relative(getConnectedDirection(state));
++            final BlockState neighborState = level.getBlockStateIfLoaded(neighborPos);
++            if (neighborState == null || !neighborState.is(state.getBlock())) {
++                return chest;
++            }
++            final ChestType neighborType = neighborState.getValue(TYPE);
++            if (neighborType == ChestType.SINGLE || neighborType == chestType || neighborState.getValue(FACING) != state.getValue(FACING)) {
++                return chest;
++            }
++            final ChestBlockEntity neighbor = type.getBlockEntity(level, neighborPos);
++            if (neighbor == null) {
++                return chest;
++            }
++            return getBlockType(state) == DoubleBlockCombiner.BlockType.FIRST ? new CompoundContainer(chest, neighbor) : new CompoundContainer(neighbor, chest);
++        }
+         return block.combine(state, level, pos, ignoreBeingBlocked).apply(NULLABLE_DIRECT_CONTAINER);
+     }
+ 
+diff --git a/net/minecraft/world/level/block/ComparatorBlock.java b/net/minecraft/world/level/block/ComparatorBlock.java
+index b867f52d98f127269864775dbeb2481cbbd07a26..21c0b8669d2a00d39c7399fa02bbd86d6d232955 100644
+--- a/net/minecraft/world/level/block/ComparatorBlock.java
++++ b/net/minecraft/world/level/block/ComparatorBlock.java
+@@ -144,7 +144,7 @@ public class ComparatorBlock extends DiodeBlock implements EntityBlock {
+             int oldValue = level.getBlockEntity(pos) instanceof ComparatorBlockEntity comparatorBlockEntity
+                 ? comparatorBlockEntity.getOutputSignal()
+                 : Redstone.SIGNAL_MIN;
+-            if (outputValue != oldValue || state.getValue(POWERED) != this.shouldTurnOn(level, pos, state)) {
++            if (outputValue != oldValue || state.getValue(POWERED) != (outputValue > Redstone.SIGNAL_MIN)) { // Canvas - shouldTurnOn is true exactly if there is an output
+                 TickPriority priority = this.shouldPrioritize(level, pos, state) ? TickPriority.HIGH : TickPriority.NORMAL;
+                 level.scheduleTick(pos, this, 2, priority);
+             }
+@@ -161,7 +161,7 @@ public class ComparatorBlock extends DiodeBlock implements EntityBlock {
+         }
+ 
+         if (oldValue != outputValue || state.getValue(MODE) == ComparatorMode.COMPARE) {
+-            boolean sourceOn = this.shouldTurnOn(level, pos, state);
++            boolean sourceOn = outputValue > Redstone.SIGNAL_MIN; // Canvas - shouldTurnOn is true exactly if there is an output
+             boolean isOn = state.getValue(POWERED);
+             if (isOn && !sourceOn) {
+                 // Paper start - Call BlockRedstoneEvent
+diff --git a/net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.java b/net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.java
+index 600cc61d826fc77352cf172e011300cdd7b9f98a..171822c6bd1c45e891571c9d3dee160e42e0ea9d 100644
+--- a/net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.java
+@@ -109,7 +109,7 @@ public abstract class AbstractFurnaceBlockEntity extends BaseContainerBlockEntit
+             return 4;
+         }
+     };
+-    public final Reference2IntOpenHashMap<ResourceKey<Recipe<?>>> recipesUsed = new Reference2IntOpenHashMap<>();
++    public final Reference2IntOpenHashMap<ResourceKey<Recipe<?>>> recipesUsed = new Reference2IntOpenHashMap<>(1); // Canvas - reduce block entity memory
+     public final RecipeManager.CachedCheck<SingleRecipeInput, ? extends AbstractCookingRecipe> quickCheck;
+     public double cookSpeedMultiplier = 1.0; // Paper - cook speed multiplier API
+     // Canvas start - block entity sleeping
+@@ -137,6 +137,32 @@ public abstract class AbstractFurnaceBlockEntity extends BaseContainerBlockEntit
+         this.sleepingTicker = sleepingTicker;
+     }
+ 
++    // Canvas end - block entity sleeping
++    // Canvas start - reuse the assembled result
++    // a lit furnace asks for the result every tick; it is only read, FurnaceSmeltEvent and the result slot get copies
++    private @Nullable RecipeHolder<? extends AbstractCookingRecipe> canvas$resultRecipe;
++    private @Nullable ItemStack canvas$result;
++
++    private ItemStack canvas$getResult(final RecipeHolder<? extends AbstractCookingRecipe> recipe, final SingleRecipeInput input) {
++        final AbstractCookingRecipe cookingRecipe = recipe.value();
++        final Class<?> type = cookingRecipe.getClass();
++        if (
++            type != net.minecraft.world.item.crafting.SmeltingRecipe.class
++                && type != net.minecraft.world.item.crafting.BlastingRecipe.class
++                && type != net.minecraft.world.item.crafting.SmokingRecipe.class
++        ) {
++            return cookingRecipe.assemble(input); // the result of an unknown recipe may depend on the input
++        }
++        ItemStack result = this.canvas$result;
++        if (result == null || this.canvas$resultRecipe != recipe) {
++            this.canvas$result = result = cookingRecipe.assemble(input);
++            this.canvas$resultRecipe = recipe;
++        }
++        return result;
++    }
++    // Canvas end - reuse the assembled result
++    // Canvas start - block entity sleeping
++
+     private void checkSleep(final BlockState state) {
+         if (!this.isLit() && this.cookingTimer == 0 && (state.is(net.minecraft.world.level.block.Blocks.FURNACE) || state.is(net.minecraft.world.level.block.Blocks.BLAST_FURNACE) || state.is(net.minecraft.world.level.block.Blocks.SMOKER)) && this.level != null) {
+             this.lithium$startSleeping();
+@@ -253,7 +279,7 @@ public abstract class AbstractFurnaceBlockEntity extends BaseContainerBlockEntit
+                 RecipeHolder<? extends AbstractCookingRecipe> recipe = entity.quickCheck.getRecipeFor(input, level).orElse(null);
+                 if (recipe != null) {
+                     int maxStackSize = entity.getMaxStackSize();
+-                    ItemStack burnResult = recipe.value().assemble(input);
++                    ItemStack burnResult = entity.canvas$getResult(recipe, input); // Canvas - reuse the assembled result
+                     if (!burnResult.isEmpty() && canBurn(entity.items, maxStackSize, burnResult)) {
+                         if (!isLit) {
+                             int newLitTime = entity.getBurnDuration(level, fuel);
+diff --git a/net/minecraft/world/level/block/entity/BaseContainerBlockEntity.java b/net/minecraft/world/level/block/entity/BaseContainerBlockEntity.java
+index c2f8479eef826efca3ed2993973b2cfc2c51ed00..ac9de7ab4a3e6f8df95ecdab891229135e2b989a 100644
+--- a/net/minecraft/world/level/block/entity/BaseContainerBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/BaseContainerBlockEntity.java
+@@ -98,11 +98,14 @@ public abstract class BaseContainerBlockEntity extends BlockEntity implements Co
+ 
+     @Override
+     public boolean isEmpty() {
+-        for (ItemStack itemStack : this.getItems()) {
+-            if (!itemStack.isEmpty()) {
++        // Canvas start - optimize hoppers - iterate by index
++        final NonNullList<ItemStack> items = this.getItems();
++        for (int i = 0, size = items.size(); i < size; ++i) {
++            if (!items.get(i).isEmpty()) {
+                 return false;
+             }
+         }
++        // Canvas end - optimize hoppers - iterate by index
+ 
+         return true;
+     }
+diff --git a/net/minecraft/world/level/block/entity/HopperBlockEntity.java b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+index e925de839e9095e23035289447aa9a62ea6175c2..687f68e3c72cb51547856a4c36a9a40f71d5baac 100644
+--- a/net/minecraft/world/level/block/entity/HopperBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+@@ -550,6 +550,13 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+             Direction direction = Direction.DOWN;
+             worldData.skipPullModeEventFire = worldData.skipHopperEvents; // Paper - Perf: Optimize Hoppers // Folia - region threading
+             final long disallowedSlots = callPrepareTransferEvent(level, container, hopper, false); // Paper - Add PrepareHopperTransferEvent
++            // Canvas start - optimize hoppers - do not go through all slots of an empty container
++            // (a crafter does not unpack its loot table in isEmpty)
++            if ((container instanceof RandomizableContainerBlockEntity && !(container instanceof CrafterBlockEntity) || container instanceof net.minecraft.world.CompoundContainer)
++                && container.isEmpty()) {
++                return false;
++            }
++            // Canvas end - optimize hoppers
+ 
+             for (int slot : getSlots(container, direction)) {
+                 if (isSlotDisallowed(disallowedSlots, slot)) continue; // Paper - Add PrepareHopperTransferEvent
+@@ -645,7 +652,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+         ItemStack current = container.getItem(slot);
+         if (canPlaceItemInContainer(container, itemStack, slot, direction)) {
+             boolean success = false;
+-            boolean wasEmpty = container.isEmpty();
++            boolean wasEmpty = container instanceof HopperBlockEntity && container.isEmpty(); // Canvas - optimize hoppers - only used for hoppers
+             if (current.isEmpty()) {
+                 // Spigot start - SPIGOT-6693, SimpleContainer#setItem
+                 ItemStack leftover = ItemStack.EMPTY; // Paper - Make hoppers respect inventory max stack size
+diff --git a/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java b/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
+index 16a0a789b930ec4fb92a03bc8f25e98053f0773a..05c5bb903e97782d6a035b9b55032be0f89dc0c1 100644
+--- a/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
++++ b/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
+@@ -132,6 +132,7 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+         private @Nullable Orientation orientation;
+         private final @Nullable Direction skipDirection;
+         private int idx = 0;
++        private boolean canvas$ownsAllNeighbors; // Canvas - optimize neighbor updates
+ 
+         public MultiNeighborUpdate(
+             final BlockPos sourcePos, final Block sourceBlock, final @Nullable Orientation orientation, final @Nullable Direction skipDirection
+@@ -149,7 +150,14 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+         public boolean runNext(final Level level) {
+             Direction direction = NeighborUpdater.UPDATE_ORDER[this.idx++];
+             BlockPos neighborPos = this.sourcePos.relative(direction);
+-            BlockState state = !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, neighborPos, 25) ? null : level.getBlockStateIfLoaded(neighborPos); // Folia - block updates in unloaded chunks
++            // Canvas start - optimize neighbor updates
++            // radius 26 around the source contains radius 25 around every neighbor, and a ticking region does not lose
++            // sections before its tick ends, so a successful check holds for the remaining neighbors as well
++            if (!this.canvas$ownsAllNeighbors) {
++                this.canvas$ownsAllNeighbors = ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, this.sourcePos, 26);
++            }
++            BlockState state = !this.canvas$ownsAllNeighbors && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, neighborPos, 25) ? null : level.getBlockStateIfLoaded(neighborPos); // Folia - block updates in unloaded chunks
++            // Canvas end - optimize neighbor updates
+             if (state != null) { // Folia - block updates in unloaded chunks
+             Orientation orientation = null;
+             if (level.enabledFeatures().contains(FeatureFlags.REDSTONE_EXPERIMENTS)) {
+diff --git a/net/minecraft/world/level/redstone/NeighborUpdater.java b/net/minecraft/world/level/redstone/NeighborUpdater.java
+index 041ed95948ff6bb4cf3610ce4522a6ba105b6812..c547a1bcbaac51941a37251d2e1251d768fd8408 100644
+--- a/net/minecraft/world/level/redstone/NeighborUpdater.java
++++ b/net/minecraft/world/level/redstone/NeighborUpdater.java
+@@ -74,12 +74,14 @@ public interface NeighborUpdater {
+         // Paper end - Add source block to BlockPhysicsEvent
+         try {
+             // CraftBukkit start
++            if (org.bukkit.event.block.BlockPhysicsEvent.getHandlerList().getRegisteredListeners().length != 0) { // Canvas - skip event creation if there are no listeners
+             org.bukkit.event.block.BlockPhysicsEvent event = new org.bukkit.event.block.BlockPhysicsEvent(org.bukkit.craftbukkit.block.CraftBlock.at(level, pos), state.asBlockData(), org.bukkit.craftbukkit.block.CraftBlock.at(level, sourcePos)); // Paper - Add source block to BlockPhysicsEvent
+             level.getCraftServer().getPluginManager().callEvent(event);
+ 
+             if (event.isCancelled()) {
+                 return;
+             }
++            } // Canvas - skip event creation if there are no listeners
+             // CraftBukkit end
+             state.handleNeighborChanged(level, pos, changedBlock, orientation, movedByPiston);
+             // Spigot start
+diff --git a/net/minecraft/world/level/redstone/RedstoneWireEvaluator.java b/net/minecraft/world/level/redstone/RedstoneWireEvaluator.java
+index 01a3662cb6539b842e5d62ba150cc0f5990caa04..0da3732ea8ca67b10c6f921641a4887982760aab 100644
+--- a/net/minecraft/world/level/redstone/RedstoneWireEvaluator.java
++++ b/net/minecraft/world/level/redstone/RedstoneWireEvaluator.java
+@@ -26,8 +26,42 @@ public abstract class RedstoneWireEvaluator {
+         return state.is(this.wireBlock) ? state.getValue(RedstoneWireBlock.POWER) : 0;
+     }
+ 
++    // Canvas start - optimize signal lookups
++    private int canvas$getWireSignal(final int x, final int y, final int z, final BlockState state) {
++        // the experimental evaluator tracks power by position, it has to be asked in any case
++        return !state.is(this.wireBlock) && this instanceof DefaultRedstoneWireEvaluator ? 0 : this.getWireSignal(new BlockPos(x, y, z), state);
++    }
++
++    // Canvas end - optimize signal lookups
+     protected int getIncomingWireSignal(final Level level, final BlockPos pos) {
+         int wireSignal = 0;
++        // Canvas start - optimize signal lookups
++        final net.minecraft.world.level.chunk.LevelChunk chunk = level.canvas$getSignalChunk(pos);
++        if (chunk != null) {
++            final int x = pos.getX();
++            final int y = pos.getY();
++            final int z = pos.getZ();
++            final boolean aboveConducts = level.canvas$isRedstoneConductor(level.canvas$getSignalState(chunk, x, y + 1, z), x, y + 1, z);
++            for (final Direction direction : Direction.Plane.HORIZONTAL) {
++                final int neighborX = x + direction.getStepX();
++                final int neighborZ = z + direction.getStepZ();
++                final BlockState neighborState = level.canvas$getSignalState(chunk, neighborX, y, neighborZ);
++                wireSignal = Math.max(wireSignal, this.canvas$getWireSignal(neighborX, y, neighborZ, neighborState));
++                final int diagonalY;
++                if (!level.canvas$isRedstoneConductor(neighborState, neighborX, y, neighborZ)) {
++                    diagonalY = y - 1;
++                } else if (!aboveConducts) {
++                    diagonalY = y + 1;
++                } else {
++                    continue;
++                }
++                wireSignal = Math.max(
++                    wireSignal, this.canvas$getWireSignal(neighborX, diagonalY, neighborZ, level.canvas$getSignalState(chunk, neighborX, diagonalY, neighborZ))
++                );
++            }
++            return Math.max(0, wireSignal - 1);
++        }
++        // Canvas end - optimize signal lookups
+ 
+         for (Direction direction : Direction.Plane.HORIZONTAL) {
+             BlockPos neighborPos = pos.relative(direction);
+diff --git a/net/minecraft/world/ticks/LevelChunkTicks.java b/net/minecraft/world/ticks/LevelChunkTicks.java
+index 476f7e4a4d850de1ef965d00d6e6fec258af048c..a285fc3e4f6404531a101ebad4d9d7ce3964a1ff 100644
+--- a/net/minecraft/world/ticks/LevelChunkTicks.java
++++ b/net/minecraft/world/ticks/LevelChunkTicks.java
+@@ -16,9 +16,15 @@ import org.jspecify.annotations.Nullable;
+ 
+ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableTickContainer<T>, ca.spottedleaf.moonrise.patches.chunk_system.ticks.ChunkSystemLevelChunkTicks { // Paper - rewrite chunk system
+     private static final Comparator<ScheduledTick<?>> SUB_TICK_ORDERING = Comparator.comparingLong(ScheduledTick::subTickOrder);
+-    private final Queue<ScheduledTick<T>> tickQueue = new PriorityQueue<>(1, ScheduledTick.DRAIN_ORDER); // Canvas - reduce chunk memory
++    // Canvas start - create tick collections on demand
++    // most chunks never have a scheduled tick; the shared instances are always empty and must never be written to
++    private static final Queue<?> EMPTY_QUEUE = new PriorityQueue<>(1);
++    private static final Set<ScheduledTick<?>> EMPTY_SET = new ObjectOpenCustomHashSet<>(0, ScheduledTick.UNIQUE_TICK_HASH);
++    @SuppressWarnings("unchecked")
++    private Queue<ScheduledTick<T>> tickQueue = (Queue<ScheduledTick<T>>)EMPTY_QUEUE;
++    // Canvas end - create tick collections on demand
+     private @Nullable List<SavedTick<T>> pendingTicks;
+-    private final Set<ScheduledTick<?>> ticksPerPosition = new ObjectOpenCustomHashSet<>(0, ScheduledTick.UNIQUE_TICK_HASH); // Canvas - reduce chunk memory
++    private Set<ScheduledTick<?>> ticksPerPosition = EMPTY_SET; // Canvas - create tick collections on demand
+     private @Nullable BiConsumer<LevelChunkTicks<T>, ScheduledTick<T>> onTickAdded;
+ 
+     // Paper start - rewrite chunk system
+@@ -67,7 +73,7 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+         this.pendingTicks = pendingTicks;
+ 
+         for (SavedTick<T> pendingTick : pendingTicks) {
+-            this.ticksPerPosition.add(ScheduledTick.probe(pendingTick.type(), pendingTick.pos()));
++            this.canvas$writablePositions().add(ScheduledTick.probe(pendingTick.type(), pendingTick.pos()));
+         }
+     }
+ 
+@@ -90,12 +96,26 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+ 
+     @Override
+     public void schedule(final ScheduledTick<T> tick) {
+-        if (this.ticksPerPosition.add(tick)) {
++        if (this.canvas$writablePositions().add(tick)) { // Canvas - create tick collections on demand
+             this.scheduleUnchecked(tick); this.dirty = true; // Paper - rewrite chunk system
+         }
+     }
+ 
++    // Canvas start - create tick collections on demand
++    private Set<ScheduledTick<?>> canvas$writablePositions() {
++        if (this.ticksPerPosition == EMPTY_SET) {
++            this.ticksPerPosition = new ObjectOpenCustomHashSet<>(ScheduledTick.UNIQUE_TICK_HASH);
++        }
++        return this.ticksPerPosition;
++    }
++
++    // Canvas end - create tick collections on demand
+     private void scheduleUnchecked(final ScheduledTick<T> tick) {
++        // Canvas start - create tick collections on demand
++        if (this.tickQueue == EMPTY_QUEUE) {
++            this.tickQueue = new PriorityQueue<>(ScheduledTick.DRAIN_ORDER);
++        }
++        // Canvas end - create tick collections on demand
+         this.tickQueue.add(tick);
+         if (this.onTickAdded != null) {
+             this.onTickAdded.accept(this, tick);
+diff --git a/net/minecraft/world/ticks/LevelTicks.java b/net/minecraft/world/ticks/LevelTicks.java
+index d68c69748fb66068551337f98a7020dbc458153f..261b22983635ac0a9515709de44cd3a0dfa7f602 100644
+--- a/net/minecraft/world/ticks/LevelTicks.java
++++ b/net/minecraft/world/ticks/LevelTicks.java
+@@ -108,7 +108,25 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+         this.isBlock = isBlock;
+     // Folia end - region threading
+         this.tickCheck = tickCheck;
++        this.canvas$tickAddedListener = canvas$createTickAddedListener(world, isBlock); // Canvas - share the listener
+     }
++    // Canvas start - share the listener
++    // Containers keep the listener when they move to another region, so it must not reference this LevelTicks. One
++    // instance is enough for all of them, instead of one per chunk.
++    private final BiConsumer<LevelChunkTicks<T>, ScheduledTick<T>> canvas$tickAddedListener;
++
++    private static <T> BiConsumer<LevelChunkTicks<T>, ScheduledTick<T>> canvas$createTickAddedListener(
++        final net.minecraft.server.level.ServerLevel world, final boolean isBlock
++    ) {
++        return (LevelChunkTicks<T> levelChunkTicks, ScheduledTick<T> tick) -> {
++            if (tick.equals(levelChunkTicks.peek())) {
++                final io.papermc.paper.threadedregions.RegionizedWorldData worldData = world.getCurrentWorldData();
++                //noinspection unchecked
++                ((LevelTicks<T>)(isBlock ? worldData.getBlockLevelTicks() : worldData.getFluidLevelTicks())).updateContainerScheduling(tick);
++            }
++        };
++    }
++    // Canvas end - share the listener
+ 
+     public void addContainer(final ChunkPos pos, final LevelChunkTicks<T> container) {
+         long posKey = pos.pack();
+@@ -118,18 +136,7 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+             this.nextTickForContainer.put(posKey, nextTick.triggerTick());
+         }
+ 
+-        // Folia start - region threading
+-        final boolean isBlock = this.isBlock;
+-        final net.minecraft.server.level.ServerLevel world = this.world;
+-        // make sure the lambda contains no reference to this LevelTicks
+-        container.setOnTickAdded((LevelChunkTicks<T> levelChunkTicks, ScheduledTick<T> tick) -> {
+-            if (tick.equals(levelChunkTicks.peek())) {
+-                final io.papermc.paper.threadedregions.RegionizedWorldData worldData = world.getCurrentWorldData();
+-                //noinspection unchecked
+-                ((LevelTicks<T>)(isBlock ? worldData.getBlockLevelTicks() : worldData.getFluidLevelTicks())).updateContainerScheduling(tick);
+-            }
+-        });
+-        // Folia end - region threading
++        container.setOnTickAdded(this.canvas$tickAddedListener); // Folia - region threading // Canvas - share the listener
+     }
+ 
+     public void removeContainer(final ChunkPos pos) {

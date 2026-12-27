@@ -1,0 +1,416 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:01 +0100
+Subject: [PATCH] Fix bugs reported for Canvas
+
+- Do not stop the server for a passenger which is in another place
+- Match shapeless recipes with overlapping ingredients
+- Let groups of mobs walk out of the chunk they start in
+- Fix lost experience with fast orbs and swords that keep blocking
+- Keep paused and sprinting regions as they are when they split or merge
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/io/canvasmc/canvas/threadedregions/ScheduledHandleTickState.java b/io/canvasmc/canvas/threadedregions/ScheduledHandleTickState.java
+index 999f985053020769c71c558c256fd9198487fbe9..57f8969d37757a5dde1068fc37becca5f9b62326 100644
+--- a/io/canvasmc/canvas/threadedregions/ScheduledHandleTickState.java
++++ b/io/canvasmc/canvas/threadedregions/ScheduledHandleTickState.java
+@@ -92,6 +92,27 @@ public final class ScheduledHandleTickState {
+         lastTickTimeEndNanos = nanos;
+     }
+ 
++    // the handle of a region is replaced when it is split, merged or activated again
++    public void inheritFrom(final ScheduledHandleTickState from) {
++        this.runsGameElements = from.runsGameElements;
++        this.tickCountToSprintTo = from.tickCountToSprintTo;
++        this.startSprintNanos = from.startSprintNanos;
++        this.actionQueue.addAll(from.actionQueue);
++    }
++
++    // paused if one of the parts was paused, and sprinting as long as one of them would have
++    public void mergeFrom(final ScheduledHandleTickState from) {
++        this.runsGameElements &= from.runsGameElements;
++        if (from.tickCountToSprintTo != UNSET) {
++            final long sprintTo = this.scheduleHandle.getCurrentTick() + (from.tickCountToSprintTo - from.scheduleHandle.getCurrentTick());
++            if (this.tickCountToSprintTo == UNSET || sprintTo > this.tickCountToSprintTo) {
++                this.tickCountToSprintTo = sprintTo;
++                this.startSprintNanos = from.startSprintNanos;
++            }
++        }
++        this.actionQueue.addAll(from.actionQueue);
++    }
++
+     public void sendStateToPlayer(final ServerPlayer player) {
+         player.connection.send(new ClientboundTickingStatePacket(TickRegionScheduler.getTickRate(), !runsGameElements));
+     }
+diff --git a/io/papermc/paper/threadedregions/TickRegionScheduler.java b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+index 31075b74283d1b53d421f1b7df1c429d24c5605d..09e2fd05994d0b5b5b575fabf54f562f28c6e32c 100644
+--- a/io/papermc/paper/threadedregions/TickRegionScheduler.java
++++ b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+@@ -59,23 +59,23 @@ public final class TickRegionScheduler {
+     }
+ 
+     // Canvas start - region threading
+-    private static final float DEFAULT_TICK_RATE = GlobalConfiguration.getInstance().regionScheduler.defaultTickRate;
+-    private static final long DEFAULT_TICK_TIME_NANOS = (long) (1_000_000_000 / DEFAULT_TICK_RATE);
+-
+     public static final float MIN_TR = 0.01F;
+     public static final float MAX_TR = 10_000.0F;
+ 
++    private static final float DEFAULT_TICK_RATE = Math.clamp(GlobalConfiguration.getInstance().regionScheduler.defaultTickRate, MIN_TR, MAX_TR);
++    private static final long DEFAULT_TICK_TIME_NANOS = tickTimeNanosFromRate(DEFAULT_TICK_RATE);
++
+     private static volatile float CURRENT_TICK_RATE = DEFAULT_TICK_RATE;
+     private static volatile long CURRENT_TIME_BETWEEN_TICKS = DEFAULT_TICK_TIME_NANOS;
+ 
+     // note: used for setting new tick time nanos, not really for anything else, utility method
+     //       this is fine for decimal rates, as we round it so if anything, we are like 1 nanosecond off... which isn't bad
+     private static long tickTimeNanosFromRate(float rate) {
+-        return Math.round(1_000_000_000 / rate);
++        return Math.round(1_000_000_000.0 / (double)rate); // a long, a tick can take longer than an int of nanoseconds
+     }
+ 
+     public static void setTickRate(final float newRate) {
+-        if (newRate > MAX_TR || newRate < MIN_TR) {
++        if (!(newRate <= MAX_TR && newRate >= MIN_TR)) { // not a number is not valid either
+             throw new IllegalStateException("Tick rate must be between bounds (" + MIN_TR + "," + MAX_TR + ") non-inclusive, but found " + newRate);
+         }
+         CURRENT_TICK_RATE = newRate;
+diff --git a/io/papermc/paper/threadedregions/TickRegions.java b/io/papermc/paper/threadedregions/TickRegions.java
+index f4199fde40281ad600ad9dd84ad9ae6bb36e40d7..e035cf57ddf666c6d72c669e34e1ab8ba7c72e57 100644
+--- a/io/papermc/paper/threadedregions/TickRegions.java
++++ b/io/papermc/paper/threadedregions/TickRegions.java
+@@ -557,6 +557,7 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+             for (final ThreadedRegionizer.ThreadedRegion<TickRegionData, TickRegionSectionData> region : regions) {
+                 final TickRegionData data = region.getData();
+                 data.tickHandle.copyDeadlineAndTickCount(this.tickHandle);
++                data.tickHandle.getTickManager().inheritFrom(this.tickHandle.getTickManager()); // Canvas - keep the tick state
+                 // just be lazy about this one, it's not very important
+                 if (this.hasPackets.getOpaque()) {
+                     data.hasPackets.setOpaque(true);
+@@ -630,6 +631,7 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+             // there's not really a great solution to the tick problem, no matter what it'll be messed up
+             // we will pick the greatest time delay so that tps will not exceed TICK_RATE
+             data.tickHandle.updateSchedulingToMax(this.tickHandle);
++            data.tickHandle.getTickManager().mergeFrom(this.tickHandle.getTickManager()); // Canvas - keep the tick state
+             // just be lazy about this one, it's not very important
+             if (this.hasPackets.getOpaque()) {
+                 data.hasPackets.setOpaque(true);
+@@ -674,6 +676,7 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+             ret.lastTickStart = this.lastTickStart;
+             ret.tickSchedule.setLastPeriod(this.tickSchedule.getLastPeriod());
+             TickRegions.getScheduler().getSchedulerCallbacks().tryTransferPinningState(this, ret); // Canvas - region profiler
++            ret.getTickManager().inheritFrom(this.getTickManager()); // Canvas - keep the tick state
+ 
+             return ret;
+         }
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 00c234ffac668ba1c7cd319ad254bc321b968cd0..a88f74f127bcdeebbbeedeff8ab1a76a6c34183b 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1692,7 +1692,11 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             }
+             if (vehicles != null) {
+                 for (final net.minecraft.world.entity.Entity entity : vehicles) {
+-                    entity.fixPassengerDesync();
++                    try {
++                        entity.fixPassengerDesync();
++                    } catch (final Exception exception) { // one vehicle must not stop the server
++                        LOGGER.error("Failed to bring the passengers of {} back", entity, exception);
++                    }
+                 }
+             }
+             // Canvas end - do not copy all entities to find vehicles
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 261771a59288c27eea2aa282c422ffdfbb831965..bdee0894f8d70e3f859edfbb8d547fee3a47bbcc 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -5776,10 +5776,39 @@ public abstract class Entity
+         return true;
+     }
+ 
++    // Canvas start - do not stop the server for a passenger which is somewhere else
++    /**
++     * A passenger can be left behind on its vehicle, for example if a plugin does not allow it to dismount when it is removed or
++     * moved to another world. This region does not own it any more, so all it can do is to forget about it.
++     */
++    private void canvas$dropLostPassengers() {
++        for (final Entity passenger : this.passengers) {
++            if (!passenger.isRemoved() && passenger.level() == this.level() && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(passenger)) {
++                passenger.canvas$dropLostPassengers();
++                continue;
++            }
++            LOGGER.warn("Vehicle {} lost its passenger {} ({}), it is in another place now", this, passenger.getUUID(), passenger.getType().toShortString());
++            this.passengers = this.passengers.stream().filter(p -> p != passenger).collect(ImmutableList.toImmutableList());
++            // the other half belongs to the region of the passenger
++            passenger.getBukkitEntity().taskScheduler.schedule((final Entity entity) -> {
++                if (entity.vehicle == this) {
++                    entity.vehicle = null;
++                }
++            }, null, 1L);
++        }
++    }
++    // Canvas end - do not stop the server for a passenger which is somewhere else
++
+     public void fixPassengerDesync() {
+         if (this.isPassenger() || !this.isVehicle()) {
+             return;
+         }
++        // Canvas start - do not stop the server for a passenger which is somewhere else
++        this.canvas$dropLostPassengers();
++        if (!this.isVehicle()) {
++            return;
++        }
++        // Canvas end - do not stop the server for a passenger which is somewhere else
+ 
+         final List<Entity> indirectPassengers = (List<Entity>)this.getIndirectPassengers();
+         final List<ChunkPos> positions = new java.util.ArrayList<>(indirectPassengers.size() + 1);
+diff --git a/net/minecraft/world/entity/ExperienceOrb.java b/net/minecraft/world/entity/ExperienceOrb.java
+index 0586d07adf09bd9cb7b037c39365dbde0b5ed284..7fb9b1a56e3e38c6306e48d7d64158e0000ce567 100644
+--- a/net/minecraft/world/entity/ExperienceOrb.java
++++ b/net/minecraft/world/entity/ExperienceOrb.java
+@@ -172,7 +172,7 @@ public class ExperienceOrb extends Entity {
+                 );
+             }
+ 
+-            if (this.tickCount % 20 == 1) {
++            if (this.level().canvasConfig().entities.fastOrbs ? this.tickCount % 2 == 0 : this.tickCount % 20 == 1) { // Canvas - fast orbs
+                 this.scanForMerges();
+             }
+ 
+@@ -256,7 +256,7 @@ public class ExperienceOrb extends Entity {
+     }
+ 
+     private void scanForMerges() {
+-        if (this.level() instanceof ServerLevel && (!this.level().canvasConfig().entities.fastOrbs || this.tickCount % 2 == 0)) { // Canvas - fast orbs
++        if (this.level() instanceof ServerLevel) {
+             for (ExperienceOrb orb : this.level().getEntities(EntityTypeTest.forClass(ExperienceOrb.class), this.getBoundingBox().inflate(level().canvasConfig().entities.fastOrbs ? 0.9 : 0.5), this::canMerge)) { // Canvas - fast orbs
+                 this.merge(orb);
+             }
+@@ -276,7 +276,6 @@ public class ExperienceOrb extends Entity {
+         // Canvas start - fast orbs
+         if (level.canvasConfig().entities.fastOrbs) {
+             if (amount <= 0) return; // skip if count is 0
+-            int experienceValue = getExperienceValue(amount);
+             AABB aabb = AABB.ofSize(pos, 1.0, 1.0, 1.0);
+             List<ExperienceOrb> entities = level.getEntities(
+                 EntityTypeTest.forClass(ExperienceOrb.class), aabb, orb -> canMerge(orb, -1, -1) // we are running fast orbs so it just checks if it's alive, the 2 int vals don't matter
+@@ -284,9 +283,9 @@ public class ExperienceOrb extends Entity {
+             if (!entities.isEmpty()) {
+                 ExperienceOrb orb = entities.getFirst();
+                 orb.age = 0;
+-                orb.setValue(orb.getValue() + experienceValue);
++                orb.canvas$absorb(amount);
+             } else {
+-                level.addFreshEntity(new ExperienceOrb(level, pos, roughDirection, experienceValue, reason, triggerId, sourceId));
++                level.addFreshEntity(new ExperienceOrb(level, pos, roughDirection, amount, reason, triggerId, sourceId));
+             }
+             return;
+         }
+@@ -333,7 +332,7 @@ public class ExperienceOrb extends Entity {
+         // Paper end - call orb merge event
+         // Canvas start - fast orbs
+         if (level().canvasConfig().entities.fastOrbs) {
+-            this.setValue(this.getValue() + orb.getValue());
++            this.canvas$absorb((long)orb.getValue() * (long)orb.count);
+             this.age = Math.min(this.age, orb.age);
+             orb.discard(org.bukkit.event.entity.EntityRemoveEvent.Cause.MERGE); // CraftBukkit - add Bukkit remove cause
+             return;
+@@ -343,6 +342,14 @@ public class ExperienceOrb extends Entity {
+         this.age = Math.min(this.age, orb.age);
+         orb.discard(org.bukkit.event.entity.EntityRemoveEvent.Cause.MERGE); // CraftBukkit - add Bukkit remove cause
+     }
++    // Canvas start - fast orbs
++
++    // one orb with the experience of all, the value is given to a player once for each count
++    private void canvas$absorb(final long experience) {
++        this.setValue((int)Math.min((long)this.getValue() * (long)this.count + experience, Integer.MAX_VALUE));
++        this.count = 1;
++    }
++    // Canvas end - fast orbs
+ 
+     private void setUnderwaterMovement() {
+         Vec3 movement = this.getDeltaMovement();
+@@ -418,7 +425,7 @@ public class ExperienceOrb extends Entity {
+             int repair = Math.min(toRepairFromXpAmount, itemStack.getDamageValue());
+             // CraftBukkit start
+             // Paper start - mending event
+-            final int consumedExperience = repair > 0 ? repair * amount / toRepairFromXpAmount : 0;
++            final int consumedExperience = repair > 0 ? (int)((long)repair * amount / toRepairFromXpAmount) : 0; // Canvas - a merged orb can overflow an int
+             org.bukkit.event.player.PlayerItemMendEvent event = org.bukkit.craftbukkit.event.CraftEventFactory.callPlayerItemMendEvent(player, this, itemStack, selected.get().inSlot(), repair, consumedExperience);
+             // Paper end - mending event
+             repair = event.getRepairAmount();
+@@ -428,7 +435,7 @@ public class ExperienceOrb extends Entity {
+             // CraftBukkit end
+             itemStack.setDamageValue(itemStack.getDamageValue() - repair);
+             if (repair > 0) {
+-                int remaining = amount - repair * amount / toRepairFromXpAmount; // Paper - diff on change - expand PlayerMendEvents
++                int remaining = amount - (int)((long)repair * amount / toRepairFromXpAmount); // Paper - diff on change - expand PlayerMendEvents // Canvas - a merged orb can overflow an int
+                 if (remaining > 0) {
+                     return this.repairPlayerItems(player, remaining);
+                 }
+diff --git a/net/minecraft/world/item/crafting/ShapelessRecipe.java b/net/minecraft/world/item/crafting/ShapelessRecipe.java
+index 3d3bad73d6be81c46c494170794f1a6ded3c82d0..aa1f99f79e2ab438af95ed0eadb98e6598ebdd62 100644
+--- a/net/minecraft/world/item/crafting/ShapelessRecipe.java
++++ b/net/minecraft/world/item/crafting/ShapelessRecipe.java
+@@ -82,8 +82,17 @@ public class ShapelessRecipe extends NormalCraftingRecipe {
+ 
+     @Override
+     public boolean matches(final CraftingInput input, final Level level) {
++        // Canvas start - only take the shortcut when its answer is certain
++        if (input.ingredientCount() != this.ingredients.size()) {
++            return false;
++        }
+         // Pufferfish start
+-        if (!this.isBukkit) {
++        shortcut: if (!this.isBukkit) {
++            for (final Ingredient ingredient : this.ingredients) {
++                if (ingredient.isExact() || ingredient.stackPredicate != null) {
++                    break shortcut; // these decide by more than the type of the item
++                }
++            }
+             java.util.List<Ingredient> ingredients = com.google.common.collect.Lists.newArrayList(this.ingredients.toArray(new Ingredient[0]));
+ 
+             inventory: for (int index = 0; index < input.size(); index++) {
+@@ -96,17 +105,21 @@ public class ShapelessRecipe extends NormalCraftingRecipe {
+                             continue inventory;
+                         }
+                     }
++                    for (final Ingredient ingredient : this.ingredients) {
++                        if (ingredient.test(item)) {
++                            break shortcut; // an item before this one could have used another ingredient
++                        }
++                    }
+                     return false;
+                 }
+             }
+ 
+             return ingredients.isEmpty();
+         }
++        // Canvas end - only take the shortcut when its answer is certain
+         // Pufferfish end
+         // Paper start - Improve exact choice recipe ingredients & unwrap ternary
+-        if (input.ingredientCount() != this.ingredients.size()) {
+-            return false;
+-        }
++        // Canvas - only take the shortcut when its answer is certain - moved up
+         if (input.size() == 1 && this.ingredients.size() == 1) {
+             return this.ingredients.getFirst().test(input.getItem(0));
+         }
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index bec7936f17386fa56c27c262ef0ba70fc1edfe23..2a1c59698bfc5e2372068651c799a525c7972131 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -329,8 +329,11 @@ public final class NaturalSpawner {
+     }
+     // Canvas start - optimize natural spawning
+ 
+-    private static int clamp(final int val, final int min, final int max) {
+-        return Math.max(min, Math.min(val, max));
++    // a neighbour of the chunk a group started in. it may belong to another region or not be ready to tick entities
++    private static @Nullable LevelChunk getOtherSpawnableChunk(final ServerLevel level, final int chunkX, final int chunkZ) {
++        return ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, chunkX, chunkZ) && level.canSpawnEntitiesInChunk(new ChunkPos(chunkX, chunkZ))
++            ? level.getChunkIfLoaded(chunkX, chunkZ)
++            : null;
+     }
+ 
+     public static void spawnCategoryForPosition(
+@@ -365,18 +368,12 @@ public final class NaturalSpawner {
+         final RandomSource fastRandom = regionizedWorldData.simpleUnsafeLocalRandom;
+         final net.minecraft.world.level.border.WorldBorder border = level.getWorldBorder();
+ 
+-        final int minX = chunk.getPos().getMinBlockX();
+-        final int minZ = chunk.getPos().getMinBlockZ();
+-        final int maxX = chunk.getPos().getMaxBlockX();
+-        final int maxZ = chunk.getPos().getMaxBlockZ();
+-
+         StructureManager structureManager = level.structureManager();
+         ChunkGenerator generator = level.getChunkSource().getGenerator();
+         int yStart = start.getY();
+         // the pos is literally in bounds of this chunk, don't fetch the chunk again
+         BlockState state = chunk.getBlockStateFinal(start.getX(), start.getY(), start.getZ());
+         if (!state.isRedstoneConductor(chunk, start)) { // Paper - don't load chunks for mob spawn
+-            // all positions below are within this chunk
+             final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.server.level.ServerPlayer> nearbyPlayers =
+                 nearby == null ? null : nearby.getPlayers(ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.SPAWN_RANGE);
+     // Canvas end - optimize natural spawning
+@@ -384,8 +381,8 @@ public final class NaturalSpawner {
+             int clusterSize = 0;
+ 
+             for (int groupCount = 0; groupCount < 3; groupCount++) {
+-                int centerX = start.getX(); // Canvas - rename
+-                int centerZ = start.getZ(); // Canvas - rename
++                int x = start.getX();
++                int z = start.getZ();
+                 int ss = 6;
+                 MobSpawnSettings.SpawnerData currentSpawnData = null;
+                 SpawnGroupData groupData = null;
+@@ -394,26 +391,26 @@ public final class NaturalSpawner {
+ 
+                 for (int ll = 0; ll < max; ll++) {
+                     // Canvas start - optimize natural spawning
+-                    // this cuts random calls in half, which is def a micro-opt, but
+-                    // reduces possible random calls from 48 -> 24, while almost preserving
+-                    // the vanilla spread logic. the vanilla logic uses triangular
+-                    // distribution, and this one uses uniform distribution, meaning
+-                    // mob clusters will spawn slightly more spread out, rather than clustered
+-                    // more towards the center. barely noticeable, but worth mentioning
+-                    long randomPair = fastRandom.nextLong();
+-                    int x = centerX + (int)((randomPair & 0xFFFF) * 11L >> 16) - 5;
+-                    int z = centerZ + (int)(((randomPair >>> 32) & 0xFFFF) * 11L >> 16) - 5;
+-
+-                    // clamp to the chunk bounds, so we can reduce chunk lookup calls since
+-                    // all blocks will be within this chunk
+-                    x = clamp(x, minX, maxX);
+-                    z = clamp(z, minZ, maxZ);
++                    // a group walks away from its start and may leave the chunk. it must not be kept inside, the blocks next to the
++                    // border would get about twice as many mobs as the others then
++                    final long random = fastRandom.nextLong(); // four times nextInt(6)
++                    x += (int)((random & 0xFFFF) * 6L >> 16) - (int)((random >>> 16 & 0xFFFF) * 6L >> 16);
++                    z += (int)((random >>> 32 & 0xFFFF) * 6L >> 16) - (int)((random >>> 48) * 6L >> 16);
++                    LevelChunk posChunk = chunk;
++                    ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.server.level.ServerPlayer> posNearbyPlayers = nearbyPlayers;
++                    if (x >> 4 != chunk.locX || z >> 4 != chunk.locZ) {
++                        posChunk = getOtherSpawnableChunk(level, x >> 4, z >> 4);
++                        if (posChunk == null) {
++                            continue; // see isRightDistanceToPlayerAndSpawnPoint
++                        }
++                        posNearbyPlayers = level.moonrise$getNearbyPlayers().getPlayers(posChunk.getPos(), ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.SPAWN_RANGE);
++                    }
+                     // Canvas end - optimize natural spawning
+                     pos.set(x, yStart, z);
+                     double xx = x + 0.5;
+                     double zz = z + 0.5;
+                     // Canvas start - cheaper nearest player check for spawning
+-                    double nearestPlayerDistanceSqr = io.canvasmc.canvas.world.entity.NearestPlayerLookup.distanceSqrForSpawning(level, nearbyPlayers, xx, yStart, zz, 576.0); // see isRightDistanceToPlayerAndSpawnPoint
++                    double nearestPlayerDistanceSqr = io.canvasmc.canvas.world.entity.NearestPlayerLookup.distanceSqrForSpawning(level, posNearbyPlayers, xx, yStart, zz, 576.0); // see isRightDistanceToPlayerAndSpawnPoint
+                     if (nearestPlayerDistanceSqr != -1.0) {
+                     // Canvas end - cheaper nearest player check for spawning
+                         if (border.isWithinBounds(pos) && isRightDistanceToPlayerAndSpawnPoint(level, chunk, pos, nearestPlayerDistanceSqr)) { // Paper - don't load chunks for mob spawn // Canvas - reduce chunk lookups
+@@ -421,7 +418,7 @@ public final class NaturalSpawner {
+                             if (currentSpawnData == null) {
+                                 justSelected = true; // Canvas - optimize natural spawning
+                                 Optional<MobSpawnSettings.SpawnerData> nextSpawnData = getRandomSpawnMobAt(
+-                                    chunk, structureManager, generator, mobCategory, fastRandom, pos // Canvas - pass chunk and fast random
++                                    posChunk, structureManager, generator, mobCategory, fastRandom, pos // Canvas - pass chunk and fast random
+                                 );
+                                 if (nextSpawnData.isEmpty()) {
+                                     break;
+@@ -432,7 +429,7 @@ public final class NaturalSpawner {
+                             }
+ 
+                             // Paper start - PreCreatureSpawnEvent
+-                            PreSpawnStatus doSpawning = isValidSpawnPostitionForType(level, mobCategory, structureManager, generator, currentSpawnData, pos, chunk, fastRandom, nearestPlayerDistanceSqr, justSelected); // Canvas - pass chunk and random
++                            PreSpawnStatus doSpawning = isValidSpawnPostitionForType(level, mobCategory, structureManager, generator, currentSpawnData, pos, posChunk, fastRandom, nearestPlayerDistanceSqr, justSelected); // Canvas - pass chunk and random
+                             // Paper start - per player mob count backoff
+                             if (doSpawning == PreSpawnStatus.ABORT || doSpawning == PreSpawnStatus.CANCELLED) {
+                                 level.getChunkSource().chunkMap.updateFailurePlayerMobTypeMap(pos.getX() >> 4, pos.getZ() >> 4, mobCategory);
+@@ -498,7 +495,7 @@ public final class NaturalSpawner {
+         }
+ 
+         // Canvas start - optimize natural spawning
+-        // 'pos' is a mutable block pos clamped to the passed ChunkAccess, so this check is stupid
++        // already checked, see getOtherSpawnableChunk
+         // ChunkPos chunkPos = ChunkPos.containing(pos);
+         // return Objects.equals(chunkPos, chunk.getPos()) || level.canSpawnEntitiesInChunk(chunkPos);
+         return true;

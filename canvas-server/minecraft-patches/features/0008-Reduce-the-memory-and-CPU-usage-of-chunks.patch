@@ -1,0 +1,1332 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:52:59 +0100
+Subject: [PATCH] Reduce the memory and CPU usage of chunks
+
+- Do not fill imposter proto chunks with 24 empty sections
+- Do not build the paletted container codecs for every LevelChunk
+- Do not create game event listener registries for lookups
+- Allocate rarely used per-chunk structures lazily
+- Create the value lookup table of palettes on demand
+- Share the data of uniform paletted containers
+- Keep the ticking block lists of sections compact
+- Store heightmaps once
+- Share uniform light arrays
+- Do not allocate entity collections for chunks without entities
+- Shrink chunk holders
+- Shrink SimpleBitStorage and SWMRNibbleArray instances
+- Make palette lookups safe against concurrent table creation
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+index de239b5da9f2d26893e86f8026f896fe73267c3b..842461af19bee4f362224bf887909e1e4cb084be 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+@@ -76,8 +76,8 @@ public final class ChunkEntitySlices {
+ 
+         this.allEntities = new EntityCollectionBySection(this);
+         this.hardCollidingEntities = new EntityCollectionBySection(this);
+-        this.entitiesByClass = new Reference2ObjectOpenHashMap<>();
+-        this.entitiesByType = new Reference2ObjectOpenHashMap<>();
++        this.entitiesByClass = new Reference2ObjectOpenHashMap<>(0); // Canvas - reduce chunk memory
++        this.entitiesByType = new Reference2ObjectOpenHashMap<>(0); // Canvas - reduce chunk memory
+ 
+         this.status = status;
+         this.chunkData = chunkData;
+@@ -362,6 +362,7 @@ public final class ChunkEntitySlices {
+     protected EntityCollectionBySection initClass(final Class<? extends Entity> clazz) {
+         final EntityCollectionBySection ret = new EntityCollectionBySection(this);
+ 
++        if (this.allEntities.entitiesBySection == null) return ret; // Canvas - reduce chunk memory
+         for (int sectionIndex = 0; sectionIndex < this.allEntities.entitiesBySection.length; ++sectionIndex) {
+             final BasicEntityList<Entity> sectionEntities = this.allEntities.entitiesBySection[sectionIndex];
+             if (sectionEntities == null) {
+@@ -384,6 +385,7 @@ public final class ChunkEntitySlices {
+ 
+     public <T extends Entity> void getEntities(final Class<? extends T> clazz, final Entity except, final AABB box, final List<? super T> into,
+                                                final Predicate<? super T> predicate) {
++        if (this.entities.size() == 0) return; // Canvas - reduce chunk memory - do not create an empty collection per queried class
+         EntityCollectionBySection collection = this.entitiesByClass.get(clazz);
+         if (collection != null) {
+             collection.getEntities(except, box, (List)into, (Predicate)predicate);
+@@ -395,6 +397,7 @@ public final class ChunkEntitySlices {
+ 
+     public <T extends Entity> boolean getEntities(final Class<? extends T> clazz, final Entity except, final AABB box, final List<? super T> into,
+                                                   final Predicate<? super T> predicate, final int maxCount) {
++        if (this.entities.size() == 0) return false; // Canvas - reduce chunk memory - do not create an empty collection per queried class
+         EntityCollectionBySection collection = this.entitiesByClass.get(clazz);
+         if (collection != null) {
+             return collection.getEntitiesLimited(except, box, (List)into, (Predicate)predicate, maxCount);
+@@ -483,18 +486,19 @@ public final class ChunkEntitySlices {
+     private static final class EntityCollectionBySection {
+ 
+         private final ChunkEntitySlices slices;
+-        private final BasicEntityList<Entity>[] entitiesBySection;
++        private BasicEntityList<Entity>[] entitiesBySection; // Canvas - reduce chunk memory - null until the first entity is added
+         private int count;
+ 
+         public EntityCollectionBySection(final ChunkEntitySlices slices) {
+-            this.slices = slices;
+-
+-            final int sectionCount = slices.maxSection - slices.minSection + 1;
+-
+-            this.entitiesBySection = new BasicEntityList[sectionCount];
++            this.slices = slices; // Canvas - reduce chunk memory
+         }
+ 
+         public void addEntity(final Entity entity, final int sectionIndex) {
++            // Canvas start - reduce chunk memory
++            if (this.entitiesBySection == null) {
++                this.entitiesBySection = new BasicEntityList[this.slices.maxSection - this.slices.minSection + 1];
++            }
++            // Canvas end - reduce chunk memory
+             BasicEntityList<Entity> list = this.entitiesBySection[sectionIndex];
+ 
+             if (list != null && list.has(entity)) {
+@@ -510,6 +514,7 @@ public final class ChunkEntitySlices {
+         }
+ 
+         public void removeEntity(final Entity entity, final int sectionIndex) {
++            if (this.entitiesBySection == null) return; // Canvas - reduce chunk memory
+             final BasicEntityList<Entity> list = this.entitiesBySection[sectionIndex];
+ 
+             if (list == null || !list.remove(entity)) {
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+index d2d5dd3848231d9d943aaea5afb27f6c51666fd3..0d1762c66d4b5263441a98577b88b566dd0a6279 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+@@ -503,19 +503,47 @@ public final class NewChunkHolder {
+     /**
+      * contains the neighbours that this chunk generation is blocking on
+      */
+-    private final ReferenceLinkedOpenHashSet<NewChunkHolder> neighboursBlockingGenTask = new ReferenceLinkedOpenHashSet<>(4);
++    private ReferenceLinkedOpenHashSet<NewChunkHolder> neighboursBlockingGenTask = NO_BLOCKING_NEIGHBOURS; // Canvas - reduce chunk holder memory
+ 
+     /**
+      * map of ChunkHolder -> Required Status for this chunk
+      */
+-    private final Reference2ObjectLinkedOpenHashMap<NewChunkHolder, ChunkStatus> neighboursWaitingForUs = new Reference2ObjectLinkedOpenHashMap<>();
++    private Reference2ObjectLinkedOpenHashMap<NewChunkHolder, ChunkStatus> neighboursWaitingForUs = NO_WAITING_NEIGHBOURS; // Canvas - reduce chunk holder memory
++
++    // Canvas start - reduce chunk holder memory
++    // Every ticket creates holders up to 11 chunks around it, so most holders never have a chunk nor use any of these maps.
++    // The two shared instances below stand for "empty" and must never be added to. While a chunk generates it can have hundreds
++    // of waiting neighbours, removing them does not shrink the map: go back to the shared instance once empty.
++    private static final ReferenceLinkedOpenHashSet<NewChunkHolder> NO_BLOCKING_NEIGHBOURS = new ReferenceLinkedOpenHashSet<>(0);
++    private static final Reference2ObjectLinkedOpenHashMap<NewChunkHolder, ChunkStatus> NO_WAITING_NEIGHBOURS = new Reference2ObjectLinkedOpenHashMap<>(0);
++
++    // must hold scheduling lock, must not be called while iterating over the maps of this holder
++    private void releaseEmptyNeighbourMaps() {
++        if (this.neighboursBlockingGenTask.isEmpty()) {
++            this.neighboursBlockingGenTask = NO_BLOCKING_NEIGHBOURS;
++        }
++        if (this.neighboursWaitingForUs.isEmpty()) {
++            this.neighboursWaitingForUs = NO_WAITING_NEIGHBOURS;
++        }
++    }
++    // Canvas end - reduce chunk holder memory
+ 
+     public void addGenerationBlockingNeighbour(final NewChunkHolder neighbour) {
++        // Canvas start - reduce chunk holder memory
++        if (this.neighboursBlockingGenTask == NO_BLOCKING_NEIGHBOURS) {
++            this.neighboursBlockingGenTask = new ReferenceLinkedOpenHashSet<>(4);
++        }
++        // Canvas end - reduce chunk holder memory
+         this.neighboursBlockingGenTask.add(neighbour);
+     }
+ 
+     public void addWaitingNeighbour(final NewChunkHolder neighbour, final ChunkStatus requiredStatus) {
+         final boolean wasEmpty = this.neighboursWaitingForUs.isEmpty();
++        // Canvas start - reduce chunk holder memory
++        if (this.neighboursWaitingForUs == NO_WAITING_NEIGHBOURS) {
++            this.neighboursWaitingForUs = new Reference2ObjectLinkedOpenHashMap<>();
++        }
++        // Canvas end - reduce chunk holder memory
+         this.neighboursWaitingForUs.put(neighbour, requiredStatus);
+         if (wasEmpty) {
+             this.checkUnload();
+@@ -957,6 +985,7 @@ public final class NewChunkHolder {
+                     }
+                 }
+                 this.neighboursBlockingGenTask.clear();
++                this.releaseEmptyNeighbourMaps(); // Canvas - reduce chunk holder memory
+                 this.checkUnload();
+             }
+         }
+@@ -1332,9 +1361,14 @@ public final class NewChunkHolder {
+         return this.requestedGenStatus;
+     }
+ 
+-    private final Reference2ObjectOpenHashMap<ChunkStatus, List<Consumer<ChunkAccess>>> statusWaiters = new Reference2ObjectOpenHashMap<>();
++    private Reference2ObjectOpenHashMap<ChunkStatus, List<Consumer<ChunkAccess>>> statusWaiters; // Canvas - reduce chunk holder memory - null if there are none
+ 
+     void addStatusConsumer(final ChunkStatus status, final Consumer<ChunkAccess> consumer) {
++        // Canvas start - reduce chunk holder memory
++        if (this.statusWaiters == null) {
++            this.statusWaiters = new Reference2ObjectOpenHashMap<>(2);
++        }
++        // Canvas end - reduce chunk holder memory
+         this.statusWaiters.computeIfAbsent(status, (final ChunkStatus keyInMap) -> {
+             return new ArrayList<>(4);
+         }).add(consumer);
+@@ -1349,7 +1383,10 @@ public final class NewChunkHolder {
+ 
+     private void completeStatusConsumers0(final ChunkStatus status, final ChunkAccess chunk) {
+         final List<Consumer<ChunkAccess>> consumers;
+-        consumers = this.statusWaiters.remove(status);
++        // Canvas start - reduce chunk holder memory
++        final Reference2ObjectOpenHashMap<ChunkStatus, List<Consumer<ChunkAccess>>> waiters = this.statusWaiters;
++        consumers = waiters == null ? null : waiters.remove(status);
++        // Canvas end - reduce chunk holder memory
+ 
+         if (consumers == null) {
+             return;
+@@ -1367,9 +1404,14 @@ public final class NewChunkHolder {
+         }, Priority.HIGHEST);
+     }
+ 
+-    private final Reference2ObjectOpenHashMap<FullChunkStatus, List<Consumer<LevelChunk>>> fullStatusWaiters = new Reference2ObjectOpenHashMap<>();
++    private Reference2ObjectOpenHashMap<FullChunkStatus, List<Consumer<LevelChunk>>> fullStatusWaiters; // Canvas - reduce chunk holder memory - null if there are none
+ 
+     void addFullStatusConsumer(final FullChunkStatus status, final Consumer<LevelChunk> consumer) {
++        // Canvas start - reduce chunk holder memory
++        if (this.fullStatusWaiters == null) {
++            this.fullStatusWaiters = new Reference2ObjectOpenHashMap<>(2);
++        }
++        // Canvas end - reduce chunk holder memory
+         this.fullStatusWaiters.computeIfAbsent(status, (final FullChunkStatus keyInMap) -> {
+             return new ArrayList<>(4);
+         }).add(consumer);
+@@ -1377,7 +1419,10 @@ public final class NewChunkHolder {
+ 
+     private void completeFullStatusConsumers(FullChunkStatus status, final LevelChunk chunk) {
+         final List<Consumer<LevelChunk>> consumers;
+-        consumers = this.fullStatusWaiters.remove(status);
++        // Canvas start - reduce chunk holder memory
++        final Reference2ObjectOpenHashMap<FullChunkStatus, List<Consumer<LevelChunk>>> waiters = this.fullStatusWaiters;
++        consumers = waiters == null ? null : waiters.remove(status);
++        // Canvas end - reduce chunk holder memory
+ 
+         if (consumers == null) {
+             return;
+@@ -1458,6 +1503,7 @@ public final class NewChunkHolder {
+                     }
+                 }
+                 this.neighboursWaitingForUs.clear();
++                this.releaseEmptyNeighbourMaps(); // Canvas - reduce chunk holder memory
+             }
+             // reset priority, we have nothing left to generate to
+             this.setPriority(null);
+@@ -1517,6 +1563,7 @@ public final class NewChunkHolder {
+             // remove last; access to entry will throw if removed
+             iterator.remove();
+         }
++        this.releaseEmptyNeighbourMaps(); // Canvas - reduce chunk holder memory
+ 
+         if (newStatus == ChunkStatus.FULL) {
+             this.lockPriority();
+diff --git a/ca/spottedleaf/moonrise/patches/fast_palette/FastHashMapPalette.java b/ca/spottedleaf/moonrise/patches/fast_palette/FastHashMapPalette.java
+index 91f790178c51b2caab353877d5531b0f913854d6..ca4758d09923ef180d05115eca8ed8123495c1a2 100644
+--- a/ca/spottedleaf/moonrise/patches/fast_palette/FastHashMapPalette.java
++++ b/ca/spottedleaf/moonrise/patches/fast_palette/FastHashMapPalette.java
+@@ -12,30 +12,28 @@ import java.util.function.Predicate;
+ 
+ public final class FastHashMapPalette<T> implements Palette<T> {
+ 
+-    private final T[] valueToIdKeys;
+-    private final int[] valueToIdValues;
++    // Canvas start - reduce chunk memory
++    // Hash table for value -> id: every slot holds (id + 1), the key is idToValue[id]. Only writes need it, so it is created by
++    // the first one after there are more than LINEAR_THRESHOLD entries; most sections are never written to after they loaded.
++    private short @org.jspecify.annotations.Nullable [] valueToId;
++    // Canvas end - reduce chunk memory
+     private final T[] idToValue;
+     private final int bits;
+     private int size;
+ 
+     private FastHashMapPalette(final int bits, final List<T> palette) {
+-        final int mapSize = 1 << (bits + 1);
+-        this.valueToIdKeys = (T[])new Object[mapSize];
+-        this.valueToIdValues = new int[mapSize];
+         this.idToValue = (T[])new Object[1 << bits];
+         this.bits = bits;
+         // note: we need to be careful, palette may actually contain duplicates
+         for (int i = 0, len = this.size = palette.size(); i < len; ++i) {
+             final T value = palette.get(i);
+ 
+-            this.idToValue[i] = value;
+-            this.insertEntryIfAbsent(value, i);
++            this.idToValue[i] = value; // Canvas - reduce chunk memory
+         }
+     }
+ 
+     private FastHashMapPalette(final FastHashMapPalette<T> other) {
+-        this.valueToIdKeys = other.valueToIdKeys.clone();
+-        this.valueToIdValues = other.valueToIdValues.clone();
++        // Canvas - reduce chunk memory
+         this.idToValue = other.idToValue.clone();
+         this.bits = other.bits;
+         this.size = other.size;
+@@ -44,8 +42,7 @@ public final class FastHashMapPalette<T> implements Palette<T> {
+     private void clear() {
+         if (this.size != 0) {
+             this.size = 0;
+-            Arrays.fill(this.valueToIdKeys, null);
+-            Arrays.fill(this.valueToIdValues, 0);
++            this.valueToId = null; // Canvas - reduce chunk memory
+             Arrays.fill(this.idToValue, null);
+         }
+     }
+@@ -57,26 +54,33 @@ public final class FastHashMapPalette<T> implements Palette<T> {
+     // this does break from behaviour from HashMapPalette (always returns the largest
+     // duplicate id), but at the same time it preserves the behaviour for LinearPalette (always
+     // returns the smallest duplicate id)
+-    private void insertEntryIfAbsent(final T key, final int value) {
+-        final int hash = System.identityHashCode(key);
+-
+-        final T[] keys = this.valueToIdKeys;
+-        final int[] values = this.valueToIdValues;
+-
+-        for (int mask = keys.length - 1, index = hash & mask;; index = (index + 1) & mask) {
+-            final T entry;
+-            if ((entry = keys[index]) == null) {
+-                keys[index] = key;
+-                values[index] = value;
++    // Canvas start - reduce chunk memory
++    private void insertEntryIfAbsent(final short[] table, final T key, final int id) {
++        final T[] idToValue = this.idToValue;
++
++        for (int mask = table.length - 1, index = System.identityHashCode(key) & mask;; index = (index + 1) & mask) {
++            final int entry = table[index] & 0xFFFF;
++            if (entry == 0) {
++                table[index] = (short)(id + 1);
+                 return;
+             }
+-            if (entry == key) {
++            if (idToValue[entry - 1] == key) {
+                 // value is present
+                 return;
+             }
+         }
+     }
+ 
++    private short[] createTable() {
++        // at most half full
++        final short[] table = new short[1 << (this.bits + 1)];
++        for (int i = 0, len = this.size; i < len; ++i) {
++            this.insertEntryIfAbsent(table, this.idToValue[i], i);
++        }
++        return this.valueToId = table;
++    }
++    // Canvas end - reduce chunk memory
++
+     private static final int ENTRY_NOT_FOUND = -1;
+ 
+     private static final int LINEAR_THRESHOLD = 6;
+@@ -92,28 +96,33 @@ public final class FastHashMapPalette<T> implements Palette<T> {
+             }
+             return ENTRY_NOT_FOUND;
+         } else {
+-            int index = System.identityHashCode(key);
+-
+-            final T[] keys = this.valueToIdKeys;
+-            final int[] values = this.valueToIdValues;
+-
+-            T entry;
+-            final int mask = keys.length - 1;
+-            index = index & mask;
+-
+-            if ((entry = keys[index]) == key) {
+-                return values[index];
+-            } else if (entry == null) {
+-                return ENTRY_NOT_FOUND;
++            // Canvas start - reduce chunk memory
++            final T[] idToValue = this.idToValue;
++            short[] table = this.valueToId;
++            if (table == null) {
++                table = this.createTable();
+             }
+ 
+-            for (;;) {
+-                if ((entry = keys[index = (index + 1) & mask]) == key) {
+-                    return values[index];
+-                } else if (entry == null) {
+-                    return ENTRY_NOT_FOUND;
++            for (int mask = table.length - 1, index = System.identityHashCode(key) & mask;; index = (index + 1) & mask) {
++                final int entry = table[index] & 0xFFFF;
++                if (entry == 0) {
++                    break;
++                }
++                if (idToValue[entry - 1] == key) {
++                    return entry - 1;
++                }
++            }
++            // Anti-Xray looks up its preset values (which are always present) on other threads while the owner may add values.
++            // The table may be created or read during that, so it is only a hint: before reporting a value as missing, which
++            // makes the caller add it, check the values themselves. This is only reached when adding a value.
++            for (int i = 0; i < size; ++i) {
++                if (idToValue[i] == key) {
++                    this.insertEntryIfAbsent(table, key, i);
++                    return i;
+                 }
+             }
++            return ENTRY_NOT_FOUND;
++            // Canvas end - reduce chunk memory
+         }
+     }
+ 
+@@ -132,7 +141,12 @@ public final class FastHashMapPalette<T> implements Palette<T> {
+ 
+         if (nextId < this.idToValue.length) {
+             this.idToValue[nextId] = value;
+-            this.insertEntryIfAbsent(value, nextId);
++            // Canvas start - reduce chunk memory
++            final short[] table = this.valueToId;
++            if (table != null) {
++                this.insertEntryIfAbsent(table, value, nextId);
++            }
++            // Canvas end - reduce chunk memory
+             ++this.size;
+             return nextId;
+         }
+@@ -177,8 +191,7 @@ public final class FastHashMapPalette<T> implements Palette<T> {
+         for (int i = 0, len = this.size; i < len; ++i) {
+             final T value = global.byIdOrThrow(friendlyByteBuf.readVarInt());
+ 
+-            values[i] = value;
+-            this.insertEntryIfAbsent(value, i);
++            values[i] = value; // Canvas - reduce chunk memory
+         }
+     }
+ 
+@@ -207,8 +220,7 @@ public final class FastHashMapPalette<T> implements Palette<T> {
+ 
+         final T value = global.byIdOrThrow(friendlyByteBuf.readVarInt());
+ 
+-        this.idToValue[0] = value;
+-        this.insertEntryIfAbsent(value, 0);
++        this.idToValue[0] = value; // Canvas - reduce chunk memory
+     }
+ 
+     private void writeSingle(final FriendlyByteBuf friendlyByteBuf, final IdMap<T> global) {
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+index 240416aba0ad4649e1db401aff2565f972f5ca11..79167083879b53cff08d382255770e3c7d1e491f 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+@@ -29,6 +29,38 @@ public final class SWMRNibbleArray {
+     // this allows us to maintain only 1 byte array when we're not updating
+     private static final ThreadLocal<ArrayDeque<byte[]>> WORKING_BYTES_POOL = ThreadLocal.withInitial(ArrayDeque::new);
+ 
++    // Canvas start - share uniform light data
++    // Fully dark and fully sky lit sections are very common. The visible data of those points to one of these arrays, which must
++    // never be written to and must never get into the pool.
++    private static final byte[] SHARED_ZERO = new byte[ARRAY_SIZE];
++    private static final byte[] SHARED_FULL = new byte[ARRAY_SIZE];
++    static {
++        Arrays.fill(SHARED_FULL, (byte)-1);
++    }
++
++    private static byte[] getSharedFor(final byte[] data) {
++        final long first = (long)LONG_VIEW.get(data, 0);
++        if (first != 0L && first != -1L) {
++            return null;
++        }
++        for (int i = Long.BYTES; i < ARRAY_SIZE; i += Long.BYTES) {
++            if (first != (long)LONG_VIEW.get(data, i)) {
++                return null;
++            }
++        }
++        return first == 0L ? SHARED_ZERO : SHARED_FULL;
++    }
++
++    private static byte[] shareIfUniform(final byte[] data) {
++        final byte[] shared = data == null ? null : getSharedFor(data);
++        return shared == null ? data : shared;
++    }
++
++    private static boolean isShared(final byte[] data) {
++        return data == SHARED_ZERO || data == SHARED_FULL;
++    }
++    // Canvas end - share uniform light data
++
+     private static byte[] allocateBytes() {
+         final byte[] inPool = WORKING_BYTES_POOL.get().pollFirst();
+         if (inPool != null) {
+@@ -52,8 +84,8 @@ public final class SWMRNibbleArray {
+         }
+     }
+ 
+-    private int stateUpdating;
+-    private volatile int stateVisible;
++    private byte stateUpdating; // Canvas - reduce chunk memory - byte, one of INIT_STATE_*
++    private volatile byte stateVisible; // Canvas - reduce chunk memory - byte, one of INIT_STATE_*
+ 
+     private byte[] storageUpdating;
+     private boolean updatingDirty; // only returns whether storageUpdating is dirty
+@@ -71,8 +103,8 @@ public final class SWMRNibbleArray {
+         if (bytes != null && bytes.length != ARRAY_SIZE) {
+             throw new IllegalArgumentException("Data of wrong length: " + bytes.length);
+         }
+-        this.stateVisible = this.stateUpdating = bytes == null ? (isNullNibble ? INIT_STATE_NULL : INIT_STATE_UNINIT) : INIT_STATE_INIT;
+-        this.storageUpdating = this.storageVisible = bytes;
++        this.stateVisible = this.stateUpdating = (byte)(bytes == null ? (isNullNibble ? INIT_STATE_NULL : INIT_STATE_UNINIT) : INIT_STATE_INIT); // Canvas - reduce chunk memory
++        this.storageUpdating = this.storageVisible = shareIfUniform(bytes); // Canvas - share uniform light data
+     }
+ 
+     public SWMRNibbleArray(final byte[] bytes, final int state) {
+@@ -82,8 +114,8 @@ public final class SWMRNibbleArray {
+         if (bytes == null && (state == INIT_STATE_INIT || state == INIT_STATE_HIDDEN)) {
+             throw new IllegalArgumentException("Data cannot be null and have state be initialised");
+         }
+-        this.stateUpdating = this.stateVisible = state;
+-        this.storageUpdating = this.storageVisible = bytes;
++        this.stateUpdating = this.stateVisible = (byte)state; // Canvas - reduce chunk memory
++        this.storageUpdating = this.storageVisible = shareIfUniform(bytes); // Canvas - share uniform light data
+     }
+ 
+     @Override
+@@ -339,18 +371,24 @@ public final class SWMRNibbleArray {
+             if (this.stateUpdating == INIT_STATE_NULL || this.stateUpdating == INIT_STATE_UNINIT) {
+                 this.storageVisible = null;
+             } else {
+-                if (this.storageVisible == null) {
+-                    this.storageVisible = this.storageUpdating.clone();
+-                } else {
+-                    if (this.storageUpdating != this.storageVisible) {
+-                        System.arraycopy(this.storageUpdating, 0, this.storageVisible, 0, ARRAY_SIZE);
++                // Canvas start - share uniform light data
++                // note: when not dirty, updating and visible are the same array
++                final byte[] updating = this.storageUpdating;
++                final byte[] visible = this.storageVisible;
++                if (updating != visible) {
++                    final byte[] shared = getSharedFor(updating);
++                    if (shared != null) {
++                        this.storageVisible = shared;
++                    } else if (visible == null || isShared(visible)) {
++                        this.storageVisible = updating.clone();
++                    } else {
++                        System.arraycopy(updating, 0, visible, 0, ARRAY_SIZE);
+                     }
+-                }
+ 
+-                if (this.storageUpdating != this.storageVisible) {
+-                    freeBytes(this.storageUpdating);
++                    freeBytes(updating);
+                 }
+                 this.storageUpdating = this.storageVisible;
++                // Canvas end - share uniform light data
+             }
+             this.updatingDirty = false;
+             this.stateVisible = this.stateUpdating;
+diff --git a/net/minecraft/server/level/ChunkHolder.java b/net/minecraft/server/level/ChunkHolder.java
+index cd5a325d37f617431ceb568a655701601618198f..6daab2208262e1877a47f8ec654a939c737fd2a6 100644
+--- a/net/minecraft/server/level/ChunkHolder.java
++++ b/net/minecraft/server/level/ChunkHolder.java
+@@ -35,9 +35,15 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+     private final LevelHeightAccessor levelHeightAccessor;
+     // Paper - rewrite chunk system
+     private boolean hasChangedSections;
+-    private final @Nullable ShortSet[] changedBlocksPerSection;
+-    private final BitSet blockChangedLightSectionFilter = new BitSet();
+-    private final BitSet skyChangedLightSectionFilter = new BitSet();
++    // Canvas start - reduce chunk holder memory
++    // Most holders are never sent to anyone (every ticket creates holders up to 11 chunks around it), so everything related to
++    // broadcasting starts as a shared empty instance which is replaced before the first write.
++    private static final @Nullable ShortSet[] NO_CHANGED_BLOCKS = new ShortSet[0];
++    private static final BitSet NO_CHANGED_LIGHT = new BitSet(0);
++    private @Nullable ShortSet[] changedBlocksPerSection = NO_CHANGED_BLOCKS;
++    private BitSet blockChangedLightSectionFilter = NO_CHANGED_LIGHT;
++    private BitSet skyChangedLightSectionFilter = NO_CHANGED_LIGHT;
++    // Canvas end - reduce chunk holder memory
+     private final LevelLightEngine lightEngine;
+     // Paper - rewrite chunk system
+     public final ChunkHolder.PlayerProvider playerProvider;
+@@ -47,7 +53,10 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+     private ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder newChunkHolder;
+ 
+     private static final ServerPlayer[] EMPTY_PLAYER_ARRAY = new ServerPlayer[0];
+-    private final ca.spottedleaf.moonrise.common.list.ReferenceList<ServerPlayer> playersSentChunkTo = new ca.spottedleaf.moonrise.common.list.ReferenceList<>(EMPTY_PLAYER_ARRAY);
++    // Canvas start - reduce chunk holder memory
++    private static final ca.spottedleaf.moonrise.common.list.ReferenceList<ServerPlayer> NO_PLAYERS = new ca.spottedleaf.moonrise.common.list.ReferenceList<>(EMPTY_PLAYER_ARRAY);
++    private ca.spottedleaf.moonrise.common.list.ReferenceList<ServerPlayer> playersSentChunkTo = NO_PLAYERS;
++    // Canvas end - reduce chunk holder memory
+ 
+     private ChunkMap getChunkMap() {
+         return (ChunkMap)this.playerProvider;
+@@ -65,6 +74,11 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+ 
+     @Override
+     public final void moonrise$addReceivedChunk(final ServerPlayer player) {
++        // Canvas start - reduce chunk holder memory
++        if (this.playersSentChunkTo == NO_PLAYERS) {
++            this.playersSentChunkTo = new ca.spottedleaf.moonrise.common.list.ReferenceList<>(EMPTY_PLAYER_ARRAY);
++        }
++        // Canvas end - reduce chunk holder memory
+         if (!this.playersSentChunkTo.add(player)) {
+             throw new IllegalStateException("Already sent chunk " + this.pos + " in world '" + ca.spottedleaf.moonrise.common.util.WorldUtil.getWorldName(this.getChunkMap().level) + "' to player " + player);
+         }
+@@ -151,7 +165,7 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+         this.playerProvider = playerProvider;
+         // Paper - rewrite chunk system
+         this.setTicketLevel(ticketLevel);
+-        this.changedBlocksPerSection = new ShortSet[levelHeightAccessor.getSectionsCount()];
++        // Canvas - reduce chunk holder memory
+     }
+ 
+     // CraftBukkit start
+@@ -228,7 +242,12 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+ 
+         boolean hadChangedSections = this.hasChangedSections;
+         int sectionIndex = this.levelHeightAccessor.getSectionIndex(pos.getY());
+-        if (sectionIndex < 0 || sectionIndex >= this.changedBlocksPerSection.length) return false; // CraftBukkit - SPIGOT-6086, SPIGOT-6296
++        // Canvas start - reduce chunk holder memory
++        if (sectionIndex < 0 || sectionIndex >= this.levelHeightAccessor.getSectionsCount()) return false; // CraftBukkit - SPIGOT-6086, SPIGOT-6296
++        if (this.changedBlocksPerSection == NO_CHANGED_BLOCKS) {
++            this.changedBlocksPerSection = new ShortSet[this.levelHeightAccessor.getSectionsCount()];
++        }
++        // Canvas end - reduce chunk holder memory
+         ShortSet changedBlocksInSection = this.changedBlocksPerSection[sectionIndex];
+         if (changedBlocksInSection == null) {
+             this.hasChangedSections = true;
+@@ -258,6 +277,16 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+             BitSet filter = layer == LightLayer.SKY ? this.skyChangedLightSectionFilter : this.blockChangedLightSectionFilter;
+             int index = chunkY - minLightSection;
+             if (!filter.get(index)) {
++                // Canvas start - reduce chunk holder memory
++                if (filter == NO_CHANGED_LIGHT) {
++                    filter = new BitSet();
++                    if (layer == LightLayer.SKY) {
++                        this.skyChangedLightSectionFilter = filter;
++                    } else {
++                        this.blockChangedLightSectionFilter = filter;
++                    }
++                }
++                // Canvas end - reduce chunk holder memory
+                 filter.set(index);
+                 return true;
+             } else {
+@@ -284,8 +313,10 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+                     this.broadcast(borderPlayers, lightPacket);
+                 }
+ 
+-                this.skyChangedLightSectionFilter.clear();
+-                this.blockChangedLightSectionFilter.clear();
++                // Canvas start - reduce chunk holder memory
++                this.skyChangedLightSectionFilter = NO_CHANGED_LIGHT;
++                this.blockChangedLightSectionFilter = NO_CHANGED_LIGHT;
++                // Canvas end - reduce chunk holder memory
+             }
+ 
+             if (this.hasChangedSections) {
+diff --git a/net/minecraft/util/SimpleBitStorage.java b/net/minecraft/util/SimpleBitStorage.java
+index bc48900cc4aa557852a9279649aac4e336f32007..1ce445d71e981d5772c8812eea85d070eb64e345 100644
+--- a/net/minecraft/util/SimpleBitStorage.java
++++ b/net/minecraft/util/SimpleBitStorage.java
+@@ -6,208 +6,12 @@ import org.apache.commons.lang3.Validate;
+ import org.jspecify.annotations.Nullable;
+ 
+ public class SimpleBitStorage implements BitStorage {
+-    private static final int[] MAGIC = new int[]{
+-        -1,
+-        -1,
+-        0,
+-        Integer.MIN_VALUE,
+-        0,
+-        0,
+-        1431655765,
+-        1431655765,
+-        0,
+-        Integer.MIN_VALUE,
+-        0,
+-        1,
+-        858993459,
+-        858993459,
+-        0,
+-        715827882,
+-        715827882,
+-        0,
+-        613566756,
+-        613566756,
+-        0,
+-        Integer.MIN_VALUE,
+-        0,
+-        2,
+-        477218588,
+-        477218588,
+-        0,
+-        429496729,
+-        429496729,
+-        0,
+-        390451572,
+-        390451572,
+-        0,
+-        357913941,
+-        357913941,
+-        0,
+-        330382099,
+-        330382099,
+-        0,
+-        306783378,
+-        306783378,
+-        0,
+-        286331153,
+-        286331153,
+-        0,
+-        Integer.MIN_VALUE,
+-        0,
+-        3,
+-        252645135,
+-        252645135,
+-        0,
+-        238609294,
+-        238609294,
+-        0,
+-        226050910,
+-        226050910,
+-        0,
+-        214748364,
+-        214748364,
+-        0,
+-        204522252,
+-        204522252,
+-        0,
+-        195225786,
+-        195225786,
+-        0,
+-        186737708,
+-        186737708,
+-        0,
+-        178956970,
+-        178956970,
+-        0,
+-        171798691,
+-        171798691,
+-        0,
+-        165191049,
+-        165191049,
+-        0,
+-        159072862,
+-        159072862,
+-        0,
+-        153391689,
+-        153391689,
+-        0,
+-        148102320,
+-        148102320,
+-        0,
+-        143165576,
+-        143165576,
+-        0,
+-        138547332,
+-        138547332,
+-        0,
+-        Integer.MIN_VALUE,
+-        0,
+-        4,
+-        130150524,
+-        130150524,
+-        0,
+-        126322567,
+-        126322567,
+-        0,
+-        122713351,
+-        122713351,
+-        0,
+-        119304647,
+-        119304647,
+-        0,
+-        116080197,
+-        116080197,
+-        0,
+-        113025455,
+-        113025455,
+-        0,
+-        110127366,
+-        110127366,
+-        0,
+-        107374182,
+-        107374182,
+-        0,
+-        104755299,
+-        104755299,
+-        0,
+-        102261126,
+-        102261126,
+-        0,
+-        99882960,
+-        99882960,
+-        0,
+-        97612893,
+-        97612893,
+-        0,
+-        95443717,
+-        95443717,
+-        0,
+-        93368854,
+-        93368854,
+-        0,
+-        91382282,
+-        91382282,
+-        0,
+-        89478485,
+-        89478485,
+-        0,
+-        87652393,
+-        87652393,
+-        0,
+-        85899345,
+-        85899345,
+-        0,
+-        84215045,
+-        84215045,
+-        0,
+-        82595524,
+-        82595524,
+-        0,
+-        81037118,
+-        81037118,
+-        0,
+-        79536431,
+-        79536431,
+-        0,
+-        78090314,
+-        78090314,
+-        0,
+-        76695844,
+-        76695844,
+-        0,
+-        75350303,
+-        75350303,
+-        0,
+-        74051160,
+-        74051160,
+-        0,
+-        72796055,
+-        72796055,
+-        0,
+-        71582788,
+-        71582788,
+-        0,
+-        70409299,
+-        70409299,
+-        0,
+-        69273666,
+-        69273666,
+-        0,
+-        68174084,
+-        68174084,
+-        0,
+-        Integer.MIN_VALUE,
+-        0,
+-        5
+-    };
+     private final long[] data;
+     private final int bits;
+     private final long mask;
+     private final int size;
+     private final int valuesPerLong;
+-    private final int divideMul; private final long divideMulUnsigned; // Paper - Perf: Optimize SimpleBitStorage; referenced in b(int) with 2 Integer.toUnsignedLong calls
+-    private final int divideAdd; private final long divideAddUnsigned; // Paper - Perf: Optimize SimpleBitStorage
+-    private final int divideShift;
++    // Canvas - reduce chunk memory - remove unused division constants, see BETTER_MAGIC
+ 
+     // Paper start - optimise bitstorage read/write operations
+     private static final int[] BETTER_MAGIC = new int[33];
+@@ -262,10 +66,6 @@ public class SimpleBitStorage implements BitStorage {
+         this.bits = bits;
+         this.mask = (1L << bits) - 1L;
+         this.valuesPerLong = (char)(64 / bits);
+-        int row = 3 * (this.valuesPerLong - 1);
+-        this.divideMul = MAGIC[row + 0]; this.divideMulUnsigned = Integer.toUnsignedLong(this.divideMul); // Paper - Perf: Optimize SimpleBitStorage
+-        this.divideAdd = MAGIC[row + 1]; this.divideAddUnsigned = Integer.toUnsignedLong(this.divideAdd); // Paper - Perf: Optimize SimpleBitStorage
+-        this.divideShift = MAGIC[row + 2];
+         int requiredLength = (size + this.valuesPerLong - 1) / this.valuesPerLong;
+         if (data != null) {
+             if (data.length != requiredLength) {
+@@ -285,10 +85,6 @@ public class SimpleBitStorage implements BitStorage {
+         // Paper end - optimise bitstorage read/write operations
+     }
+ 
+-    private int cellIndex(final int bitIndex) {
+-        return (int)(bitIndex * this.divideMulUnsigned + this.divideAddUnsigned >> 32 >> this.divideShift); // Paper - Perf: Optimize SimpleBitStorage
+-    }
+-
+     @Override
+     public final int getAndSet(final int index, final int value) { // Paper - Perf: Optimize SimpleBitStorage
+         // Paper start - optimise bitstorage read/write operations
+diff --git a/net/minecraft/world/level/chunk/ChunkAccess.java b/net/minecraft/world/level/chunk/ChunkAccess.java
+index 5aaa2cc09782188af3b7b9be8652558efb708c92..9f0e7b9e1ba3a18cc0d2f60ad06382d653443121 100644
+--- a/net/minecraft/world/level/chunk/ChunkAccess.java
++++ b/net/minecraft/world/level/chunk/ChunkAccess.java
+@@ -73,7 +73,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     // Paper - rewrite chunk system
+     private final Map<Structure, StructureStart> structureStarts = new it.unimi.dsi.fastutil.objects.Object2ObjectArrayMap<>(); // Canvas - optimized collection
+     private final Map<Structure, LongSet> structureReferences = new it.unimi.dsi.fastutil.objects.Object2ObjectArrayMap<>(); // Canvas - optimized collection
+-    protected final Map<BlockPos, CompoundTag> pendingBlockEntities = new Object2ObjectOpenHashMap<>(); // Canvas - optimized collection
++    protected final Map<BlockPos, CompoundTag> pendingBlockEntities = new io.canvasmc.canvas.util.LazyOpenHashMap<>(); // Canvas - optimized collection // Canvas - reduce chunk memory
+     // Canvas start - optimize block entity fetching
+     /*
+       When the chunk has a lot of block entities, this is much faster
+@@ -82,7 +82,13 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     public final Map<BlockPos, BlockEntity> blockEntities = new CanvasBlockEntityMapView();
+     private static final BlockEntity[] EMPTY_ARRAY = new BlockEntity[0];
+     private static final int SECTION_SIZE = 16 * 16;
+-    protected final BlockEntity[][] canvas$blockEntitySections;
++    // Canvas start - reduce chunk memory
++    // most chunks have no block entities, so the per-y table is only allocated once the first one is added; until then this
++    // is EMPTY_BUCKETS, which has a length of 0
++    private static final BlockEntity[][] EMPTY_BUCKETS = new BlockEntity[0][];
++    private static final Map<BlockPos, BlockEntity> EMPTY_BLOCK_ENTITY_MAP = java.util.Collections.unmodifiableMap(new Object2ObjectOpenHashMap<>(0));
++    protected BlockEntity[][] canvas$blockEntitySections = EMPTY_BUCKETS;
++    // Canvas end - reduce chunk memory
+     private final int canvas$minY;
+     private final int canvas$maxY;
+     private final int canvas$height;
+@@ -100,8 +106,12 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+      */
+     @Nullable
+     public BlockEntity canvas$getFromBuckets(final int globalX, final int y, final int globalZ) {
+-        if (y < this.canvas$minY || y > this.canvas$maxY) return null;
+-        BlockEntity[] bucket = canvas$blockEntitySections[canvas$toSectionIndex(y)];
++        // Canvas start - reduce chunk memory
++        final BlockEntity[][] buckets = this.canvas$blockEntitySections;
++        final int index = y - this.canvas$minY;
++        if (index < 0 || index >= buckets.length) return null;
++        BlockEntity[] bucket = buckets[index];
++        // Canvas end - reduce chunk memory
+         if (bucket == null) return null;
+         return bucket[canvas$sectionIndex(globalX, globalZ)];
+     }
+@@ -113,6 +123,11 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     public BlockEntity canvas$setBlockEntityInBuckets(final int globalX, final int y, final int globalZ, final BlockEntity blockEntity) {
+         if (y < this.canvas$minY || y > this.canvas$maxY) return null;
+         int sectionIndex = canvas$toSectionIndex(y);
++        // Canvas start - reduce chunk memory
++        if (this.canvas$blockEntitySections == EMPTY_BUCKETS) {
++            this.canvas$blockEntitySections = new BlockEntity[this.canvas$height][];
++        }
++        // Canvas end - reduce chunk memory
+         BlockEntity[] bucket = canvas$blockEntitySections[sectionIndex];
+         if (bucket == null) {
+             bucket = new BlockEntity[SECTION_SIZE];
+@@ -126,19 +141,20 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     }
+ 
+     public void canvas$removeAll(final int y) {
+-        if (y < this.canvas$minY || y > this.canvas$maxY) return;
++        if (y < this.canvas$minY || y > this.canvas$maxY || this.canvas$blockEntitySections == EMPTY_BUCKETS) return; // Canvas - reduce chunk memory
+         canvas$blockEntitySections[canvas$toSectionIndex(y)] = null;
+         this.canvas$cachedBlockEntityMap = null;
+     }
+ 
+     public void canvas$removeAll() {
+         java.util.Arrays.fill(canvas$blockEntitySections, null);
++        this.canvas$blockEntitySections = EMPTY_BUCKETS; // Canvas - reduce chunk memory
+         this.canvas$cachedBlockEntityMap = null;
+     }
+ 
+     @Nullable
+     public BlockEntity canvas$removeFromBuckets(final int globalX, final int y, final int globalZ) {
+-        if (y < this.canvas$minY || y > this.canvas$maxY) return null;
++        if (y < this.canvas$minY || y > this.canvas$maxY || this.canvas$blockEntitySections == EMPTY_BUCKETS) return null; // Canvas - reduce chunk memory
+         int sectionIndex = canvas$toSectionIndex(y);
+         BlockEntity[] bucket = canvas$blockEntitySections[sectionIndex];
+         if (bucket != null) {
+@@ -206,10 +222,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     }
+ 
+     public boolean canvas$containsPos(final int globalX, final int y, final int globalZ) {
+-        if (y < this.canvas$minY || y > this.canvas$maxY) return false;
+-        BlockEntity[] bucket = canvas$blockEntitySections[canvas$toSectionIndex(y)];
+-        if (bucket == null) return false;
+-        return bucket[canvas$sectionIndex(globalX, globalZ)] != null;
++        return this.canvas$getFromBuckets(globalX, y, globalZ) != null; // Canvas - reduce chunk memory
+     }
+ 
+     public boolean canvas$containsPos(final BlockPos pos) {
+@@ -227,6 +240,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     }
+ 
+     public Map<BlockPos, BlockEntity> canvas$buildBlockEntityMap() {
++        if (this.canvas$blockEntitySections == EMPTY_BUCKETS) return EMPTY_BLOCK_ENTITY_MAP; // Canvas - reduce chunk memory
+         if (this.canvas$cachedBlockEntityMap != null) return this.canvas$cachedBlockEntityMap;
+         Map<BlockPos, BlockEntity> blockEntities = new Object2ObjectOpenHashMap<>();
+         this.canvas$iterateOverBlockEntities((blockEntity) -> {
+@@ -452,7 +466,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+         this.canvas$minY = this.getMinY();
+         this.canvas$maxY = this.getMaxY();
+         this.canvas$height = canvas$maxY - canvas$minY + 1;
+-        this.canvas$blockEntitySections = new BlockEntity[this.canvas$height][];
++        // Canvas - reduce chunk memory - buckets are allocated once needed
+         // Canvas end - optimize block entity fetching
+     }
+ 
+@@ -468,6 +482,15 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+         return GameEventListenerRegistry.NOOP;
+     }
+ 
++    // Canvas start - do not create listener registries for lookups
++    /**
++     * Same as {@link #getListenerRegistry(int)}, but does not create the registry of a section which has no listeners
++     */
++    public @Nullable GameEventListenerRegistry canvas$getListenerRegistryIfPresent(final int section) {
++        return this.getListenerRegistry(section);
++    }
++    // Canvas end - do not create listener registries for lookups
++
+     public abstract BlockState getBlockState(final int x, final int y, final int z); // Paper
+ 
+     public @Nullable BlockState setBlockState(final BlockPos pos, final BlockState state) {
+diff --git a/net/minecraft/world/level/chunk/ImposterProtoChunk.java b/net/minecraft/world/level/chunk/ImposterProtoChunk.java
+index 04db1c0b0e33c0789778896b9f0ecab02ed1f1d6..e0c29762a37077dc4a514c49fa0cb12c6ac40725 100644
+--- a/net/minecraft/world/level/chunk/ImposterProtoChunk.java
++++ b/net/minecraft/world/level/chunk/ImposterProtoChunk.java
+@@ -32,7 +32,14 @@ public class ImposterProtoChunk extends ProtoChunk implements ca.spottedleaf.moo
+     private final boolean allowWrites;
+ 
+     public ImposterProtoChunk(final LevelChunk wrapped, final boolean allowWrites) {
+-        super(wrapped.getPos(), UpgradeData.EMPTY, wrapped.levelHeightAccessor, wrapped.getLevel().palettedContainerFactory(), wrapped.getBlendingData());
++        // Canvas start - reduce chunk memory
++        // Every loaded chunk keeps one of these around. All accesses to the sections go to the wrapped chunk, so use its
++        // sections instead of filling this with 24 empty ones.
++        super(
++            wrapped.getPos(), UpgradeData.EMPTY, wrapped.getSections(), new net.minecraft.world.ticks.ProtoChunkTicks<>(), new net.minecraft.world.ticks.ProtoChunkTicks<>(),
++            wrapped.levelHeightAccessor, wrapped.getLevel().palettedContainerFactory(), wrapped.getBlendingData()
++        );
++        // Canvas end - reduce chunk memory
+         this.wrapped = wrapped;
+         this.allowWrites = allowWrites;
+     }
+@@ -79,6 +86,15 @@ public class ImposterProtoChunk extends ProtoChunk implements ca.spottedleaf.moo
+     }
+     // Paper end - rewrite chunk system
+ 
++    // Canvas start - reduce chunk memory
++    // the superclass reads its own sections here, which used to be empty ones with the default biome. this is visible to feature
++    // decoration next to already loaded chunks, so keep it that way.
++    @Override
++    public void collectBiomesInPalette(final java.util.Set<Holder<Biome>> output) {
++        output.add(this.wrapped.getLevel().palettedContainerFactory().defaultBiome());
++    }
++    // Canvas end - reduce chunk memory
++
+     // Paper start - get block chunk optimisation
+     @Override
+     public BlockState moonrise$getBlock(final int x, final int y, final int z) {
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 81204b324e175ec150c370e20456454f6c044eb6..672f2ec335495c0090a2ad6125ec4a2e57e42903 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -89,7 +89,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+             return "<null>";
+         }
+     };
+-    private final Map<BlockPos, LevelChunk.RebindableTickingBlockEntityWrapper> tickersInLevel = new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<>(); // Canvas - optimized collection
++    private final Map<BlockPos, LevelChunk.RebindableTickingBlockEntityWrapper> tickersInLevel = new io.canvasmc.canvas.util.LazyOpenHashMap<>(); // Canvas - optimized collection // Canvas - reduce chunk memory
+     private boolean loaded;
+     private final ServerLevel level; // CraftBukkit - type
+     private @Nullable Supplier<FullChunkStatus> fullStatus;
+@@ -157,6 +157,14 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+     }
+     // Paper end - get block chunk optimisation
+ 
++    // Canvas start - do not create codecs per chunk
++    private static PalettedContainerFactory canvas$containerFactory(final Level level) {
++        final PalettedContainerFactory factory = level.palettedContainerFactory();
++        // null while the level is being constructed (see ChunkPacketBlockControllerAntiXray)
++        return factory != null ? factory : PalettedContainerFactory.create(net.minecraft.server.MinecraftServer.getServer().registryAccess());
++    }
++    // Canvas end - do not create codecs per chunk
++
+     public LevelChunk(final Level level, final ChunkPos pos) {
+         this(level, pos, UpgradeData.EMPTY, new LevelChunkTicks<>(), new LevelChunkTicks<>(), 0L, null, null, null);
+     }
+@@ -172,9 +180,9 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         final LevelChunk.@Nullable PostLoadProcessor postLoad,
+         final @Nullable BlendingData blendingData
+     ) {
+-        super(pos, upgradeData, level, PalettedContainerFactory.create(net.minecraft.server.MinecraftServer.getServer().registryAccess()), inhabitedTime, sections, blendingData); // Paper - Anti-Xray - The world isn't ready yet, use server singleton for registry
++        super(pos, upgradeData, level, canvas$containerFactory(level), inhabitedTime, sections, blendingData); // Paper - Anti-Xray - The world isn't ready yet, use server singleton for registry // Canvas - do not create codecs per chunk
+         this.level = (ServerLevel) level; // CraftBukkit - type
+-        this.gameEventListenerRegistrySections = new Int2ObjectOpenHashMap<>();
++        this.gameEventListenerRegistrySections = new Int2ObjectOpenHashMap<>(0); // Canvas - reduce chunk memory
+ 
+         for (Heightmap.Types type : Heightmap.Types.values()) {
+             if (ChunkStatus.FULL.heightmapsAfter().contains(type)) {
+@@ -230,6 +238,11 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         }
+ 
+         // Paper - rewrite chunk system
++        // Canvas start - reduce chunk memory
++        for (final LevelChunkSection section : this.sections) {
++            section.canvas$trimAfterGeneration();
++        }
++        // Canvas end - reduce chunk memory
+         this.setLightCorrect(protoChunk.isLightCorrect());
+         this.markUnsaved();
+         this.needsDecoration = true; // CraftBukkit
+@@ -285,6 +298,13 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+             : super.getListenerRegistry(section);
+     }
+ 
++    // Canvas start - do not create listener registries for lookups
++    @Override
++    public @Nullable GameEventListenerRegistry canvas$getListenerRegistryIfPresent(final int section) {
++        return this.gameEventListenerRegistrySections.get(section);
++    }
++    // Canvas end - do not create listener registries for lookups
++
+     // Paper start - Perf: Reduce instructions and provide final method
+     @Override
+     public BlockState getBlockState(final int x, final int y, final int z) {
+@@ -845,6 +865,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+                 }
+ 
+                 postProcessingSection.clear();
++                this.postProcessing[sectionIndex] = null; // Canvas - reduce chunk memory
+             }
+         }
+ 
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index 4e1359f85d66185c57a27302fd4672cd7e265874..698857576495dac9a74d9973dfeef04c9adeb4e4 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -87,6 +87,15 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         return this.setBlockState(sectionX, sectionY, sectionZ, state, true);
+     }
+ 
++    // Canvas start - reduce chunk memory
++    /**
++     * Releases memory which was only needed for generating this section
++     */
++    public void canvas$trimAfterGeneration() {
++        this.tickingBlocks.canvas$trim();
++    }
++    // Canvas end - reduce chunk memory
++
+     // Paper start - block counting
+     private void updateBlockCallback(final int x, final int y, final int z, final BlockState newState,
+                                      final BlockState oldState) {
+@@ -230,16 +239,10 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+                     final it.unimi.dsi.fastutil.shorts.ShortArrayList coordinates = blockCountingEntry.coords;
+                     this.tickingBlockCount += (short) paletteCount;
+                     final short[] raw = coordinates.elements();
+-                    final int rawLen = raw.length;
+-
+-                    final ca.spottedleaf.moonrise.common.list.ShortList tickingBlocks = this.tickingBlocks;
+-
+-                    tickingBlocks.setMinCapacity(Math.min((rawLen + tickingBlocks.size()) * 3 / 2, 16 * 16 * 16));
+ 
+                     java.util.Objects.checkFromToIndex(0, paletteCount, raw.length);
+-                    for (int k = 0; k < paletteCount; ++k) {
+-                        tickingBlocks.add(raw[k]);
+-                    }
++                    // the list was cleared above, and every position has exactly one state
++                    this.tickingBlocks.canvas$addAllUnchecked(raw, paletteCount); // Canvas - reduce chunk memory
+                 }
+ 
+                 final FluidState fluid = state.getFluidState();
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index d564338ddc3dc13f0d11a18e26ea36e1f9343745..bc78486d0b90f28b10dbe5e5401fd59008fe92f7 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -88,7 +88,11 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         this.presetValues = presetValues;
+         // Paper end - Anti-Xray - Add preset values
+         this.strategy = strategy;
+-        this.data = new PalettedContainer.Data<>(dataConfiguration, storage, palette);
++        // Canvas start - share the data of uniform containers
++        this.data = dataConfiguration.bitsInMemory() == 0 && palette.getSize() == 1
++            ? strategy.canvas$getUniformData(palette.valueFor(0))
++            : new PalettedContainer.Data<>(dataConfiguration, storage, palette);
++        // Canvas end - share the data of uniform containers
+         // Paper start - Anti-Xray
+         if (presetValues != null
+             && (dataConfiguration instanceof Configuration.Simple simpleFactory && simpleFactory.factory() == Strategy.SINGLE_VALUE_PALETTE_FACTORY
+@@ -125,7 +129,10 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     private PalettedContainer(final PalettedContainer<T> source, final T @Nullable [] presetValues) { // Paper - Anti-Xray - Add preset values
+         this.presetValues = presetValues; // Paper - Anti-Xray - Add preset values
+         this.strategy = source.strategy;
+-        this.data = source.data.copy();
++        // Canvas start - share the data of uniform containers
++        final PalettedContainer.Data<T> sourceData = source.data;
++        this.data = sourceData.configuration().bitsInMemory() == 0 && sourceData.palette().getSize() == 1 ? sourceData : sourceData.copy();
++        // Canvas end - share the data of uniform containers
+     }
+ 
+     @Deprecated @io.papermc.paper.annotation.DoNotUse // Paper - Anti-Xray
+@@ -137,8 +144,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         this.presetValues = presetValues;
+         // Paper end - Anti-Xray
+         this.strategy = strategy;
+-        this.data = this.createOrReuseData(null, 0);
+-        this.data.palette.idFor(initialValue, this);
++        this.data = strategy.canvas$getUniformData(initialValue); // Canvas - share the data of uniform containers
+     }
+ 
+     private PalettedContainer.Data<T> createOrReuseData(final PalettedContainer.@Nullable Data<T> oldData, final int targetBits) {
+@@ -250,7 +256,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+ 
+         try {
+             int newBits = buffer.readByte();
+-            PalettedContainer.Data<T> newData = this.createOrReuseData(this.data, newBits);
++            PalettedContainer.Data<T> newData = this.createOrReuseData(newBits == 0 ? null : this.data, newBits); // Canvas - share the data of uniform containers - never read into shared data
+             newData.palette.read(buffer, this.strategy.globalMap());
+             buffer.readFixedSizeLongArray(newData.storage.getRaw());
+             this.data = newData;
+diff --git a/net/minecraft/world/level/chunk/Strategy.java b/net/minecraft/world/level/chunk/Strategy.java
+index 38e4abe3307c020ec7e2385a559ff4708b09c899..63784429d4f25e68d6a5875d03f6b553568a69da 100644
+--- a/net/minecraft/world/level/chunk/Strategy.java
++++ b/net/minecraft/world/level/chunk/Strategy.java
+@@ -62,6 +62,34 @@ public abstract class Strategy<T> {
+         };
+     }
+ 
++    // Canvas start - share the data of uniform containers
++    // One entry per value that ever filled a whole container (air, stone, water, the biomes, ...)
++    private final java.util.concurrent.ConcurrentHashMap<T, PalettedContainer.Data<T>> canvas$uniformData = new java.util.concurrent.ConcurrentHashMap<>();
++
++    /**
++     * Returns the data of a container which has the specified value at every position. The returned data is shared by all
++     * containers with that value. This is safe as neither its palette nor its storage can be changed: a second value does not fit
++     * into the palette, so setting one makes the container switch to new data (see {@link PalettedContainer#onResize}).
++     */
++    final PalettedContainer.Data<T> canvas$getUniformData(final T value) {
++        final PalettedContainer.Data<T> shared = this.canvas$uniformData.get(value);
++        if (shared != null && shared.palette().valueFor(0) == value) {
++            return shared;
++        }
++
++        final Configuration configuration = this.getConfigurationForBitCount(0);
++        final PalettedContainer.Data<T> ret = new PalettedContainer.Data<>(
++            configuration, new net.minecraft.util.ZeroBitStorage(this.entryCount), configuration.createPalette(this, java.util.List.of(value))
++        );
++        if (shared != null) {
++            // equal, but not the same instance: palettes compare by identity
++            return ret;
++        }
++        final PalettedContainer.Data<T> raced = this.canvas$uniformData.putIfAbsent(value, ret);
++        return raced != null && raced.palette().valueFor(0) == value ? raced : ret;
++    }
++    // Canvas end - share the data of uniform containers
++
+     public int entryCount() {
+         return this.entryCount;
+     }
+diff --git a/net/minecraft/world/level/gameevent/GameEventDispatcher.java b/net/minecraft/world/level/gameevent/GameEventDispatcher.java
+index ae5983e5a173145c44b62f9fb6bb9a0c31924b00..a9f0d1f51185e10d3ec85dc6e8131a4ae732b41b 100644
+--- a/net/minecraft/world/level/gameevent/GameEventDispatcher.java
++++ b/net/minecraft/world/level/gameevent/GameEventDispatcher.java
+@@ -57,7 +57,12 @@ public class GameEventDispatcher {
+                 ChunkAccess chunk = this.level.getChunkIfLoadedImmediately(chunkX, chunkZ); // Paper - Use getChunkIfLoadedImmediately
+                 if (chunk != null) {
+                     for (int section = sectionMinY; section <= sectionMaxY; section++) {
+-                        applicable |= chunk.getListenerRegistry(section).visitInRangeListeners(gameEvent, position, context, visitListeners);
++                        // Canvas start - do not create listener registries for lookups
++                        final GameEventListenerRegistry registry = chunk.canvas$getListenerRegistryIfPresent(section);
++                        if (registry != null) {
++                            applicable |= registry.visitInRangeListeners(gameEvent, position, context, visitListeners);
++                        }
++                        // Canvas end - do not create listener registries for lookups
+                     }
+                 }
+             }
+diff --git a/net/minecraft/world/level/levelgen/Heightmap.java b/net/minecraft/world/level/levelgen/Heightmap.java
+index eee6624604127b9d58fc6231713aed17406c23c2..8f0e694141872a053bfe91f1004b34bc1bb469e4 100644
+--- a/net/minecraft/world/level/levelgen/Heightmap.java
++++ b/net/minecraft/world/level/levelgen/Heightmap.java
+@@ -13,7 +13,6 @@ import net.minecraft.core.BlockPos;
+ import net.minecraft.network.codec.ByteBufCodecs;
+ import net.minecraft.network.codec.StreamCodec;
+ import net.minecraft.tags.BlockTags;
+-import net.minecraft.util.BitStorage;
+ import net.minecraft.util.ByIdMap;
+ import net.minecraft.util.Mth;
+ import net.minecraft.util.SimpleBitStorage;
+@@ -27,20 +26,11 @@ public class Heightmap {
+     private static final Logger LOGGER = LogUtils.getLogger();
+     private static final Predicate<BlockState> NOT_AIR = input -> !input.isAir();
+     private static final Predicate<BlockState> MATERIAL_MOTION_BLOCKING = state -> state.is(BlockTags.BLOCKS_MOTION_IN_HEIGHTMAP);
+-    private final BitStorage data;
++    private final SimpleBitStorage data; // Canvas - reduce chunk memory - concrete type for direct calls
+     public final Predicate<BlockState> isOpaque;
+     private final ChunkAccess chunk;
+-    // Paper start - optimise heightmap access
+-    private static final ThreadLocal<int[]> TEMP_ARRAY = ThreadLocal.withInitial(() -> {
+-        return new int[16*16];
+-    });
+-
+-    // note: as it stands, max block height is currently 4096
+-    //       this will fit inside char
+-    //       additionally, for normal worlds (height = 384 or 256) the number of
+-    //       bytes used in the storage is 296 compared to this (512)
+-    private final char[] heightmapRaw = new char[16*16];
+-    // Paper end - optimise heightmap access
++    // Canvas - reduce chunk memory - do not keep the values a second time as char[256] (528 bytes, 4 heightmaps per chunk);
++    // reading the bit storage is two multiplications and one array access
+ 
+     public Heightmap(final ChunkAccess chunk, final Heightmap.Types heightmapType) {
+         this.isOpaque = heightmapType.isOpaque();
+@@ -128,15 +118,14 @@ public class Heightmap {
+     }
+ 
+     private int getFirstAvailable(final int index) {
+-        return (int)this.heightmapRaw[index] + this.chunk.getMinY(); // Paper - optimise heightmap access
++        return this.data.get(index) + this.chunk.getMinY(); // Canvas - reduce chunk memory
+     }
+ 
+     public void setHeight(final int x, final int z, final int height) {
+         // Paper start - optimise heightmap access
+         final int index = getIndex(x, z);
+         final int value = height - this.chunk.getMinY();
+-        this.data.set(index, value);
+-        this.heightmapRaw[index] = (char)value;
++        this.data.set(index, value); // Canvas - reduce chunk memory
+         // Paper end - optimise heightmap access
+     }
+ 
+@@ -144,13 +133,7 @@ public class Heightmap {
+         long[] rawData = this.data.getRaw();
+         if (rawData.length == data.length) {
+             System.arraycopy(data, 0, rawData, 0, data.length);
+-            // Paper start - optimise heightmap access
+-            final int[] tmp = TEMP_ARRAY.get();
+-            this.data.unpack(tmp);
+-            for (int i = 0, len = tmp.length; i < len; ++i) {
+-                this.heightmapRaw[i] = (char)tmp[i];
+-            }
+-            // Paper end - optimise heightmap access
++            // Canvas - reduce chunk memory
+         } else {
+             LOGGER.warn("Ignoring heightmap data for chunk {}, size does not match; expected: {}, got: {}", chunk.getPos(), rawData.length, data.length);
+             primeHeightmaps(chunk, EnumSet.of(type));
+diff --git a/net/minecraft/world/ticks/LevelChunkTicks.java b/net/minecraft/world/ticks/LevelChunkTicks.java
+index 551f005e34856e34c0139fa8a7026846d1efdaf9..476f7e4a4d850de1ef965d00d6e6fec258af048c 100644
+--- a/net/minecraft/world/ticks/LevelChunkTicks.java
++++ b/net/minecraft/world/ticks/LevelChunkTicks.java
+@@ -16,9 +16,9 @@ import org.jspecify.annotations.Nullable;
+ 
+ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableTickContainer<T>, ca.spottedleaf.moonrise.patches.chunk_system.ticks.ChunkSystemLevelChunkTicks { // Paper - rewrite chunk system
+     private static final Comparator<ScheduledTick<?>> SUB_TICK_ORDERING = Comparator.comparingLong(ScheduledTick::subTickOrder);
+-    private final Queue<ScheduledTick<T>> tickQueue = new PriorityQueue<>(ScheduledTick.DRAIN_ORDER);
++    private final Queue<ScheduledTick<T>> tickQueue = new PriorityQueue<>(1, ScheduledTick.DRAIN_ORDER); // Canvas - reduce chunk memory
+     private @Nullable List<SavedTick<T>> pendingTicks;
+-    private final Set<ScheduledTick<?>> ticksPerPosition = new ObjectOpenCustomHashSet<>(ScheduledTick.UNIQUE_TICK_HASH);
++    private final Set<ScheduledTick<?>> ticksPerPosition = new ObjectOpenCustomHashSet<>(0, ScheduledTick.UNIQUE_TICK_HASH); // Canvas - reduce chunk memory
+     private @Nullable BiConsumer<LevelChunkTicks<T>, ScheduledTick<T>> onTickAdded;
+ 
+     // Paper start - rewrite chunk system
+diff --git a/net/minecraft/world/ticks/ProtoChunkTicks.java b/net/minecraft/world/ticks/ProtoChunkTicks.java
+index 468e91d8db40e3ccc397e38255d83ce4f23f3d59..d11698847e5037fcc1ea4e20a83c1f72bbb9afda 100644
+--- a/net/minecraft/world/ticks/ProtoChunkTicks.java
++++ b/net/minecraft/world/ticks/ProtoChunkTicks.java
+@@ -8,7 +8,7 @@ import net.minecraft.core.BlockPos;
+ 
+ public class ProtoChunkTicks<T> implements TickContainerAccess<T>, SerializableTickContainer<T> {
+     private final List<SavedTick<T>> ticks = Lists.newArrayList();
+-    private final Set<SavedTick<?>> ticksPerPosition = new ObjectOpenCustomHashSet<>(SavedTick.UNIQUE_TICK_HASH);
++    private final Set<SavedTick<?>> ticksPerPosition = new ObjectOpenCustomHashSet<>(0, SavedTick.UNIQUE_TICK_HASH); // Canvas - reduce chunk memory
+ 
+     @Override
+     public void schedule(final ScheduledTick<T> tick) {

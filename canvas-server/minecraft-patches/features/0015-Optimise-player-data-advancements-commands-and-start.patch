@@ -1,0 +1,1278 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:00 +0100
+Subject: [PATCH] Optimise player data, advancements, commands and startup
+
+- Share criterion listeners between players and index them by item
+- Write player data, stats and advancements on an ordered IO thread
+- Do not decode map codecs in quadratic time
+- Load player advancements faster
+- Read the files of joining players off the tick threads
+- Skip event objects and scoreboard scans nobody asked for
+- Write the user cache once for many logins
+- Share equal face shapes between block states
+- Never leave partially written saved data and user lists behind
+- Load player files on the calling thread for custom player data storages
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/com/mojang/serialization/codecs/BaseMapCodec.java b/com/mojang/serialization/codecs/BaseMapCodec.java
+index 89835b648672a0856f875c59dacf89af56ca36e6..dc3ba12b4d4a1b58d9791fe685edb0946ca1cfd2 100644
+--- a/com/mojang/serialization/codecs/BaseMapCodec.java
++++ b/com/mojang/serialization/codecs/BaseMapCodec.java
+@@ -11,7 +11,7 @@ import com.mojang.serialization.DynamicOps;
+ import com.mojang.serialization.Lifecycle;
+ import com.mojang.serialization.MapLike;
+ import com.mojang.serialization.RecordBuilder;
+-import it.unimi.dsi.fastutil.objects.Object2ObjectArrayMap;
++import it.unimi.dsi.fastutil.objects.Object2ObjectLinkedOpenHashMap;
+ import it.unimi.dsi.fastutil.objects.Object2ObjectMap;
+ 
+ import java.util.Map;
+@@ -24,14 +24,14 @@ public interface BaseMapCodec<K, V> {
+     Codec<V> elementCodec();
+ 
+     default <T> DataResult<Map<K, V>> decode(final DynamicOps<T> ops, final MapLike<T> input) {
+-        final Object2ObjectMap<K, V> read = new Object2ObjectArrayMap<>();
++        final Object2ObjectMap<K, V> read = new Object2ObjectLinkedOpenHashMap<>(4); // Canvas - do not search every previous entry for each entry - was Object2ObjectArrayMap, same order
+         final Stream.Builder<Pair<T, T>> failed = Stream.builder();
+ 
+         final DataResult<Unit> result = input.entries().reduce(
+             DataResult.success(Unit.INSTANCE, Lifecycle.stable()),
+             (r, pair) -> {
+-                final DataResult<K> key = keyCodec().parse(ops, pair.getFirst());
+-                final DataResult<V> value = elementCodec().parse(ops, pair.getSecond());
++                final DataResult<K> key = this.keyCodec().parse(ops, pair.getFirst());
++                final DataResult<V> value = this.elementCodec().parse(ops, pair.getSecond());
+ 
+                 final DataResult<Pair<K, V>> entryResult = key.apply2stable(Pair::of, value);
+                 final Optional<Pair<K, V>> entry = entryResult.resultOrPartial();
+@@ -59,7 +59,7 @@ public interface BaseMapCodec<K, V> {
+ 
+     default <T> RecordBuilder<T> encode(final Map<K, V> input, final DynamicOps<T> ops, final RecordBuilder<T> prefix) {
+         for (final Map.Entry<K, V> entry : input.entrySet()) {
+-            prefix.add(keyCodec().encodeStart(ops, entry.getKey()), elementCodec().encodeStart(ops, entry.getValue()));
++            prefix.add(this.keyCodec().encodeStart(ops, entry.getKey()), this.elementCodec().encodeStart(ops, entry.getValue()));
+         }
+         return prefix;
+     }
+diff --git a/net/minecraft/advancements/AdvancementProgress.java b/net/minecraft/advancements/AdvancementProgress.java
+index b6ca9b6303a8201bdbbc7c224998fdad9dff8a4f..8f0f8b4423a3ff824a055183b9539e065752c7d0 100644
+--- a/net/minecraft/advancements/AdvancementProgress.java
++++ b/net/minecraft/advancements/AdvancementProgress.java
+@@ -26,8 +26,62 @@ import org.jspecify.annotations.Nullable;
+ 
+ public class AdvancementProgress implements Comparable<AdvancementProgress> {
+     private static final DateTimeFormatter OBTAINED_TIME_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss Z", Locale.ROOT);
+-    private static final Codec<Instant> OBTAINED_TIME_CODEC = ExtraCodecs.temporalCodec(OBTAINED_TIME_FORMAT)
++    // Canvas start - faster advancement loading
++    private static final Codec<Instant> SLOW_OBTAINED_TIME_CODEC = ExtraCodecs.temporalCodec(OBTAINED_TIME_FORMAT)
+         .xmap(Instant::from, instant -> instant.atZone(ZoneId.systemDefault()));
++    private static final Codec<Instant> OBTAINED_TIME_CODEC = Codec.of(SLOW_OBTAINED_TIME_CODEC, new com.mojang.serialization.Decoder<>() {
++        @Override
++        public <T> com.mojang.serialization.DataResult<com.mojang.datafixers.util.Pair<Instant, T>> decode(final com.mojang.serialization.DynamicOps<T> ops, final T input) {
++            final Instant parsed = ops.getStringValue(input).result().map(AdvancementProgress::canvas$parseObtainedTime).orElse(null);
++            return parsed == null
++                ? SLOW_OBTAINED_TIME_CODEC.decode(ops, input)
++                : com.mojang.serialization.DataResult.success(com.mojang.datafixers.util.Pair.of(parsed, ops.empty()));
++        }
++    });
++
++    /**
++     * Parses exactly what {@link #OBTAINED_TIME_FORMAT} writes: {@code 2026-01-31 23:59:59 +0100}.
++     *
++     * @return null if the text is not in this form or not a valid time, it is left to the formatter then
++     */
++    private static @Nullable Instant canvas$parseObtainedTime(final String text) {
++        if (text.length() != 25 || text.charAt(4) != '-' || text.charAt(7) != '-' || text.charAt(10) != ' '
++            || text.charAt(13) != ':' || text.charAt(16) != ':' || text.charAt(19) != ' ') {
++            return null;
++        }
++        final char sign = text.charAt(20);
++        final int year = canvas$parseDigits(text, 0, 4);
++        final int month = canvas$parseDigits(text, 5, 7);
++        final int day = canvas$parseDigits(text, 8, 10);
++        final int hour = canvas$parseDigits(text, 11, 13);
++        final int minute = canvas$parseDigits(text, 14, 16);
++        final int second = canvas$parseDigits(text, 17, 19);
++        final int offsetHour = canvas$parseDigits(text, 21, 23);
++        final int offsetMinute = canvas$parseDigits(text, 23, 25);
++        // day 29 to 31 depend on the month
++        if ((sign != '+' && sign != '-') || year < 1 || month < 1 || month > 12 || day < 1
++            || day > 28 && (day > 31 || day > java.time.YearMonth.of(year, month).lengthOfMonth())
++            || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59
++            || offsetHour < 0 || offsetHour > 17 || offsetMinute < 0 || offsetMinute > 59) {
++            return null;
++        }
++        final long offset = (offsetHour * 60L + offsetMinute) * 60L;
++        final long local = java.time.LocalDate.of(year, month, day).toEpochDay() * 86400L + (hour * 60L + minute) * 60L + second;
++        return Instant.ofEpochSecond(sign == '+' ? local - offset : local + offset);
++    }
++
++    private static int canvas$parseDigits(final String text, final int from, final int to) {
++        int value = 0;
++        for (int i = from; i < to; i++) {
++            final int digit = text.charAt(i) - '0';
++            if (digit < 0 || digit > 9) {
++                return -1;
++            }
++            value = value * 10 + digit;
++        }
++        return value;
++    }
++    // Canvas end - faster advancement loading
+     private static final Codec<Map<String, CriterionProgress>> CRITERIA_CODEC = Codec.unboundedMap(Codec.STRING, OBTAINED_TIME_CODEC)
+         .xmap(
+             map -> Util.mapValues((Map<String, Instant>)map, CriterionProgress::new),
+@@ -57,13 +111,26 @@ public class AdvancementProgress implements Comparable<AdvancementProgress> {
+         this.criteria = Maps.newHashMap();
+     }
+ 
++    // Canvas start - write player files off the tick threads
++    public AdvancementProgress canvas$copy() {
++        final Map<String, CriterionProgress> criteria = HashMap.newHashMap(this.criteria.size());
++        this.criteria.forEach((name, progress) -> criteria.put(name, new CriterionProgress(progress.getObtained())));
++        final AdvancementProgress copy = new AdvancementProgress(criteria);
++        copy.requirements = this.requirements;
++        return copy;
++    }
++    // Canvas end - write player files off the tick threads
++
+     public void update(final AdvancementRequirements requirements) {
+         Set<String> names = requirements.names();
+         this.criteria.entrySet().removeIf(entry -> !names.contains(entry.getKey()));
+ 
++        // Canvas start - faster advancement loading - use the names of the advancement as keys, not a copy per player from the saved file
+         for (String name : names) {
+-            this.criteria.putIfAbsent(name, new CriterionProgress());
++            CriterionProgress progress = this.criteria.remove(name);
++            this.criteria.put(name, progress == null ? new CriterionProgress() : progress);
+         }
++        // Canvas end - faster advancement loading
+ 
+         this.requirements = requirements;
+     }
+diff --git a/net/minecraft/advancements/triggers/InventoryChangeTrigger.java b/net/minecraft/advancements/triggers/InventoryChangeTrigger.java
+index 561796881d5d855832e07f2afc71bdb67668ba20..5b208887eee99c8e1450a18f959ce982cb13ddaa 100644
+--- a/net/minecraft/advancements/triggers/InventoryChangeTrigger.java
++++ b/net/minecraft/advancements/triggers/InventoryChangeTrigger.java
+@@ -25,6 +25,24 @@ public class InventoryChangeTrigger extends SimpleCriterionTrigger<InventoryChan
+ 
+     public void trigger(final ServerPlayer player, final Inventory inventory, final ItemStack changedItem) {
+         if (player.level().canvasConfig().disableCriterionTrigger) return; // Canvas - disable criterion trigger config
++        // Canvas start - only visit listeners that can match
++        // most listeners wait for one specific item, and very few look at the number of used slots
++        final int[][] slotCounts = new int[1][];
++        this.canvas$trigger(player, changedItem.isEmpty() ? EMPTY_KEY : changedItem.getItem(), t -> t.canvas$couldMatch(changedItem), t -> {
++            if (t.slots() == InventoryChangeTrigger.TriggerInstance.Slots.ANY) {
++                return t.matches(inventory, changedItem, 0, 0, 0);
++            }
++            if (slotCounts[0] == null) {
++                slotCounts[0] = countSlots(inventory);
++            }
++            return t.matches(inventory, changedItem, slotCounts[0][0], slotCounts[0][1], slotCounts[0][2]);
++        });
++    }
++
++    private static final Object EMPTY_KEY = new Object();
++
++    private static int[] countSlots(final Inventory inventory) {
++        // Canvas end - only visit listeners that can match
+         int slotsFull = 0;
+         int slotsEmpty = 0;
+         int slotsOccupied = 0;
+@@ -41,13 +59,7 @@ public class InventoryChangeTrigger extends SimpleCriterionTrigger<InventoryChan
+             }
+         }
+ 
+-        this.trigger(player, inventory, changedItem, slotsFull, slotsEmpty, slotsOccupied);
+-    }
+-
+-    private void trigger(
+-        final ServerPlayer player, final Inventory inventory, final ItemStack changedItem, final int slotsFull, final int slotsEmpty, final int slotsOccupied
+-    ) {
+-        this.trigger(player, t -> t.matches(inventory, changedItem, slotsFull, slotsEmpty, slotsOccupied));
++        return new int[]{slotsFull, slotsEmpty, slotsOccupied}; // Canvas - only visit listeners that can match
+     }
+ 
+     public record TriggerInstance(
+@@ -85,6 +97,17 @@ public class InventoryChangeTrigger extends SimpleCriterionTrigger<InventoryChan
+             return hasItems(predicates);
+         }
+ 
++        // Canvas start - only visit listeners that can match
++        // false if matches() fails for every stack of this item, whatever its count and components are
++        private boolean canvas$couldMatch(final ItemStack changedItem) {
++            if (this.items.size() != 1) {
++                return true;
++            }
++            final Optional<HolderSet<net.minecraft.world.item.Item>> wanted = this.items.get(0).items();
++            return !changedItem.isEmpty() && (wanted.isEmpty() || changedItem.is(wanted.get()));
++        }
++        // Canvas end - only visit listeners that can match
++
+         public boolean matches(final Inventory inventory, final ItemStack changedItem, final int slotsFull, final int slotsEmpty, final int slotsOccupied) {
+             if (!this.slots.matches(slotsFull, slotsEmpty, slotsOccupied)) {
+                 return false;
+diff --git a/net/minecraft/advancements/triggers/RecipeUnlockedTrigger.java b/net/minecraft/advancements/triggers/RecipeUnlockedTrigger.java
+index de9974e3182765472d989443d82474bf0a7589fc..14c6cb3e5dd56461efff63d7fed34c296bdd136c 100644
+--- a/net/minecraft/advancements/triggers/RecipeUnlockedTrigger.java
++++ b/net/minecraft/advancements/triggers/RecipeUnlockedTrigger.java
+@@ -18,7 +18,10 @@ public class RecipeUnlockedTrigger extends SimpleCriterionTrigger<RecipeUnlocked
+ 
+     public void trigger(final ServerPlayer player, final RecipeHolder<?> recipe) {
+         if (player.level().canvasConfig().disableCriterionTrigger) return; // Canvas - disable criterion trigger config
+-        this.trigger(player, t -> t.matches(recipe));
++        // Canvas start - only visit listeners that can match
++        final java.util.function.Predicate<RecipeUnlockedTrigger.TriggerInstance> matcher = t -> t.matches(recipe);
++        this.canvas$trigger(player, recipe.id(), matcher, matcher);
++        // Canvas end - only visit listeners that can match
+     }
+ 
+     public static Criterion<RecipeUnlockedTrigger.TriggerInstance> unlocked(final Holder<Recipe<?>> recipe) {
+diff --git a/net/minecraft/advancements/triggers/SimpleCriterionTrigger.java b/net/minecraft/advancements/triggers/SimpleCriterionTrigger.java
+index 855cfc9a359d9c74a30d0b5e5ce5a926bff33cac..576fa5beee5aba2922bbd10db2d70d87657c7bdd 100644
+--- a/net/minecraft/advancements/triggers/SimpleCriterionTrigger.java
++++ b/net/minecraft/advancements/triggers/SimpleCriterionTrigger.java
+@@ -23,10 +23,36 @@ public abstract class SimpleCriterionTrigger<T extends SimpleCriterionTrigger.Si
+         PlayerAdvancements advancements = player.getAdvancements();
+         Map<PlayerAdvancements.TriggerInstanceKey, T> listenersForType = advancements.getTriggerMapForType(this);
+         if (listenersForType != null && !listenersForType.isEmpty()) {
++            // Canvas start - only visit listeners that can match
++            this.canvas$trigger(player, advancements, listenersForType.entrySet(), matcher);
++        }
++    }
++
++    /**
++     * Same as {@link #trigger(ServerPlayer, Predicate)}, but listeners for which {@code couldMatch} is false are skipped without being tested.
++     *
++     * @param key        identifies the triggering object, equal keys must yield equal results for couldMatch
++     * @param couldMatch may only depend on the key, the listener and registry tags
++     */
++    protected final void canvas$trigger(final ServerPlayer player, final Object key, final Predicate<? super T> couldMatch, final Predicate<T> matcher) {
++        if (player.level().canvasConfig().disableCriterionTrigger) return; // Canvas - disable criterion trigger config
++        ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(player, "Cannot trigger criterion async"); // Canvas - region threading
++        final PlayerAdvancements advancements = player.getAdvancements();
++        final Map<PlayerAdvancements.TriggerInstanceKey, T> listenersForType = advancements.getTriggerMapForType(this);
++        if (listenersForType instanceof io.canvasmc.canvas.advancement.SharedCriterionListeners.View<T> view) {
++            this.canvas$trigger(player, advancements, view.candidates(key, couldMatch), matcher);
++        } else if (listenersForType != null) {
++            this.canvas$trigger(player, advancements, listenersForType.entrySet(), matcher);
++        }
++    }
++
++    private void canvas$trigger(final ServerPlayer player, final PlayerAdvancements advancements, final java.util.Collection<Entry<PlayerAdvancements.TriggerInstanceKey, T>> listeners, final Predicate<T> matcher) {
++        if (!listeners.isEmpty()) {
++            // Canvas end - only visit listeners that can match
+             LootContext playerContext = null; // EntityPredicate.createContext(player, player); // Paper - Perf: lazily create LootContext for criterions
+             List<PlayerAdvancements.TriggerInstanceKey> matchedConditions = null;
+ 
+-            for (Entry<PlayerAdvancements.TriggerInstanceKey, T> entry : listenersForType.entrySet()) {
++            for (Entry<PlayerAdvancements.TriggerInstanceKey, T> entry : listeners) { // Canvas - only visit listeners that can match
+                 T value = entry.getValue();
+                 if (matcher.test(value)) {
+                     Optional<Holder<LootItemCondition>> predicate = value.player();
+diff --git a/net/minecraft/core/Holder.java b/net/minecraft/core/Holder.java
+index 72582907823feecd39ba89e47e818d5a6b8e9051..14abda3240da9a2cbe29068bee4a602a3f91066a 100644
+--- a/net/minecraft/core/Holder.java
++++ b/net/minecraft/core/Holder.java
+@@ -253,6 +253,7 @@ public sealed interface Holder<T> permits Holder.Direct, Holder.Reference {
+ 
+         void bindTags(final Collection<TagKey<T>> tags) {
+             this.tags = it.unimi.dsi.fastutil.objects.ReferenceSets.unmodifiable(new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>(tags)); // Paper - use reference set because TagKey are interned
++            io.canvasmc.canvas.util.TagBindings.changed(); // Canvas - share criterion listeners
+         }
+ 
+         public void bindComponents(final DataComponentMap components) {
+diff --git a/net/minecraft/core/HolderSet.java b/net/minecraft/core/HolderSet.java
+index 863f011a9d96dc059659ccd0c0cfc2c09a52ac56..62854b4501e3a6ded9759762e8a2f03643fd0468 100644
+--- a/net/minecraft/core/HolderSet.java
++++ b/net/minecraft/core/HolderSet.java
+@@ -174,6 +174,7 @@ public interface HolderSet<T> extends Iterable<Holder<T>> {
+         void bind(final List<Holder<T>> contents) {
+             this.contents = List.copyOf(contents);
+             this.typedKeys = null; // Paper - reset if tag is re-bound
++            io.canvasmc.canvas.util.TagBindings.changed(); // Canvas - share criterion listeners
+         }
+ 
+         public TagKey<T> key() {
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index e39a7ce17c424764aa09cf0feda72ec2fc52e0d2..bf944d915d82c9749a4080da7867538196af4ca5 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1125,6 +1125,11 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     }
+     public void stopPart2() {
+     // Folia end - region threading
++        // Canvas start - write player files off the tick threads
++        LOGGER.info("Waiting for all player files to be written...");
++        io.canvasmc.canvas.storage.OrderedFileWriter.PLAYER_DATA.flush();
++        LOGGER.info("All player files are written");
++        // Canvas end - write player files off the tick threads
+         this.savedDataStorage.close();
+         this.resources.close();
+ 
+diff --git a/net/minecraft/server/PlayerAdvancements.java b/net/minecraft/server/PlayerAdvancements.java
+index a5a771e95d2eb90340c08214f14b075129b60efc..edde02d910c976a19f5894a73b678ac18877cf1d 100644
+--- a/net/minecraft/server/PlayerAdvancements.java
++++ b/net/minecraft/server/PlayerAdvancements.java
+@@ -52,7 +52,7 @@ public class PlayerAdvancements {
+     private final PlayerList playerList;
+     private final Path playerSavePath;
+     private AdvancementTree tree;
+-    private final Map<AdvancementHolder, AdvancementProgress> progress = new LinkedHashMap<>();
++    private final Map<AdvancementHolder, AdvancementProgress> progress = java.util.Collections.synchronizedMap(new LinkedHashMap<>()); // Canvas - share criterion listeners - progress is started on demand, plugins may query it from other threads
+     private final Set<AdvancementHolder> visible = new HashSet<>();
+     private final Set<AdvancementHolder> progressChanged = new HashSet<>();
+     private final Set<AdvancementNode> rootsToUpdate = new HashSet<>();
+@@ -65,15 +65,54 @@ public class PlayerAdvancements {
+     public PlayerAdvancements(
+         final DataFixer dataFixer, final PlayerList playerList, final ServerAdvancementManager manager, final Path playerSavePath, final ServerPlayer player
+     ) {
++        // Canvas start - load player files off the tick threads
++        this(dataFixer, playerList, manager, playerSavePath, player, null);
++    }
++
++    public PlayerAdvancements(
++        final DataFixer dataFixer, final PlayerList playerList, final ServerAdvancementManager manager, final Path playerSavePath, final ServerPlayer player,
++        final PlayerAdvancements.@Nullable Data preloaded
++    ) {
++        this.canvas$preloaded = preloaded;
++        // Canvas end - load player files off the tick threads
+         this.playerList = playerList;
+         this.playerSavePath = playerSavePath;
+         this.player = player;
+         this.tree = manager.tree();
+-        int defaultVersion = 1343;
+-        this.codec = DataFixTypes.ADVANCEMENTS.wrapCodec(PlayerAdvancements.Data.CODEC, dataFixer, 1343);
++        this.codec = canvas$createCodec(dataFixer); // Canvas - load player files off the tick threads
+         this.load(manager);
+     }
+ 
++    // Canvas start - load player files off the tick threads
++    private PlayerAdvancements.@Nullable Data canvas$preloaded; // only for the initial load
++
++    private static Codec<PlayerAdvancements.Data> canvas$createCodec(final DataFixer dataFixer) {
++        int defaultVersion = 1343;
++        return DataFixTypes.ADVANCEMENTS.wrapCodec(PlayerAdvancements.Data.CODEC, dataFixer, 1343);
++    }
++
++    /**
++     * @return null if there is no file or if it can't be read, the constructor deals with that
++     */
++    public static PlayerAdvancements.@Nullable Data canvas$preload(final DataFixer dataFixer, final Path file) {
++        try {
++            return canvas$read(canvas$createCodec(dataFixer), file);
++        } catch (IOException | JsonParseException ignored) {
++            return null;
++        }
++    }
++
++    private static PlayerAdvancements.@Nullable Data canvas$read(final Codec<PlayerAdvancements.Data> codec, final Path file) throws IOException {
++        try (java.io.InputStream input = WRITER.read(file)) {
++            if (input == null) {
++                return null;
++            }
++            JsonElement json = StrictJsonParser.parse(new java.io.BufferedReader(new java.io.InputStreamReader(input, StandardCharsets.UTF_8.newDecoder())));
++            return codec.parse(JsonOps.INSTANCE, json).getOrThrow(JsonParseException::new);
++        }
++    }
++    // Canvas end - load player files off the tick threads
++
+     public void setPlayer(final ServerPlayer player) {
+         this.player = player;
+     }
+@@ -94,53 +133,63 @@ public class PlayerAdvancements {
+         this.load(manager);
+     }
+ 
+-    private void registerListeners(final ServerAdvancementManager manager) {
+-        for (AdvancementHolder advancement : manager.getAllAdvancements()) {
+-            this.registerListeners(advancement);
+-        }
++    // Canvas start - share criterion listeners
++    // Advancements without progress have no entry in this.progress (see getOrStartProgress) and use the shared listeners
++    private void registerListeners(final io.canvasmc.canvas.advancement.SharedCriterionListeners shared) {
++        shared.registerAll(this.activeTriggers);
++        this.progress.forEach((advancement, progress) -> this.unregisterListeners(advancement));
+     }
+ 
+-    private void checkForAutomaticTriggers(final ServerAdvancementManager manager) {
+-        for (AdvancementHolder holder : manager.getAllAdvancements()) {
+-            Advancement advancement = holder.value();
+-            if (advancement.criteria().isEmpty()) {
+-                this.award(holder, "");
+-                advancement.rewards().grant(this.player);
+-            }
++    private void checkForAutomaticTriggers(final io.canvasmc.canvas.advancement.SharedCriterionListeners shared) {
++        for (AdvancementHolder holder : shared.withoutCriteria()) {
++            this.award(holder, "");
++            holder.value().rewards().grant(this.player);
+         }
+     }
++    // Canvas end - share criterion listeners
+ 
+     private void load(final ServerAdvancementManager manager) {
+-        if (Files.isRegularFile(this.playerSavePath)) {
+-            try (Reader reader = Files.newBufferedReader(this.playerSavePath, StandardCharsets.UTF_8)) {
+-                JsonElement json = StrictJsonParser.parse(reader);
+-                PlayerAdvancements.Data data = this.codec.parse(JsonOps.INSTANCE, json).getOrThrow(JsonParseException::new);
++        // Canvas start - write player files off the tick threads
++        try {
++            PlayerAdvancements.Data data = this.canvas$preloaded != null ? this.canvas$preloaded : canvas$read(this.codec, this.playerSavePath);
++            this.canvas$preloaded = null;
++            if (data != null) {
+                 this.applyFrom(manager, data);
+-            } catch (IOException | JsonIOException e) {
+-                LOGGER.error("Couldn't access player advancements in {}", this.playerSavePath, e);
+-            } catch (JsonParseException e) {
+-                LOGGER.error("Couldn't parse player advancements in {}", this.playerSavePath, e);
+             }
++        } catch (IOException | JsonIOException e) {
++            LOGGER.error("Couldn't access player advancements in {}", this.playerSavePath, e);
++        } catch (JsonParseException e) {
++            LOGGER.error("Couldn't parse player advancements in {}", this.playerSavePath, e);
+         }
++        // Canvas end - write player files off the tick threads
+ 
+-        this.checkForAutomaticTriggers(manager);
+-        this.registerListeners(manager);
++        // Canvas start - share criterion listeners
++        final io.canvasmc.canvas.advancement.SharedCriterionListeners shared = manager.canvas$getSharedListeners();
++        this.checkForAutomaticTriggers(shared);
++        this.registerListeners(shared);
++        // Canvas end - share criterion listeners
+     }
+ 
+-    public void save() {
+-        if (org.spigotmc.SpigotConfig.disableAdvancementSaving) return; // Spigot
+-        JsonElement json = this.codec.encodeStart(JsonOps.INSTANCE, this.asData()).getOrThrow();
++    // Canvas start - write player files off the tick threads
++    private static final io.canvasmc.canvas.storage.OrderedFileWriter WRITER = io.canvasmc.canvas.storage.OrderedFileWriter.PLAYER_DATA;
+ 
+-        try {
+-            FileUtil.createDirectoriesSafe(this.playerSavePath.getParent());
++    public void save() {
++        this.canvas$saveAsync();
++        WRITER.await(this.playerSavePath);
++    }
+ 
+-            try (Writer outputWriter = Files.newBufferedWriter(this.playerSavePath, StandardCharsets.UTF_8)) {
+-                GSON.toJson(json, GSON.newJsonWriter(outputWriter));
+-            }
+-        } catch (IOException | JsonIOException e) {
+-            LOGGER.error("Couldn't save player advancements to {}", this.playerSavePath, e);
+-        }
++    /**
++     * Like {@link #save()}, but the file is not necessarily written on return. New instances always see the saved state.
++     */
++    public void canvas$saveAsync() {
++        if (org.spigotmc.SpigotConfig.disableAdvancementSaving) return; // Spigot
++        final PlayerAdvancements.Data snapshot = this.asData();
++        WRITER.submit(this.playerSavePath, 256L * snapshot.map().size(), () -> {
++            JsonElement json = this.codec.encodeStart(JsonOps.INSTANCE, snapshot).getOrThrow();
++            return GSON.toJson(json).getBytes(StandardCharsets.UTF_8);
++        }, content -> io.canvasmc.canvas.storage.OrderedFileWriter.replace(this.playerSavePath, content));
+     }
++    // Canvas end - write player files off the tick threads
+ 
+     private void applyFrom(final ServerAdvancementManager manager, final PlayerAdvancements.Data data) {
+         data.forEach((id, progress) -> {
+@@ -160,7 +209,7 @@ public class PlayerAdvancements {
+         Map<Identifier, AdvancementProgress> map = new LinkedHashMap<>();
+         this.progress.forEach((advancement, progress) -> {
+             if (progress.hasProgress()) {
+-                map.put(advancement.id(), progress);
++                map.put(advancement.id(), progress.canvas$copy()); // Canvas - write player files off the tick threads
+             }
+         });
+         return new PlayerAdvancements.Data(map);
+@@ -279,7 +328,7 @@ public class PlayerAdvancements {
+ 
+             for (AdvancementHolder holder : this.progressChanged) {
+                 if (this.visible.contains(holder)) {
+-                    progress.put(holder.id(), this.progress.get(holder));
++                    progress.put(holder.id(), this.getOrStartProgress(holder)); // Canvas - share criterion listeners
+                 }
+             }
+ 
+@@ -309,29 +358,39 @@ public class PlayerAdvancements {
+     }
+ 
+     public AdvancementProgress getOrStartProgress(final AdvancementHolder advancement) {
++        // Canvas start - share criterion listeners
+         AdvancementProgress progress = this.progress.get(advancement);
+         if (progress == null) {
+-            progress = new AdvancementProgress();
+-            this.startProgress(advancement, progress);
++            progress = this.progress.computeIfAbsent(advancement, holder -> {
++                final AdvancementProgress started = new AdvancementProgress();
++                started.update(holder.value().requirements());
++                return started;
++            });
+         }
++        // Canvas end - share criterion listeners
+ 
+         return progress;
+     }
+ 
++    // Canvas start - share criterion listeners
++    private boolean canvas$isDone(final AdvancementHolder advancement) {
++        final AdvancementProgress progress = this.progress.get(advancement);
++        return progress != null && progress.isDone(); // without any completed criterion an advancement is never done
++    }
++    // Canvas end - share criterion listeners
++
+     private void startProgress(final AdvancementHolder holder, final AdvancementProgress progress) {
+         progress.update(holder.value().requirements());
+         this.progress.put(holder, progress);
+     }
+ 
+     private void updateTreeVisibility(final AdvancementNode root, final Set<AdvancementNode> added, final Set<Identifier> removed) {
+-        AdvancementVisibilityEvaluator.evaluateVisibility(root, node -> this.getOrStartProgress(node.holder()).isDone(), (node, shouldBeVisible) -> {
++        AdvancementVisibilityEvaluator.evaluateVisibility(root, node -> this.canvas$isDone(node.holder()), (node, shouldBeVisible) -> { // Canvas - share criterion listeners
+             AdvancementHolder advancement = node.holder();
+             if (shouldBeVisible) {
+                 if (this.visible.add(advancement)) {
+                     added.add(node);
+-                    if (this.progress.containsKey(advancement)) {
+-                        this.progressChanged.add(advancement);
+-                    }
++                    this.progressChanged.add(advancement); // Canvas - share criterion listeners - every visited advancement had its progress started
+                 }
+             } else if (this.visible.remove(advancement)) {
+                 removed.add(advancement.id());
+@@ -361,12 +420,18 @@ public class PlayerAdvancements {
+         }
+     }
+ 
+-    private record Data(Map<Identifier, AdvancementProgress> map) {
++    public record Data(Map<Identifier, AdvancementProgress> map) { // Canvas - load player files off the tick threads - private -> public
+         public static final Codec<PlayerAdvancements.Data> CODEC = Codec.unboundedMap(Identifier.CODEC, AdvancementProgress.CODEC)
+             .xmap(PlayerAdvancements.Data::new, PlayerAdvancements.Data::map);
+ 
+         public void forEach(final BiConsumer<Identifier, AdvancementProgress> consumer) {
+-            this.map.entrySet().stream().sorted(Entry.comparingByValue()).forEach(entry -> consumer.accept(entry.getKey(), entry.getValue()));
++            // Canvas start - faster advancement loading - same order as Entry.comparingByValue(), but only look for the date once per entry
++            record Dated(Entry<Identifier, AdvancementProgress> entry, java.time.@Nullable Instant date) {}
++            this.map.entrySet().stream()
++                .map(entry -> new Dated(entry, entry.getValue().getFirstProgressDate()))
++                .sorted(java.util.Comparator.comparing(Dated::date, java.util.Comparator.nullsLast(java.util.Comparator.naturalOrder())))
++                .forEach(dated -> consumer.accept(dated.entry().getKey(), dated.entry().getValue()));
++            // Canvas end - faster advancement loading
+         }
+     }
+ 
+diff --git a/net/minecraft/server/ServerAdvancementManager.java b/net/minecraft/server/ServerAdvancementManager.java
+index b9c4ae19fc4c7a5921eaea2ace0aa432371a4478..991a3790f241522dbc305d9fdda3cdfdddca5b60 100644
+--- a/net/minecraft/server/ServerAdvancementManager.java
++++ b/net/minecraft/server/ServerAdvancementManager.java
+@@ -61,4 +61,18 @@ public class ServerAdvancementManager {
+     public Collection<AdvancementHolder> getAllAdvancements() {
+         return this.advancements.values();
+     }
++
++    // Canvas start - share criterion listeners
++    private volatile io.canvasmc.canvas.advancement.@Nullable SharedCriterionListeners canvas$sharedListeners;
++
++    public io.canvasmc.canvas.advancement.SharedCriterionListeners canvas$getSharedListeners() {
++        final Collection<AdvancementHolder> advancements = this.getAllAdvancements();
++        io.canvasmc.canvas.advancement.SharedCriterionListeners shared = this.canvas$sharedListeners;
++        // plugins replace or modify the advancement map
++        if (shared == null || !shared.isFor(advancements)) {
++            this.canvas$sharedListeners = shared = new io.canvasmc.canvas.advancement.SharedCriterionListeners(advancements);
++        }
++        return shared;
++    }
++    // Canvas end - share criterion listeners
+ }
+diff --git a/net/minecraft/server/network/config/PrepareSpawnTask.java b/net/minecraft/server/network/config/PrepareSpawnTask.java
+index 1f3106fa8e51f2df8fb518ed670f36a7b83936cd..50a1b293671703d91cbe4150b460701f4b281f43 100644
+--- a/net/minecraft/server/network/config/PrepareSpawnTask.java
++++ b/net/minecraft/server/network/config/PrepareSpawnTask.java
+@@ -17,6 +17,8 @@ import net.minecraft.server.level.progress.LevelLoadListener;
+ import net.minecraft.server.network.CommonListenerCookie;
+ import net.minecraft.server.network.ConfigurationTask;
+ import net.minecraft.server.players.NameAndId;
++import net.minecraft.server.players.PlayerList;
++import net.minecraft.nbt.CompoundTag;
+ import net.minecraft.util.ProblemReporter;
+ import net.minecraft.world.level.ChunkPos;
+ import net.minecraft.world.level.storage.LevelData;
+@@ -50,12 +52,30 @@ public class PrepareSpawnTask implements ConfigurationTask {
+         this.loadListener = LevelLoadListener.noop(); // Paper - per level load listener - this is already a no-op on dedicated server, but we moved it to Level
+     }
+ 
++    // Canvas start - load player files off the tick threads
++    private io.canvasmc.canvas.storage.@Nullable LoginData loginData;
++
+     @Override
+     public void start(final Consumer<Packet<?>> connection) {
++        // plugins that brought their own implementation expect to be called on this thread
++        final java.util.concurrent.Executor executor = this.server.getPlayerList().playerIo.getClass() == net.minecraft.world.level.storage.PlayerDataStorage.class
++            ? net.minecraft.util.Util.ioPool() : Runnable::run;
++        this.state = new PrepareSpawnTask.Loading(CompletableFuture.supplyAsync(() -> io.canvasmc.canvas.storage.LoginData.load(this.server, this.nameAndId), executor));
++    }
++
++    private final class Loading implements PrepareSpawnTask.State {
++        private final CompletableFuture<io.canvasmc.canvas.storage.LoginData> future;
++
++        private Loading(final CompletableFuture<io.canvasmc.canvas.storage.LoginData> future) {
++            this.future = future;
++        }
++    }
++
++    private void prepare(final io.canvasmc.canvas.storage.LoginData loginData) {
++        this.loginData = loginData;
+         try (ProblemReporter.ScopedCollector reporter = new ProblemReporter.ScopedCollector(LOGGER)) {
+-            Optional<ValueInput> loadedData = this.server
+-                .getPlayerList()
+-                .loadPlayerData(this.nameAndId)
++            Optional<ValueInput> loadedData = loginData.peekData()
++            // Canvas end - load player files off the tick threads
+                 .map(tag -> TagValueInput.create(reporter, this.server.registryAccess(), tag));
+             // Paper start - move logic in Entity to here, to use bukkit supplied world UUID & reset to main world spawn if no valid world is found
+             this.newPlayer = loadedData.isEmpty(); // New players don't have saved data!
+@@ -144,6 +164,14 @@ public class PrepareSpawnTask implements ConfigurationTask {
+ 
+     @Override
+     public boolean tick() {
++        // Canvas start - load player files off the tick threads
++        if (this.state instanceof PrepareSpawnTask.Loading loading) {
++            if (!loading.future.isDone()) {
++                return false;
++            }
++            this.prepare(loading.future.join());
++        }
++        // Canvas end - load player files off the tick threads
+         return switch (this.state) {
+             case null -> false;
+             case PrepareSpawnTask.Preparing preparing -> {
+@@ -208,6 +236,7 @@ public class PrepareSpawnTask implements ConfigurationTask {
+         }
+ 
+         this.state = null;
++        this.loginData = null; // Canvas - load player files off the tick threads
+     }
+ 
+     @Override
+@@ -365,7 +394,11 @@ public class PrepareSpawnTask implements ConfigurationTask {
+                 player.updateOptionsNoEvents(cookie.clientInformation());
+                 player.setServerLevel(this.spawnLevel);
+             } else {
+-                player = new ServerPlayer(PrepareSpawnTask.this.server, this.spawnLevel, cookie.gameProfile(), cookie.clientInformation());
++                // Canvas start - load player files off the tick threads
++                final java.util.function.Supplier<ServerPlayer> constructor = () -> new ServerPlayer(PrepareSpawnTask.this.server, this.spawnLevel, cookie.gameProfile(), cookie.clientInformation());
++                final io.canvasmc.canvas.storage.LoginData loginData = PrepareSpawnTask.this.loginData;
++                player = loginData == null ? constructor.get() : PrepareSpawnTask.this.server.getPlayerList().canvas$createPlayer(cookie.gameProfile().id(), loginData, constructor);
++                // Canvas end - load player files off the tick threads
+             }
+             // Paper end - configuration api - possibly use legacy saved server player instance
+             PrepareSpawnTask.this.listener.paperConnection.applyPendingEntityId(player); // Paper - internal entity id api - possibly override player network id if plugins used internal API to configure it.
+@@ -376,14 +409,19 @@ public class PrepareSpawnTask implements ConfigurationTask {
+             // Folia end - region threading - split out createPlayer and spawn
+ 
+             try (ProblemReporter.ScopedCollector reporter = new ProblemReporter.ScopedCollector(player.problemPath(), PrepareSpawnTask.LOGGER)) {
+-                Optional<ValueInput> input = PrepareSpawnTask.this.server
+-                    .getPlayerList()
+-                    .loadPlayerData(PrepareSpawnTask.this.nameAndId)
++                // Canvas start - load player files off the tick threads
++                final PlayerList playerList = PrepareSpawnTask.this.server.getPlayerList();
++                final io.canvasmc.canvas.storage.LoginData loginData = PrepareSpawnTask.this.loginData;
++                PrepareSpawnTask.this.loginData = null;
++                Optional<CompoundTag> data = loginData == null ? null : loginData.takeData(playerList.playerIo);
++                if (data == null) data = playerList.loadPlayerData(PrepareSpawnTask.this.nameAndId);
++                Optional<ValueInput> input = data
++                    // Canvas end - load player files off the tick threads
+                     // CraftBukkit start
+                     .map(tag -> {
+                         org.bukkit.craftbukkit.entity.CraftPlayer craftPlayer = player.getBukkitEntity();
+                         // Only update first played if it is older than the one we have
+-                        long modified = new java.io.File(PrepareSpawnTask.this.server.getPlayerList().playerIo.getPlayerDir(), player.getStringUUID() + ".dat").lastModified();
++                        long modified = PrepareSpawnTask.this.server.getPlayerList().playerIo.canvas$getLastModified(player.getUUID()); // Canvas - write player files off the tick threads
+                         if (modified < craftPlayer.getFirstPlayed()) {
+                             craftPlayer.setFirstPlayed(modified);
+                         }
+@@ -413,6 +451,6 @@ public class PrepareSpawnTask implements ConfigurationTask {
+         }
+     }
+ 
+-    private sealed interface State permits PrepareSpawnTask.Preparing, PrepareSpawnTask.Ready {
++    private sealed interface State permits PrepareSpawnTask.Loading, PrepareSpawnTask.Preparing, PrepareSpawnTask.Ready { // Canvas - load player files off the tick threads
+     }
+ }
+diff --git a/net/minecraft/server/players/CachedUserNameToIdResolver.java b/net/minecraft/server/players/CachedUserNameToIdResolver.java
+index 7443744e3f256983e52a1cefcaf66082e4a46a7b..ae71ab429a21826dc96f79367707e8bb25c9a077 100644
+--- a/net/minecraft/server/players/CachedUserNameToIdResolver.java
++++ b/net/minecraft/server/players/CachedUserNameToIdResolver.java
+@@ -210,26 +210,39 @@ public class CachedUserNameToIdResolver implements UserNameToIdResolver {
+     @Override
+     public void save(final boolean asyncSave) {
+         // Paper end - Perf: Async GameProfileCache saving
+-        JsonArray entryList = new JsonArray();
+-        DateFormat dateFormat = createDateFormat();
+-        this.listTopMRUProfiles(org.spigotmc.SpigotConfig.userCacheCap).forEach(entry -> entryList.add(writeGameProfile(entry, dateFormat))); // Spigot // Paper - Fix GameProfileCache concurrency
+-        String toSave = this.gson.toJson(entryList);
+-
+-        Runnable save = () -> { // Paper - Perf: Async GameProfileCache saving
+-        try (Writer writer = Files.newWriter(this.file, StandardCharsets.UTF_8)) {
+-            writer.write(toSave);
+-        } catch (IOException var9) {
+-        }
+-        // Paper start - Perf: Async GameProfileCache saving
+-        };
++        // Canvas start - write the user cache once for many logins
++        // every login requests a save, and creating the content (sort and format up to user-cache-size entries) takes longer than the write
+         if (asyncSave) {
+-            io.papermc.paper.util.MCUtil.scheduleAsyncTask(save);
++            if (this.canvas$saveScheduled.compareAndSet(false, true)) {
++                io.papermc.paper.util.MCUtil.scheduleAsyncTask(() -> {
++                    this.canvas$saveScheduled.set(false); // before the entries are collected, changes from now on need another save
++                    this.canvas$writeFile();
++                });
++            }
+         } else {
+-            save.run();
++            this.canvas$writeFile();
+         }
+         // Paper end - Perf: Async GameProfileCache saving
+     }
+ 
++    private final java.util.concurrent.atomic.AtomicBoolean canvas$saveScheduled = new java.util.concurrent.atomic.AtomicBoolean();
++    private final Object canvas$fileLock = new Object();
++
++    private void canvas$writeFile() {
++        synchronized (this.canvas$fileLock) { // never write the same file twice at once, and never an old state over a new one
++            JsonArray entryList = new JsonArray();
++            DateFormat dateFormat = createDateFormat();
++            this.listTopMRUProfiles(org.spigotmc.SpigotConfig.userCacheCap).forEach(entry -> entryList.add(writeGameProfile(entry, dateFormat))); // Spigot // Paper - Fix GameProfileCache concurrency
++            String toSave = this.gson.toJson(entryList);
++            try {
++                io.canvasmc.canvas.storage.OrderedFileWriter.replace(this.file.toPath().toAbsolutePath(), toSave.getBytes(StandardCharsets.UTF_8));
++            } catch (IOException exception) {
++                LOGGER.warn("Failed to save profile cache {}", this.file, exception);
++            }
++        }
++    }
++    // Canvas end - write the user cache once for many logins
++
+     private Stream<CachedUserNameToIdResolver.GameProfileInfo> getTopMRUProfiles(final int limit) {
+         // Paper start - Fix GameProfileCache concurrency
+         return this.listTopMRUProfiles(limit).stream();
+diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
+index 52ab2f866aaf3ac6bc5e2868f3c29451bf2c612c..f3efea02d85d8e8752884b0addbbb468f56d6daa 100644
+--- a/net/minecraft/server/players/PlayerList.java
++++ b/net/minecraft/server/players/PlayerList.java
+@@ -507,16 +507,35 @@ public abstract class PlayerList {
+     public void save(final ServerPlayer player) {
+         if (!player.getBukkitEntity().isPersistent()) return; // CraftBukkit
+         player.lastSave = System.nanoTime(); // Folia - region threading - changed to nanoTime tracking
+-        this.playerIo.save(player);
++        // Canvas start - write player files off the tick threads
++        // plugins that brought their own implementation expect save() to be called
++        if (this.playerIo.getClass() == PlayerDataStorage.class) {
++            this.playerIo.canvas$saveAsync(player);
++        } else {
++            this.playerIo.save(player);
++        }
+         ServerStatsCounter stats = player.getStats(); // CraftBukkit
+         if (stats != null) {
+-            stats.save();
++            if (stats.getClass() == ServerStatsCounter.class) {
++                stats.canvas$saveAsync();
++            } else {
++                stats.save();
++            }
+         }
+ 
+         PlayerAdvancements advancements = player.getAdvancements(); // CraftBukkit
+         if (advancements != null) {
+-            advancements.save();
++            if (advancements.getClass() == PlayerAdvancements.class) {
++                advancements.canvas$saveAsync();
++            } else {
++                advancements.save();
++            }
+         }
++        // listeners may use the files
++        if (io.canvasmc.canvas.event.PlayerSaveEvent.getHandlerList().getRegisteredListeners().length != 0) {
++            io.canvasmc.canvas.storage.OrderedFileWriter.PLAYER_DATA.flush();
++        }
++        // Canvas end - write player files off the tick threads
+         new io.canvasmc.canvas.event.PlayerSaveEvent(player.getBukkitEntity(), false).callEvent(); // Canvas - player save event
+     }
+ 
+@@ -1188,6 +1207,7 @@ public abstract class PlayerList {
+             }
+         // Paper end - Incremental chunk and player saving
+         // return null; }); // Paper - ensure main // Folia - region threading
++        if (interval == -1) io.canvasmc.canvas.storage.OrderedFileWriter.PLAYER_DATA.flush(); // Canvas - write player files off the tick threads - explicit saves are on disk on return
+     }
+ 
+     public UserWhiteList getWhiteList() {
+@@ -1393,12 +1413,30 @@ public abstract class PlayerList {
+         return message.hasSignature() && !message.hasExpiredServer(Instant.now());
+     }
+ 
++    // Canvas start - load player files off the tick threads
++    // only contains players that are being created right now
++    private final Map<UUID, io.canvasmc.canvas.storage.LoginData> canvas$loginData = new java.util.concurrent.ConcurrentHashMap<>();
++
++    public ServerPlayer canvas$createPlayer(final UUID uuid, final io.canvasmc.canvas.storage.LoginData loginData, final java.util.function.Supplier<ServerPlayer> constructor) {
++        this.canvas$loginData.put(uuid, loginData);
++        try {
++            return constructor.get();
++        } finally {
++            this.canvas$loginData.remove(uuid, loginData);
++        }
++    }
++    // Canvas end - load player files off the tick threads
++
+     // CraftBukkit start
+     public ServerStatsCounter getPlayerStats(final ServerPlayer player) {
+         GameProfile gameProfile = player.getGameProfile();
+         ServerStatsCounter playerStatsCounter = player.getStats();
+         if (playerStatsCounter == null) {
+-            return this.getPlayerStats(gameProfile);
++            // Canvas start - load player files off the tick threads
++            final Path targetFile = this.locateStatsFile(gameProfile);
++            final io.canvasmc.canvas.storage.LoginData loginData = this.canvas$loginData.get(gameProfile.id());
++            return new ServerStatsCounter(this.server, targetFile, loginData == null ? null : loginData.takeStats(targetFile));
++            // Canvas end - load player files off the tick threads
+         } else {
+             return playerStatsCounter;
+         }
+@@ -1437,7 +1475,10 @@ public abstract class PlayerList {
+         PlayerAdvancements result = player.getAdvancements(); // CraftBukkit
+         if (result == null) {
+             Path uuidStatsFile = this.server.getWorldPath(LevelResource.PLAYER_ADVANCEMENTS_DIR).resolve(uuid + ".json");
+-            result = new PlayerAdvancements(this.server.getFixerUpper(), this, this.server.getAdvancements(), uuidStatsFile, player);
++            // Canvas start - load player files off the tick threads
++            final io.canvasmc.canvas.storage.LoginData loginData = this.canvas$loginData.get(uuid);
++            result = new PlayerAdvancements(this.server.getFixerUpper(), this, this.server.getAdvancements(), uuidStatsFile, player, loginData == null ? null : loginData.takeAdvancements(uuidStatsFile));
++            // Canvas end - load player files off the tick threads
+             // this.advancements.put(uuid, result); // CraftBukkit
+         }
+ 
+diff --git a/net/minecraft/server/players/StoredUserList.java b/net/minecraft/server/players/StoredUserList.java
+index cf6c71db3dd39094608755998ceff6ca067238f3..faf8e791ed0947af023d8a8e7bf4cd67f54d63b1 100644
+--- a/net/minecraft/server/players/StoredUserList.java
++++ b/net/minecraft/server/players/StoredUserList.java
+@@ -130,9 +130,11 @@ public abstract class StoredUserList<K, V extends StoredUserEntry<K>> {
+         JsonArray result = new JsonArray();
+         this.map.values().stream().map(entry -> Util.make(new JsonObject(), entry::serialize)).forEach(result::add);
+ 
+-        try (BufferedWriter writer = Files.newWriter(this.file, StandardCharsets.UTF_8)) {
+-            GSON.toJson(result, GSON.newJsonWriter(writer));
+-        }
++        // Canvas start - never leave a partially written file behind
++        final java.io.StringWriter content = new java.io.StringWriter();
++        GSON.toJson(result, GSON.newJsonWriter(content));
++        io.canvasmc.canvas.storage.OrderedFileWriter.replace(this.file.toPath().toAbsolutePath(), content.toString().getBytes(StandardCharsets.UTF_8));
++        // Canvas end - never leave a partially written file behind
+         } // Folia - region threading
+     }
+ 
+diff --git a/net/minecraft/stats/ServerStatsCounter.java b/net/minecraft/stats/ServerStatsCounter.java
+index f5beb001b938072e78c0ead7e0ad0499784ed1cf..84bce94ca008ab8f65f78881563c416de7d8d63e 100644
+--- a/net/minecraft/stats/ServerStatsCounter.java
++++ b/net/minecraft/stats/ServerStatsCounter.java
+@@ -64,17 +64,42 @@ public class ServerStatsCounter extends StatsCounter {
+     }
+ 
+     public ServerStatsCounter(final MinecraftServer server, final Path file) {
++        // Canvas start - load player files off the tick threads
++        this(server, file, null);
++    }
++
++    /**
++     * @return null if there is no file or if it can't be read, the constructor deals with that
++     */
++    public static @org.jspecify.annotations.Nullable Map<Stat<?>, Integer> canvas$preload(final DataFixer fixerUpper, final Path file) {
++        try (java.io.InputStream input = WRITER.read(file)) {
++            return input == null ? null : canvas$parse(fixerUpper, canvas$readJson(input), file);
++        } catch (IOException | JsonParseException ignored) {
++            return null;
++        }
++    }
++
++    private static JsonElement canvas$readJson(final java.io.InputStream input) {
++        return StrictJsonParser.parse(new java.io.BufferedReader(new java.io.InputStreamReader(input, StandardCharsets.UTF_8.newDecoder())));
++    }
++
++    public ServerStatsCounter(final MinecraftServer server, final Path file, final @org.jspecify.annotations.Nullable Map<Stat<?>, Integer> preloaded) {
+         this.file = file;
+-        if (Files.isRegularFile(file)) {
+-            try (Reader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+-                JsonElement element = StrictJsonParser.parse(reader);
+-                this.parse(server.getFixerUpper(), element);
+-            } catch (IOException e) {
+-                LOGGER.error("Couldn't read statistics file {}", file, e);
+-            } catch (JsonParseException e) {
+-                LOGGER.error("Couldn't parse statistics file {}", file, e);
++        if (preloaded != null) {
++            this.stats.putAll(preloaded);
++        } else
++        // Canvas end - load player files off the tick threads
++        // Canvas start - write player files off the tick threads
++        try (java.io.InputStream input = WRITER.read(file)) {
++            if (input != null) {
++                this.parse(server.getFixerUpper(), canvas$readJson(input)); // Canvas - load player files off the tick threads
+             }
++        } catch (IOException e) {
++            LOGGER.error("Couldn't read statistics file {}", file, e);
++        } catch (JsonParseException e) {
++            LOGGER.error("Couldn't parse statistics file {}", file, e);
+         }
++        // Canvas end - write player files off the tick threads
+         // Paper start - Moved after stat fetching for player state file
+         // Moves the loading after vanilla loading, so it overrides the values.
+         // Disables saving any forced stats, so it stays at the same value (without enabling disableStatSaving)
+@@ -88,18 +113,30 @@ public class ServerStatsCounter extends StatsCounter {
+         // Paper end - Moved after stat fetching for player state file
+     }
+ 
++    // Canvas start - write player files off the tick threads
++    private static final io.canvasmc.canvas.storage.OrderedFileWriter WRITER = io.canvasmc.canvas.storage.OrderedFileWriter.PLAYER_DATA;
++
+     public void save() {
+-        if (org.spigotmc.SpigotConfig.disableStatSaving) return; // Spigot
+-        try {
+-            FileUtil.createDirectoriesSafe(this.file.getParent());
++        this.canvas$saveAsync();
++        WRITER.await(this.file);
++    }
+ 
+-            try (Writer writer = Files.newBufferedWriter(this.file, StandardCharsets.UTF_8)) {
+-                GSON.toJson(this.toJson(), GSON.newJsonWriter(writer));
+-            }
+-        } catch (IOException | JsonIOException e) {
+-            LOGGER.error("Couldn't save stats to {}", this.file, e);
++    /**
++     * Like {@link #save()}, but the file is not necessarily written on return. New instances always see the saved state.
++     */
++    public void canvas$saveAsync() {
++        if (org.spigotmc.SpigotConfig.disableStatSaving) return; // Spigot
++        final Object2IntOpenHashMap<Stat<?>> snapshot;
++        synchronized (this.stats) {
++            snapshot = new Object2IntOpenHashMap<>(this.stats);
+         }
++        WRITER.submit(this.file, 64L * snapshot.size(), () -> {
++            final java.io.StringWriter json = new java.io.StringWriter();
++            GSON.toJson(toJson(snapshot), json);
++            return json.toString().getBytes(StandardCharsets.UTF_8);
++        }, content -> io.canvasmc.canvas.storage.OrderedFileWriter.replace(this.file, content));
+     }
++    // Canvas end - write player files off the tick threads
+ 
+     @Override
+     public void setValue(final Player player, final Stat<?> stat, final int count) {
+@@ -116,19 +153,30 @@ public class ServerStatsCounter extends StatsCounter {
+     }
+ 
+     public void parse(final DataFixer fixerUpper, final JsonElement element) {
++        // Canvas start - load player files off the tick threads
++        this.stats.putAll(canvas$parse(fixerUpper, element, this.file));
++    }
++
++    private static Map<Stat<?>, Integer> canvas$parse(final DataFixer fixerUpper, final JsonElement element, final Path file) {
++        // Canvas end - load player files off the tick threads
+         Dynamic<JsonElement> data = new Dynamic<>(JsonOps.INSTANCE, element);
+         data = DataFixTypes.STATS.updateToCurrentVersion(fixerUpper, data, NbtUtils.getDataVersion(data, 1343));
+-        this.stats
+-            .putAll(
+-                STATS_CODEC.parse(data.get("stats").orElseEmptyMap())
+-                    .resultOrPartial(error -> LOGGER.error("Failed to parse statistics for {}: {}", this.file, error))
+-                    .orElse(Map.of())
+-            );
++        // Canvas start - load player files off the tick threads
++        return STATS_CODEC.parse(data.get("stats").orElseEmptyMap())
++            .resultOrPartial(error -> LOGGER.error("Failed to parse statistics for {}: {}", file, error))
++            .orElse(Map.of());
++        // Canvas end - load player files off the tick threads
+     }
+ 
+     protected JsonElement toJson() {
++        // Canvas start - write player files off the tick threads
++        return toJson(this.stats);
++    }
++
++    private static JsonElement toJson(final Map<Stat<?>, Integer> stats) {
+         JsonObject result = new JsonObject();
+-        result.add("stats", STATS_CODEC.encodeStart(JsonOps.INSTANCE, this.stats).getOrThrow());
++        result.add("stats", STATS_CODEC.encodeStart(JsonOps.INSTANCE, stats).getOrThrow());
++        // Canvas end - write player files off the tick threads
+         result.addProperty("DataVersion", SharedConstants.getCurrentVersion().dataVersion().version());
+         return result;
+     }
+diff --git a/net/minecraft/world/entity/player/Player.java b/net/minecraft/world/entity/player/Player.java
+index 5c11971b0aab3612e6eca0d9d306821747b69cb9..45dfcc2fb41d3bfc1fa08df05019b9c6cd2a899f 100644
+--- a/net/minecraft/world/entity/player/Player.java
++++ b/net/minecraft/world/entity/player/Player.java
+@@ -1797,6 +1797,12 @@ public abstract class Player extends Avatar implements ContainerUser {
+         if (!this.abilities.invulnerable) {
+             if (!this.level().isClientSide()) {
+                 // CraftBukkit start
++                // Canvas start - skip event if no listeners
++                if (org.bukkit.event.entity.EntityExhaustionEvent.getHandlerList().getRegisteredListeners().length == 0) {
++                    this.foodData.addExhaustion(amount);
++                    return;
++                }
++                // Canvas end - skip event if no listeners
+                 org.bukkit.event.entity.EntityExhaustionEvent event = org.bukkit.craftbukkit.event.CraftEventFactory.callPlayerExhaustionEvent(this, reason, amount);
+                 if (!event.isCancelled()) {
+                     this.foodData.addExhaustion(event.getExhaustion());
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index 22cae2eb9be9061fb2a18a06493e6cbdb9351c48..87cd871ed82afa28aa74ad09bf8ca72edb19ff1f 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -489,6 +489,7 @@ public final class NaturalSpawner {
+     ) {
+         // Paper start - PreCreatureSpawnEvent
+         EntityType<?> type = currentSpawnData.type();
++        if (com.destroystokyo.paper.event.entity.PreCreatureSpawnEvent.getHandlerList().getRegisteredListeners().length != 0) { // Canvas - skip event if no listeners
+         com.destroystokyo.paper.event.entity.PreCreatureSpawnEvent event = new com.destroystokyo.paper.event.entity.PreCreatureSpawnEvent(
+                 org.bukkit.craftbukkit.util.CraftLocation.toBukkit(pos, level),
+                 org.bukkit.craftbukkit.entity.CraftEntityType.minecraftToBukkit(type), org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.NATURAL
+@@ -499,6 +500,7 @@ public final class NaturalSpawner {
+             }
+             return PreSpawnStatus.CANCELLED;
+         }
++        } // Canvas - skip event if no listeners
+         final boolean success = type.getCategory() != MobCategory.MISC
+         // Paper end - PreCreatureSpawnEvent
+             && (type.canSpawnFarFromPlayer() || !(nearestPlayerDistanceSqr > type.getCategory().getDespawnDistance() * type.getCategory().getDespawnDistance()))
+diff --git a/net/minecraft/world/level/block/state/BlockBehaviour.java b/net/minecraft/world/level/block/state/BlockBehaviour.java
+index c7c1bca49e06924123749721160e9a73d9e4cd9c..4ff9f5dc4655487404bd05bfee087c07d7930d62 100644
+--- a/net/minecraft/world/level/block/state/BlockBehaviour.java
++++ b/net/minecraft/world/level/block/state/BlockBehaviour.java
+@@ -522,6 +522,7 @@ public abstract class BlockBehaviour implements FeatureElement {
+                 shape.bounds();
+             }
+             if (neighbours) {
++                shape.canvas$shareFaces(); // Canvas - share equal face shapes between block states
+                 for (final Direction direction : DIRECTIONS_CACHED) {
+                     initCaches(((ca.spottedleaf.moonrise.patches.collisions.shape.CollisionVoxelShape)shape).moonrise$getFaceShapeClamped(direction), false);
+                     initCaches(shape.getFaceShape(direction), false);
+@@ -654,6 +655,7 @@ public abstract class BlockBehaviour implements FeatureElement {
+                 this.occlusionShapesByFace = FULL_BLOCK_OCCLUSION_SHAPES;
+             } else {
+                 this.occlusionShapesByFace = new VoxelShape[DIRECTIONS.length];
++                this.occlusionShape.canvas$shareFaces(); // Canvas - share equal face shapes between block states
+ 
+                 for (Direction direction : DIRECTIONS) {
+                     this.occlusionShapesByFace[direction.ordinal()] = this.occlusionShape.getFaceShape(direction);
+diff --git a/net/minecraft/world/level/gameevent/GameEventDispatcher.java b/net/minecraft/world/level/gameevent/GameEventDispatcher.java
+index a9f0d1f51185e10d3ec85dc6e8131a4ae732b41b..6e7c8abf60ff0c2ac508f64f2366e3ddbd7b239d 100644
+--- a/net/minecraft/world/level/gameevent/GameEventDispatcher.java
++++ b/net/minecraft/world/level/gameevent/GameEventDispatcher.java
+@@ -23,6 +23,7 @@ public class GameEventDispatcher {
+         int radius = gameEvent.value().notificationRadius();
+         BlockPos center = BlockPos.containing(position);
+         // CraftBukkit start
++        if (org.bukkit.event.world.GenericGameEvent.getHandlerList().getRegisteredListeners().length != 0) { // Canvas - skip event if no listeners
+         org.bukkit.event.world.GenericGameEvent apiEvent = new org.bukkit.event.world.GenericGameEvent(
+             org.bukkit.craftbukkit.CraftGameEvent.minecraftHolderToBukkit(gameEvent), org.bukkit.craftbukkit.util.CraftLocation.toBukkit(center, this.level),
+             (context.sourceEntity() == null) ? null : context.sourceEntity().getBukkitEntity(), radius, !org.bukkit.Bukkit.isPrimaryThread());
+@@ -30,6 +31,7 @@ public class GameEventDispatcher {
+             return;
+         }
+         radius = apiEvent.getRadius();
++        } // Canvas - skip event if no listeners
+         // CraftBukkit end
+         int sectionMinX = SectionPos.blockToSectionCoord(center.getX() - radius);
+         int sectionMinY = SectionPos.blockToSectionCoord(center.getY() - radius);
+diff --git a/net/minecraft/world/level/storage/PlayerDataStorage.java b/net/minecraft/world/level/storage/PlayerDataStorage.java
+index 142a34eb046c87f16b73023c83218d8752922fbe..92663934e3bc8cbf58fdf9671830336617dc04cd 100644
+--- a/net/minecraft/world/level/storage/PlayerDataStorage.java
++++ b/net/minecraft/world/level/storage/PlayerDataStorage.java
+@@ -30,22 +30,101 @@ public class PlayerDataStorage {
+         this.playerDir.mkdirs();
+     }
+ 
++    // Canvas start - write player files off the tick threads
++    private static final io.canvasmc.canvas.storage.OrderedFileWriter WRITER = io.canvasmc.canvas.storage.OrderedFileWriter.PLAYER_DATA;
++    private static final java.nio.file.OpenOption[] SYNC_OUTPUT_OPTIONS = {
++        java.nio.file.StandardOpenOption.SYNC, java.nio.file.StandardOpenOption.WRITE, java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.TRUNCATE_EXISTING
++    };
++
++    private Path canvas$getFile(final java.util.UUID uuid) {
++        return this.playerDir.toPath().resolve(uuid + ".dat");
++    }
++
+     public void save(final Player player) {
++        this.canvas$saveAsync(player);
++        WRITER.await(this.canvas$getFile(player.getUUID()));
++    }
++
++    /**
++     * Like {@link #save(Player)}, but the file is not necessarily written on return. {@link #load(NameAndId)} always sees the saved state.
++     */
++    public void canvas$saveAsync(final Player player) {
++        // Canvas end - write player files off the tick threads
+         if (org.spigotmc.SpigotConfig.disablePlayerDataSaving) return; // Spigot
+         try (ProblemReporter.ScopedCollector reporter = new ProblemReporter.ScopedCollector(player.problemPath(), LOGGER)) {
+             TagValueOutput output = TagValueOutput.createWithContext(reporter, player.registryAccess());
+             player.saveWithoutId(output);
++            // Canvas start - write player files off the tick threads
++            // the tag shares objects with the live player, only the serialised form is a snapshot
++            java.io.ByteArrayOutputStream serialised = new java.io.ByteArrayOutputStream(16 * 1024);
++            NbtIo.write(output.buildResult(), new java.io.DataOutputStream(serialised));
++            byte[] data = serialised.toByteArray();
++            String uuid = player.getStringUUID();
++            String name = player.getPlainTextName();
++            WRITER.submit(this.canvas$getFile(player.getUUID()), data.length, () -> data, content -> this.canvas$write(uuid, name, content));
++            // Canvas end - write player files off the tick threads
++        } catch (Exception ignored) {
++            LOGGER.warn("Failed to save player data for {}", player.getPlainTextName(), ignored); // Paper - Print exception
++        }
++    }
++
++    // Canvas start - write player files off the tick threads
++    private void canvas$write(final String uuid, final String name, final byte[] data) throws java.nio.channels.ClosedByInterruptException {
++        try {
++            java.io.ByteArrayOutputStream compressed = new java.io.ByteArrayOutputStream(data.length / 4 + 64);
++            try (java.util.zip.GZIPOutputStream gzip = new java.util.zip.GZIPOutputStream(compressed, 8192)) {
++                gzip.write(data);
++            }
+             Path playerDirPath = this.playerDir.toPath();
+-            Path tmpFile = Files.createTempFile(playerDirPath, player.getStringUUID() + "-", ".dat");
+-            CompoundTag dataToStore = output.buildResult();
+-            NbtIo.writeCompressed(dataToStore, tmpFile);
+-            Path realFile = playerDirPath.resolve(player.getStringUUID() + ".dat");
+-            Path oldFile = playerDirPath.resolve(player.getStringUUID() + ".dat_old");
++            Path tmpFile = Files.createTempFile(playerDirPath, uuid + "-", ".dat");
++            // one write, as every single one waits for the disk
++            try (java.io.OutputStream out = Files.newOutputStream(tmpFile, SYNC_OUTPUT_OPTIONS)) {
++                out.write(compressed.toByteArray());
++            }
++            Path realFile = playerDirPath.resolve(uuid + ".dat");
++            Path oldFile = playerDirPath.resolve(uuid + ".dat_old");
+             Util.safeReplaceFile(realFile, tmpFile, oldFile);
++        } catch (java.nio.channels.ClosedByInterruptException retried) {
++            throw retried;
+         } catch (Exception ignored) {
+-            LOGGER.warn("Failed to save player data for {}", player.getPlainTextName(), ignored); // Paper - Print exception
++            LOGGER.warn("Failed to save player data for {}", name, ignored); // Paper - Print exception
++        }
++    }
++
++    /**
++     * The data file for API users, everything that was saved is on disk.
++     */
++    public File canvas$getSavedFile(final java.util.UUID uuid) {
++        final Path file = this.canvas$getFile(uuid);
++        WRITER.await(file);
++        return file.toFile();
++    }
++
++    public long canvas$getLastModified(final java.util.UUID uuid) {
++        return WRITER.lastModified(this.canvas$getFile(uuid));
++    }
++
++    /**
++     * Equal results mean that {@link #load(NameAndId)} would return the same data again.
++     */
++    public Object canvas$stamp(final NameAndId nameAndId) {
++        final Path directory = this.playerDir.toPath();
++        return java.util.List.of(WRITER.stamp(this.canvas$getFile(nameAndId.id())), io.canvasmc.canvas.storage.FileStamp.of(directory.resolve(nameAndId.id() + ".dat_old")));
++    }
++
++    private Optional<CompoundTag> canvas$loadPending(final NameAndId nameAndId) {
++        final Path file = this.canvas$getFile(nameAndId.id());
++        try (java.io.InputStream pending = WRITER.readPending(file)) {
++            if (pending != null) {
++                return Optional.of(ca.spottedleaf.moonrise.patches.nbt_rw.FastNBTParser.nbtIoReadStream(pending, NbtAccounter.unlimitedHeap()));
++            }
++        } catch (Exception exception) {
++            LOGGER.warn("Failed to load unsaved player data for {}", nameAndId.name(), exception);
++            WRITER.await(file);
+         }
++        return Optional.empty();
+     }
++    // Canvas end - write player files off the tick threads
+ 
+     private void backup(final NameAndId nameAndId, final String suffix) {
+         Path playerDirPath = this.playerDir.toPath();
+@@ -91,7 +170,10 @@ public class PlayerDataStorage {
+     }
+ 
+     public Optional<CompoundTag> load(final NameAndId nameAndId) {
+-        Optional<CompoundTag> optTag = this.load(nameAndId, ".dat");
++        // Canvas start - write player files off the tick threads
++        Optional<CompoundTag> optTag = this.canvas$loadPending(nameAndId);
++        if (optTag.isEmpty()) optTag = this.load(nameAndId, ".dat");
++        // Canvas end - write player files off the tick threads
+         if (optTag.isEmpty()) {
+             this.backup(nameAndId, ".dat");
+         }
+diff --git a/net/minecraft/world/level/storage/SavedDataStorage.java b/net/minecraft/world/level/storage/SavedDataStorage.java
+index e506a53003df3d5b5957c702c776ee3cdc693e29..06c4f802ac2dfbaf0e3a8637770edebf861365bb 100644
+--- a/net/minecraft/world/level/storage/SavedDataStorage.java
++++ b/net/minecraft/world/level/storage/SavedDataStorage.java
+@@ -290,7 +290,11 @@ public class SavedDataStorage implements AutoCloseable {
+ 
+         try {
+             FileUtil.createDirectoriesSafe(path.getParent());
+-            NbtIo.writeCompressed(tag, path);
++            // Canvas start - never leave a partially written file behind
++            final java.io.ByteArrayOutputStream content = new java.io.ByteArrayOutputStream(8192);
++            NbtIo.writeCompressed(tag, content);
++            io.canvasmc.canvas.storage.OrderedFileWriter.replaceSync(path, content.toByteArray());
++            // Canvas end - never leave a partially written file behind
+         } catch (IOException e) {
+             this.canvas$saveFailures.incrementAndGet(); // Canvas - async world unloading
+             LOGGER.error("Could not save data to {}", path.getFileName(), e);
+diff --git a/net/minecraft/world/phys/shapes/VoxelShape.java b/net/minecraft/world/phys/shapes/VoxelShape.java
+index cbf479b7337a78b9980926b8ba984c4546bf9c3d..816d82ece40f84b1151322f66f199c841f356d05 100644
+--- a/net/minecraft/world/phys/shapes/VoxelShape.java
++++ b/net/minecraft/world/phys/shapes/VoxelShape.java
+@@ -839,6 +839,24 @@ public abstract class VoxelShape implements ca.spottedleaf.moonrise.patches.coll
+         }
+     }
+ 
++    // Canvas start - share equal face shapes between block states
++    /**
++     * Calculates all face shapes and replaces them with shared instances. Only for shapes that live as long as the
++     * block states, the shared instances are never released.
++     */
++    public final void canvas$shareFaces() {
++        if (this.isEmpty || this == Shapes.block()) {
++            return; // these are their own faces
++        }
++        for (final Direction direction : Direction.values()) {
++            final VoxelShape face = io.canvasmc.canvas.util.SharedShapes.share(this.getFaceShape(direction));
++            this.faces[direction.ordinal()] = face;
++            final VoxelShape clamped = io.canvasmc.canvas.util.SharedShapes.share(this.moonrise$getFaceShapeClamped(direction));
++            this.faceShapeClampedCache[direction.ordinal()] = clamped;
++        }
++    }
++    // Canvas end - share equal face shapes between block states
++
+     private VoxelShape calculateFace(final Direction direction) {
+         // Paper start - optimise collisions
+         final Direction.Axis axis = direction.getAxis();
+diff --git a/net/minecraft/world/scores/Objective.java b/net/minecraft/world/scores/Objective.java
+index b7f1d798dba1683a1a0eb6122bd99d01fcbf0aa5..be29785172f5c2604076e8cccbc3e1fde91dffa4 100644
+--- a/net/minecraft/world/scores/Objective.java
++++ b/net/minecraft/world/scores/Objective.java
+@@ -40,6 +40,7 @@ public class Objective {
+         this.scoreboard = scoreboard;
+         this.name = name;
+         this.criteria = criteria;
++        if (criteria != null) criteria.canvas$hasObjectives = true; // Canvas - only search scoreboards for criteria that are used
+         // Canvas start - region threading
+         this.objectiveData = new io.canvasmc.canvas.util.LockedReference<>(new io.canvasmc.canvas.threadedregions.world.scores.ObjectiveData(
+             null, renderType, displayAutoUpdate, numberFormat, displayName, Objective.this
+diff --git a/net/minecraft/world/scores/criteria/ObjectiveCriteria.java b/net/minecraft/world/scores/criteria/ObjectiveCriteria.java
+index 828dfa4c7ae6dcd0bc613ed4d3252cdbcb51c86a..5bbc961e5477c5327521c3b8e0d80e11ab17f9d1 100644
+--- a/net/minecraft/world/scores/criteria/ObjectiveCriteria.java
++++ b/net/minecraft/world/scores/criteria/ObjectiveCriteria.java
+@@ -39,6 +39,7 @@ public class ObjectiveCriteria {
+     private final String name;
+     private final boolean readOnly;
+     private final ObjectiveCriteria.RenderType renderType;
++    public volatile boolean canvas$hasObjectives; // Canvas - only search scoreboards for criteria that are used - set by the first objective, never reset
+ 
+     private static Map<TeamColor, ObjectiveCriteria> registerForEveryTeamColor(final Function<TeamColor, String> idFactory) {
+         Map<TeamColor, ObjectiveCriteria> result = new EnumMap<>(TeamColor.class);

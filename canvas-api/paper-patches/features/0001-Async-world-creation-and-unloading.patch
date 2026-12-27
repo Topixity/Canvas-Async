@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:58:33 +0100
+Subject: [PATCH] Async world creation and unloading
+
+Server#createWorldAsync
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/main/java/org/bukkit/Server.java b/src/main/java/org/bukkit/Server.java
+index 21df8e8424f87b2f57c08d764945e81f25dc5565..d72beb3f0e8ca0fc6f7a5348514297b965df7b75 100644
+--- a/src/main/java/org/bukkit/Server.java
++++ b/src/main/java/org/bukkit/Server.java
+@@ -751,6 +751,37 @@ public interface Server extends PluginMessageRecipient, net.kyori.adventure.audi
+      */
+     @Nullable
+     public World createWorld(@NotNull WorldCreator creator);
++    // Canvas start - async world creation
++
++    /**
++     * Creates or loads a world without stalling the global tick, while other worlds continue to tick.
++     * <p>
++     * Can be called from any thread. The files of the world are read and its chunk system is set up on another thread, one
++     * world after another in the order they are asked for. The global region only registers the world and calls the {@link org.bukkit.event.world.WorldInitEvent} and {@link org.bukkit.event.world.WorldLoadEvent}.
++     * <p>
++     * The returned future is completed on the global region after the {@link org.bukkit.event.world.WorldLoadEvent}
++     * was called. If the world is already loaded, or being created, it is completed with that world. It is completed
++     * exceptionally if
++     * <ul>
++     *     <li>the name and the key of the creator belong to different worlds</li>
++     *     <li>the world is currently being unloaded</li>
++     *     <li>the world is a copy of another loaded world, including its unique id</li>
++     *     <li>the server is stopping, with a {@link java.util.concurrent.CancellationException}</li>
++     *     <li>anything goes wrong while creating the world, no part of it stays loaded in that case</li>
++     * </ul>
++     * Cancelling the future prevents the world from being loaded as long as it is not registered yet.
++     * <p>
++     * The future must not be waited for on any ticking thread, doing so throws an {@link IllegalStateException}.
++     * While the server is starting the world is created immediately when called on the main thread, and the returned
++     * future is already completed.
++     *
++     * @param creator the options to use when creating the world, later changes to it have no effect
++     * @return a future which is completed with the newly created or loaded world
++     * @apiNote {@link org.bukkit.generator.ChunkGenerator#getDefaultBiomeProvider(org.bukkit.generator.WorldInfo)} and
++     * {@link org.bukkit.generator.BiomeProvider#getBiomes(org.bukkit.generator.WorldInfo)} are not called on a region
++     */
++    java.util.concurrent.@NotNull CompletableFuture<World> createWorldAsync(@NotNull WorldCreator creator);
++    // Canvas end - async world creation
+ 
+     /**
+      * Unloads a world with the given name.
+@@ -787,11 +818,19 @@ public interface Server extends PluginMessageRecipient, net.kyori.adventure.audi
+      * @param name Name of the world to unload
+      * @param save whether to save the chunks before unloading
+      * @param callback the result consumer for when the world unload is completed
++     * @see #unloadWorldAsync(World, boolean, Consumer)
+      */
+     void unloadWorldAsync(@NotNull String name, boolean save, final @NotNull Consumer<io.canvasmc.canvas.WorldUnloadResult> callback);
+ 
+     /**
+      * Unloads a world asynchronously with an optional callback result
++     * <p>
++     * Can be called from any thread. The callback is called exactly once, on the global region unless the server is
++     * stopping. Once it is called with a {@link io.canvasmc.canvas.WorldUnloadResult#isSuccess() successful} result,
++     * none of the files of the world are in use anymore and a world with the same name can be created again.
++     * <p>
++     * Both the {@link io.canvasmc.canvas.event.world.WorldUnloadAsyncEvent} and the
++     * {@link org.bukkit.event.world.WorldUnloadEvent} are called on the global region before.
+      *
+      * @param world the world to unload
+      * @param save whether to save the chunks before unloading

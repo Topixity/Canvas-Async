@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:52:59 +0100
+Subject: [PATCH] Optimise entity ticking, AI and collisions
+
+- Answer nearest player queries from the nearby player maps
+- Reject far targets before the expensive targeting checks
+- Keep pathfinding working memory per thread instead of per mob
+- Create rarely used per entity collections small or on first use
+- Skip the inside block traversal when no block near the entity can react
+- Check the activation tick before the region ownership in ActivationRange
+- Skip the per mob biome lookup in the spawn state for types without spawn costs
+- Stop the push query once enough entities are found
+- Widen the margin of the inside block scan
+- Give each thread its own targeting ranges in the brain sensors
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java b/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java
+index e2d0165d179e6d4d6c72c8453350a4b5a3925cb1..2bd274377de8788e801eb56508f1ce249aec0b4e 100644
+--- a/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java
++++ b/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java
+@@ -45,11 +45,11 @@ public final class EntityScheduler {
+     private long tickCount = 0L;
+     private static final long RETIRED_TICK_COUNT = -1L;
+     private final Object stateLock = new Object();
+-    private final Long2ObjectOpenHashMap<List<ScheduledTask>> oneTimeDelayed = new Long2ObjectOpenHashMap<>();
++    private final Long2ObjectOpenHashMap<List<ScheduledTask>> oneTimeDelayed = new Long2ObjectOpenHashMap<>(0); // Canvas - reduce memory per entity
+     private EntitySchedulerTickList scheduledList;
+     private boolean insideScheduledList;
+ 
+-    private final ArrayDeque<ScheduledTask> currentlyExecuting = new ArrayDeque<>();
++    private final ArrayDeque<ScheduledTask> currentlyExecuting = new ArrayDeque<>(1); // Canvas - reduce memory per entity
+ 
+     public EntityScheduler(final CraftEntity entity) {
+         this.entity = Objects.requireNonNull(entity);

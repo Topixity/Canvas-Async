@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:00 +0100
+Subject: [PATCH] Keep the node map of node evaluators which do not call super
+
+Evaluators of plugins which override prepare and done without calling the ones of NodeEvaluator got an
+immutable empty map, and could see it replaced during a search.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/world/level/pathfinder/NodeEvaluator.java b/net/minecraft/world/level/pathfinder/NodeEvaluator.java
+index 1836d6510c2ea247d7fd0bb2d418dc24887d340c..321bb359e1435d7966f73cd8575b2c0025be4e8d 100644
+--- a/net/minecraft/world/level/pathfinder/NodeEvaluator.java
++++ b/net/minecraft/world/level/pathfinder/NodeEvaluator.java
+@@ -1,7 +1,7 @@
+ package net.minecraft.world.level.pathfinder;
+ 
+ import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
+-import it.unimi.dsi.fastutil.ints.Int2ObjectMaps;
++import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.tags.BlockTags;
+ import net.minecraft.util.Mth;
+@@ -16,14 +16,16 @@ public abstract class NodeEvaluator {
+     protected PathfindingContext currentContext;
+     protected Mob mob;
+     // Canvas start - per thread pathfinding memory
+-    protected Int2ObjectMap<Node> nodes = Int2ObjectMaps.emptyMap(); // only valid between prepare and done
++    // The nodes of the running search between prepare and done. Evaluators of plugins may not call these methods of this class,
++    // they always see the same (usually empty) map then.
++    protected Int2ObjectMap<Node> nodes = new Int2ObjectOpenHashMap<>(0);
++    private final Int2ObjectMap<Node> canvas$ownNodes = this.nodes;
+     private @Nullable PathfindingScratch canvas$scratch;
+ 
+     final PathfindingScratch canvas$scratch() {
+         PathfindingScratch scratch = this.canvas$scratch;
+         if (scratch == null) {
+             this.canvas$scratch = scratch = PathfindingScratch.take();
+-            this.nodes = scratch.nodes;
+         }
+         return scratch;
+     }
+@@ -32,7 +34,7 @@ public abstract class NodeEvaluator {
+         PathfindingScratch scratch = this.canvas$scratch;
+         if (scratch != null) {
+             this.canvas$scratch = null;
+-            this.nodes = Int2ObjectMaps.emptyMap();
++            this.nodes = this.canvas$ownNodes;
+             scratch.release();
+         }
+     }
+@@ -49,7 +51,7 @@ public abstract class NodeEvaluator {
+         this.currentContext = new PathfindingContext(level, entity);
+         this.mob = entity;
+         this.canvas$releaseScratch(); // Canvas - per thread pathfinding memory - left over from a search that was not finished
+-        this.canvas$scratch(); // Canvas - per thread pathfinding memory
++        this.nodes = this.canvas$scratch().nodes; // Canvas - per thread pathfinding memory
+         this.entityWidth = Mth.floor(entity.getBbWidth() + 1.0F);
+         this.entityHeight = Mth.floor(entity.getBbHeight() + 1.0F);
+         this.entityDepth = Mth.floor(entity.getBbWidth() + 1.0F);
+@@ -66,7 +68,7 @@ public abstract class NodeEvaluator {
+     }
+ 
+     protected Node getNode(final int x, final int y, final int z) {
+-        return this.canvas$scratch().nodes.computeIfAbsent(Node.createHash(x, y, z), k -> new Node(x, y, z));
++        return this.nodes.computeIfAbsent(Node.createHash(x, y, z), k -> new Node(x, y, z));
+     }
+ 
+     public abstract Node getStart();

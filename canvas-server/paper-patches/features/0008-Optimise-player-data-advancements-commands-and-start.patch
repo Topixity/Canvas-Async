@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:00 +0100
+Subject: [PATCH] Optimise player data, advancements, commands and startup
+
+- Share criterion listeners between players and index them by item
+- Write player data, stats and advancements on an ordered IO thread
+- Do not decode map codecs in quadratic time
+- Load player advancements faster
+- Read the files of joining players off the tick threads
+- Skip event objects and scoreboard scans nobody asked for
+- Write the user cache once for many logins
+- Share equal face shapes between block states
+- Never leave partially written saved data and user lists behind
+- Load player files on the calling thread for custom player data storages
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftOfflinePlayer.java b/src/main/java/org/bukkit/craftbukkit/CraftOfflinePlayer.java
+index 3b13608c326ef1f85048018e96ac5cedb2cfef39..05536967d56b1ed51449a84e2fd2b309a43ff838 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftOfflinePlayer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftOfflinePlayer.java
+@@ -211,7 +211,7 @@ public class CraftOfflinePlayer implements OfflinePlayer, ConfigurationSerializa
+     }
+ 
+     private File getDataFile() {
+-        return new File(this.storage.getPlayerDir(), this.getUniqueId() + ".dat");
++        return this.storage.canvas$getSavedFile(this.getUniqueId()); // Canvas - write player files off the tick threads
+     }
+ 
+     @Override
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+index 5f7a7cc3edcf45dae871443ac2992590cd643c2d..23c4ee5c12ba1a755c21aec51722b0f7d22b53ef 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -2272,6 +2272,7 @@ public final class CraftServer implements Server {
+     @Override
+     public OfflinePlayer[] getOfflinePlayers() {
+         PlayerDataStorage storage = this.console.getPlayerList().playerIo;
++        io.canvasmc.canvas.storage.OrderedFileWriter.PLAYER_DATA.flush(); // Canvas - write player files off the tick threads - also list players that just left for the first time
+         String[] files = storage.getPlayerDir().list((dir, name) -> name.endsWith(".dat"));
+         Set<OfflinePlayer> players = new HashSet<>();
+ 
+diff --git a/src/main/java/org/bukkit/craftbukkit/event/CraftEventFactory.java b/src/main/java/org/bukkit/craftbukkit/event/CraftEventFactory.java
+index 1540f790f0e4f1453b67d0120d6c3b3b5a0b4790..b0317018ec081aaba0a6d92f7a44df2fdf8c4ec6 100644
+--- a/src/main/java/org/bukkit/craftbukkit/event/CraftEventFactory.java
++++ b/src/main/java/org/bukkit/craftbukkit/event/CraftEventFactory.java
+@@ -1773,6 +1773,7 @@ public class CraftEventFactory {
+     }
+ 
+     public static Cancellable handleStatisticsIncrease(net.minecraft.world.entity.player.Player entityHuman, net.minecraft.stats.Stat<?> statistic, int current, int newValue) {
++        if (PlayerStatisticIncrementEvent.getHandlerList().getRegisteredListeners().length == 0) return null; // Canvas - skip statistic lookups if there are no listeners
+         Player player = ((ServerPlayer) entityHuman).getBukkitEntity();
+         org.bukkit.Statistic stat = CraftStatistic.getBukkitStatistic(statistic);
+         if (stat == null) {
+diff --git a/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftScoreboardManager.java b/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftScoreboardManager.java
+index 20993546c00c3e75fe327557e5b42319b8e7f453..492e69a764be5d8373caf97ef3b3962dae5b85b8 100644
+--- a/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftScoreboardManager.java
++++ b/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftScoreboardManager.java
+@@ -99,6 +99,12 @@ public final class CraftScoreboardManager implements ScoreboardManager {
+ 
+     // CraftBukkit method
+     public void forAllObjectives(ObjectiveCriteria criteria, ScoreHolder holder, Consumer<ScoreAccess> consumer) {
++        // Canvas start - only search scoreboards for criteria that are used
++        // called several times per player and tick, and plugins can have one scoreboard per player
++        if (!criteria.canvas$hasObjectives) {
++            return;
++        }
++        // Canvas end - only search scoreboards for criteria that are used
+         for (CraftScoreboard scoreboard : this.scoreboards) {
+             scoreboard.getHandle().forAllObjectives(criteria, holder, consumer);
+         }

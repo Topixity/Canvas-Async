@@ -1,5 +1,6 @@
 package io.canvasmc.canvas.spark.plugin;
 
+import io.canvasmc.canvas.region.RegionTickData;
 import io.canvasmc.canvas.threadedregions.profiler.RegionProfiler;
 import io.papermc.paper.threadedregions.RegionizedServer;
 import io.papermc.paper.threadedregions.ThreadedRegionizer;
@@ -98,11 +99,12 @@ public class FoliaTickStatistics implements TickStatistics {
         final long interval = TickRegionScheduler.getTimeBetweenTicks();
         final Double tpsAverage = switch (span) {
             case TPS_1_MIN -> scheduleHandle.tickTimes1m.getTPSAverage(null, interval);
-            case TPS_5_MIN -> scheduleHandle.tickTimes5m.getTPSAverage(null, interval);
+            // the long windows are kept in the compact tick history, the tick data fields only cover the last minute
+            case TPS_5_MIN -> scheduleHandle.canvas$getAverageTPS(RegionTickData.Frame._5_MINUTES, System.nanoTime());
             case TPS_5_SEC -> scheduleHandle.tickTimes5s.getTPSAverage(null, interval);
             case TPS_10_SEC -> // we don't have a 15s tick time, close enough
                 scheduleHandle.tickTimes15s.getTPSAverage(null, interval);
-            case TPS_15_MIN -> scheduleHandle.tickTimes15m.getTPSAverage(null, interval);
+            case TPS_15_MIN -> scheduleHandle.canvas$getAverageTPS(RegionTickData.Frame._15_MINUTES, System.nanoTime());
         };
 
         // if tpsAverage is null, the time data is empty,

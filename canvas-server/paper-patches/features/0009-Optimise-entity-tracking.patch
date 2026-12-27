@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:00 +0100
+Subject: [PATCH] Optimise entity tracking
+
+- Do not allocate a hash index for small ReferenceLists
+- Only maintain the GENERAL and GENERAL_SMALL nearby player maps on demand
+- Entity tracker: only run the full update for pairs whose visibility changed
+- Statistics: skip scoreboards when no objective uses the criteria
+- Do not allocate copy suppliers for unchanged container slots
+- Check the pose of a player only once per tick
+- Only set up PlayerMoveEvent when it is going to be called
+- Only create advancement progress when needed
+- Inventory criteria: skip the scan when no criterion accepts the changed item
+- Keep the position reset after a fail move event
+- Drop the inventory item filter when tags are bound
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/main/java/ca/spottedleaf/moonrise/common/list/ReferenceList.java b/src/main/java/ca/spottedleaf/moonrise/common/list/ReferenceList.java
+index dbed418c2715627a69c31e364f702080b0b1ca9a..cd0a9f1546f9b0f14b9011b80d62535739b72741 100644
+--- a/src/main/java/ca/spottedleaf/moonrise/common/list/ReferenceList.java
++++ b/src/main/java/ca/spottedleaf/moonrise/common/list/ReferenceList.java
+@@ -8,8 +8,14 @@ import java.util.NoSuchElementException;
+ public final class ReferenceList<E> implements Iterable<E> {
+ 
+     private static final Object[] EMPTY_LIST = new Object[0];
+-
+-    private final Reference2IntOpenHashMap<E> referenceToIndex;
++    // Canvas start - do not allocate an index for small lists
++    // Most lists are the per-chunk player lists, which hold a handful of players at most. For those, scanning the array is
++    // both faster and far smaller than keeping a hash table. The index is built once the list outgrows the scan limit, and
++    // is dropped again only once the list is empty.
++    private static final int MAX_SCAN_SIZE = 8;
++
++    private Reference2IntOpenHashMap<E> referenceToIndex; // null while the list is small enough to scan
++    // Canvas end - do not allocate an index for small lists
+     private E[] references;
+     private int count;
+ 
+@@ -19,8 +25,7 @@ public final class ReferenceList<E> implements Iterable<E> {
+ 
+     public ReferenceList(final E[] referenceArray) {
+         this.references = referenceArray;
+-        this.referenceToIndex = new Reference2IntOpenHashMap<>(2, 0.8f);
+-        this.referenceToIndex.defaultReturnValue(Integer.MIN_VALUE);
++        // Canvas - do not allocate an index for small lists
+     }
+ 
+     private ReferenceList(final E[] references, final int count, final Reference2IntOpenHashMap<E> referenceToIndex) {
+@@ -30,19 +35,49 @@ public final class ReferenceList<E> implements Iterable<E> {
+     }
+ 
+     public ReferenceList<E> copy() {
+-        return new ReferenceList<>(this.references.clone(), this.count, this.referenceToIndex.clone());
++        return new ReferenceList<>(this.references.clone(), this.count, this.referenceToIndex == null ? null : this.referenceToIndex.clone()); // Canvas - do not allocate an index for small lists
+     }
+ 
+     public int size() {
+         return this.count;
+     }
+ 
++    // Canvas start - do not allocate an index for small lists
++    private int canvas$indexOf(final Object obj) {
++        final Reference2IntOpenHashMap<E> referenceToIndex = this.referenceToIndex;
++        if (referenceToIndex != null) {
++            return referenceToIndex.getInt(obj);
++        }
++        final E[] references = this.references;
++        for (int i = 0, len = this.count; i < len; ++i) {
++            if (references[i] == obj) {
++                return i;
++            }
++        }
++        return Integer.MIN_VALUE;
++    }
++
++    private void canvas$buildIndex() {
++        final int count = this.count;
++        final E[] references = this.references;
++        final Reference2IntOpenHashMap<E> referenceToIndex = new Reference2IntOpenHashMap<>(count + 1, 0.8f);
++        referenceToIndex.defaultReturnValue(Integer.MIN_VALUE);
++        for (int i = 0; i < count; ++i) {
++            referenceToIndex.put(references[i], i);
++        }
++        this.referenceToIndex = referenceToIndex;
++    }
++    // Canvas end - do not allocate an index for small lists
++
+     public boolean contains(final E obj) {
+-        return this.referenceToIndex.containsKey(obj);
++        return this.canvas$indexOf(obj) != Integer.MIN_VALUE; // Canvas - do not allocate an index for small lists
+     }
+ 
+     public boolean remove(final E obj) {
+-        final int index = this.referenceToIndex.removeInt(obj);
++        // Canvas start - do not allocate an index for small lists
++        final Reference2IntOpenHashMap<E> referenceToIndex = this.referenceToIndex;
++        final int index = referenceToIndex == null ? this.canvas$indexOf(obj) : referenceToIndex.removeInt(obj);
++        // Canvas end - do not allocate an index for small lists
+         if (index == Integer.MIN_VALUE) {
+             return false;
+         }
+@@ -55,7 +90,7 @@ public final class ReferenceList<E> implements Iterable<E> {
+             // Move the element that was at 'endIndex' (the old tail) to 'index'.
+             final E end = (E)this.references[endIndex];
+             // not empty after this call
+-            this.referenceToIndex.put(end, index); // update index
++            if (referenceToIndex != null) referenceToIndex.put(end, index); // update index
+             this.references[index] = end;
+         }
+         // Null out the slot at 'endIndex'.
+@@ -63,13 +98,20 @@ public final class ReferenceList<E> implements Iterable<E> {
+         // If 'index != endIndex', this was the original slot of the moved element 'end'.
+         // Canvas end - optimize ref list
+         this.references[endIndex] = null;
++        if (endIndex == 0) this.referenceToIndex = null; // Canvas - do not allocate an index for small lists
+ 
+         return true;
+     }
+ 
+     public boolean add(final E obj) {
+         final int count = this.count;
+-        final int currIndex = this.referenceToIndex.putIfAbsent(obj, count);
++        // Canvas start - do not allocate an index for small lists
++        if (this.referenceToIndex == null && count >= MAX_SCAN_SIZE) {
++            this.canvas$buildIndex();
++        }
++        final Reference2IntOpenHashMap<E> referenceToIndex = this.referenceToIndex;
++        final int currIndex = referenceToIndex == null ? this.canvas$indexOf(obj) : referenceToIndex.putIfAbsent(obj, count);
++        // Canvas end - do not allocate an index for small lists
+ 
+         if (currIndex != Integer.MIN_VALUE) {
+             return false; // already in this list
+@@ -108,7 +150,7 @@ public final class ReferenceList<E> implements Iterable<E> {
+     }
+ 
+     public void clear() {
+-        this.referenceToIndex.clear();
++        if (this.referenceToIndex != null) this.referenceToIndex.clear(); // Canvas - do not allocate an index for small lists
+         Arrays.fill(this.references, 0, this.count, null);
+         this.count = 0;
+     }
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftStatistic.java b/src/main/java/org/bukkit/craftbukkit/CraftStatistic.java
+index d1a45c2005827f6ee11c9c8fadefb5161dd38239..460e16b4ec3bd7f17720225d765e37285a316e14 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftStatistic.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftStatistic.java
+@@ -134,6 +134,12 @@ public enum CraftStatistic {
+ 
+     public static org.bukkit.Statistic getBukkitStatistic(net.minecraft.stats.Stat<?> statistic) {
+         Preconditions.checkArgument(statistic != null, "NMS Statistic cannot be null");
++        // Canvas start - cache the bukkit statistic
++        final org.bukkit.Statistic cached = statistic.canvas$bukkitStatistic;
++        if (cached != null) {
++            return cached;
++        }
++        // Canvas end - cache the bukkit statistic
+         Registry statRegistry = statistic.getType().getRegistry();
+         Identifier nmsKey = BuiltInRegistries.STAT_TYPE.getKey(statistic.getType());
+ 
+@@ -141,7 +147,7 @@ public enum CraftStatistic {
+             nmsKey = (Identifier) statistic.getValue();
+         }
+ 
+-        return statistics.get(nmsKey);
++        return statistic.canvas$bukkitStatistic = statistics.get(nmsKey); // Canvas - cache the bukkit statistic
+     }
+ 
+     public static net.minecraft.stats.Stat getNMSStatistic(org.bukkit.Statistic bukkit) {
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+index 25271d8733b7bb188f4acd07d5fd80cb1239a9b2..84ccf4eb50094669f286d91fcb7bbbe97a2df47f 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+@@ -2164,6 +2164,7 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+     // Paper end
+ 
+     public void onEntityRemove(Entity entity) {
++        if (this.invertedVisibilityEntities.isEmpty()) return; // Canvas - called for every online player and removed entity
+         this.invertedVisibilityEntities.remove(entity.getUUID());
+     }
+ 

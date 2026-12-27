@@ -1,0 +1,2292 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:00 +0100
+Subject: [PATCH] Optimise world generation
+
+- Sample only the needed rows of density branches
+- Interpolate density cells column by column
+- Do not allocate a random source for a single value
+- Drop surface rules which can not apply when compiling them
+- Read columns and biomes once in the surface step
+- Look up the aquifer candidates once per column
+- Search biomes in flat arrays
+- Build the environment attributes of a worldgen region on demand
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/server/level/WorldGenRegion.java b/net/minecraft/server/level/WorldGenRegion.java
+index 5f9dbdc854296041d19566ec48ab9f8ac2e3ae4b..846e181fdc5232b49743196909b34d8c1adb3f15 100644
+--- a/net/minecraft/server/level/WorldGenRegion.java
++++ b/net/minecraft/server/level/WorldGenRegion.java
+@@ -80,7 +80,7 @@ public class WorldGenRegion implements WorldGenLevel {
+     private final ChunkStep generatingStep;
+     private @Nullable Supplier<String> currentlyGenerating;
+     private final AtomicLong subTickCount = new AtomicLong();
+-    private final EnvironmentAttributeSystem environmentAttributes;
++    private @Nullable EnvironmentAttributeSystem environmentAttributes; // Canvas - build the environment attributes of a region on demand
+     private final BiomeResolver uncachedBiomeResolver;
+     private final int centerChunkX;
+     private final int centerChunkZ;
+@@ -143,7 +143,6 @@ public class WorldGenRegion implements WorldGenLevel {
+         this.centerChunkX = centerPos.x();
+         this.centerChunkZ = centerPos.z();
+         this.writeRadius = generatingStep.blockStateWriteRadius();
+-        this.environmentAttributes = EnvironmentAttributeSystem.builder().addStaticLayers(this).build();
+         this.structureManager = level.structureManager().forWorldGenRegion(this); // Folia - region threading
+     }
+ 
+@@ -638,6 +637,14 @@ public class WorldGenRegion implements WorldGenLevel {
+ 
+     @Override
+     public EnvironmentAttributeReader environmentAttributes() {
+-        return this.environmentAttributes;
++        // Canvas start - build the environment attributes of a region on demand
++        // Five regions are created per chunk, nearly none of them reads an attribute.
++        EnvironmentAttributeSystem environmentAttributes = this.environmentAttributes;
++        if (environmentAttributes == null) {
++            this.environmentAttributes = environmentAttributes = EnvironmentAttributeSystem.builder().addStaticLayers(this).build();
++        }
++
++        return environmentAttributes;
++        // Canvas end - build the environment attributes of a region on demand
+     }
+ }
+diff --git a/net/minecraft/world/level/biome/ChunkBiomeZoomCache.java b/net/minecraft/world/level/biome/ChunkBiomeZoomCache.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..cf9f89320dd8f44af61cd653aa5985ac946abc78
+--- /dev/null
++++ b/net/minecraft/world/level/biome/ChunkBiomeZoomCache.java
+@@ -0,0 +1,78 @@
++package net.minecraft.world.level.biome;
++
++import net.minecraft.core.Holder;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * Canvas - faster biome lookups of the surface rules
++ * <p>
++ * {@link BiomeManager#getBiome(int, int, int)} for the blocks of one chunk. The zoom picks one of the eight noise biomes around
++ * a block. In most of the 4x4x4 areas all of them are the same, then there is nothing to pick.
++ * <p>
++ * Only for one thread, and only as long as the biomes of the chunk and of its neighbours do not change.
++ */
++public final class ChunkBiomeZoomCache {
++    private static final int CELLS_XZ = 5;
++    private static final int CORNERS_XZ = CELLS_XZ + 1;
++    private static final byte UNKNOWN = 0;
++    private static final byte SAME = 1;
++    private static final byte MIXED = 2;
++
++    private final BiomeManager biomeManager;
++    private final int minCellX;
++    private final int minCellY;
++    private final int minCellZ;
++    private final int cellsY;
++    private final byte[] cells;
++    private final @Nullable Holder<Biome>[] corners;
++
++    @SuppressWarnings("unchecked")
++    public ChunkBiomeZoomCache(final BiomeManager biomeManager, final int minBlockX, final int minBlockZ, final int minBlockY, final int maxBlockY) {
++        this.biomeManager = biomeManager;
++        this.minCellX = minBlockX - 2 >> 2;
++        this.minCellY = minBlockY - 2 >> 2;
++        this.minCellZ = minBlockZ - 2 >> 2;
++        this.cellsY = (maxBlockY - 2 >> 2) - this.minCellY + 1;
++        this.cells = new byte[CELLS_XZ * CELLS_XZ * this.cellsY];
++        this.corners = new Holder[CORNERS_XZ * CORNERS_XZ * (this.cellsY + 1)];
++    }
++
++    public Holder<Biome> getBiome(final int x, final int y, final int z) {
++        int cellX = (x - 2 >> 2) - this.minCellX;
++        int cellY = (y - 2 >> 2) - this.minCellY;
++        int cellZ = (z - 2 >> 2) - this.minCellZ;
++        if (cellX < 0 || cellX >= CELLS_XZ || cellZ < 0 || cellZ >= CELLS_XZ || cellY < 0 || cellY >= this.cellsY) {
++            return this.biomeManager.getBiome(x, y, z);
++        }
++
++        int index = (cellY * CELLS_XZ + cellZ) * CELLS_XZ + cellX;
++        byte cell = this.cells[index];
++        if (cell == UNKNOWN) {
++            this.cells[index] = cell = this.compare(cellX, cellY, cellZ);
++        }
++
++        return cell == SAME ? this.corner(cellX, cellY, cellZ) : this.biomeManager.getBiome(x, y, z);
++    }
++
++    private byte compare(final int cellX, final int cellY, final int cellZ) {
++        Holder<Biome> first = this.corner(cellX, cellY, cellZ);
++
++        for (int i = 1; i < 8; i++) {
++            if (this.corner(cellX + (i >> 2), cellY + (i >> 1 & 1), cellZ + (i & 1)) != first) {
++                return MIXED;
++            }
++        }
++
++        return SAME;
++    }
++
++    private Holder<Biome> corner(final int cornerX, final int cornerY, final int cornerZ) {
++        int index = (cornerY * CORNERS_XZ + cornerZ) * CORNERS_XZ + cornerX;
++        Holder<Biome> biome = this.corners[index];
++        if (biome == null) {
++            this.corners[index] = biome = this.biomeManager.getNoiseBiomeAtQuart(this.minCellX + cornerX, this.minCellY + cornerY, this.minCellZ + cornerZ);
++        }
++
++        return biome;
++    }
++}
+diff --git a/net/minecraft/world/level/biome/Climate.java b/net/minecraft/world/level/biome/Climate.java
+index 54b608c5d2e36c5dec0fc2cbb1c074da946f6d7a..f4d754ac32668ec0445d7d1b17d3aa04d26c800d 100644
+--- a/net/minecraft/world/level/biome/Climate.java
++++ b/net/minecraft/world/level/biome/Climate.java
+@@ -268,11 +268,24 @@ public class Climate {
+         });
+ 
+         private void findNearest0(final long[] params, final ca.spottedleaf.moonrise.patches.chunk_gen.climate_rtree.RTreeLeafDistance<T> suggested, final Climate.RTree.SubTree<T> node) {
+-            for (final Climate.RTree.Node<T> child : node.children) {
+-                final long childDist = child.distance(params);
+-                if (childDist >= suggested.distance) {
+-                    continue;
++            // Canvas start - flat bounds for the biome search
++            final Climate.RTree.Node<T>[] children = node.children;
++            final long[] bounds = node.canvas$childBounds;
++
++            nextChild:
++            for (int childIndex = 0, offset = 0; childIndex < children.length; ++childIndex, offset += 14) {
++                final long limit = suggested.distance;
++                long childDist = 0L;
++                for (int i = 0; i < 7; ++i) {
++                    final long target = params[i];
++                    final long outside = Math.max(Math.max(target - bounds[offset + i + i + 1], bounds[offset + i + i] - target), 0L);
++                    childDist += outside * outside;
++                    if (childDist >= limit) {
++                        continue nextChild; // the distance only grows
++                    }
+                 }
++                final Climate.RTree.Node<T> child = children[childIndex];
++                // Canvas end - flat bounds for the biome search
+                 if (child instanceof Climate.RTree.Leaf<T> leaf) {
+                     suggested.leaf = leaf;
+                     suggested.distance = childDist;
+@@ -520,6 +533,7 @@ public class Climate {
+ 
+         private static final class SubTree<T> extends Climate.RTree.Node<T> {
+             private final Climate.RTree.Node<T>[] children;
++            private final long[] canvas$childBounds; // Canvas - flat bounds for the biome search - min and max of the 7 parameters of every child
+ 
+             public SubTree(final List<? extends Climate.RTree.Node<T>> children) {
+                 this(Climate.RTree.buildParameterSpace(children), children);
+@@ -528,6 +542,16 @@ public class Climate {
+             public SubTree(final List<Climate.Parameter> parameterSpace, final List<? extends Climate.RTree.Node<T>> children) {
+                 super(parameterSpace);
+                 this.children = children.toArray(new Climate.RTree.Node[0]);
++                // Canvas start - flat bounds for the biome search
++                this.canvas$childBounds = new long[this.children.length * 14];
++                int index = 0;
++                for (final Climate.RTree.Node<T> child : this.children) {
++                    for (int i = 0; i < 7; ++i) {
++                        this.canvas$childBounds[index++] = child.parameterSpace[i].min();
++                        this.canvas$childBounds[index++] = child.parameterSpace[i].max();
++                    }
++                }
++                // Canvas end - flat bounds for the biome search
+             }
+ 
+             @Override
+diff --git a/net/minecraft/world/level/levelgen/Aquifer.java b/net/minecraft/world/level/levelgen/Aquifer.java
+index 7b53acc0c5f02bc1ae27852b36b6864baa1a72de..92588876c492389087fb62371a4f4aac03756cb0 100644
+--- a/net/minecraft/world/level/levelgen/Aquifer.java
++++ b/net/minecraft/world/level/levelgen/Aquifer.java
+@@ -202,6 +202,52 @@ public interface Aquifer {
+             return (y * this.gridSizeZ + z) * this.gridSizeX + x;
+         }
+ 
++        // Canvas start - look up the aquifer candidates once per column
++        private static final int CANVAS$CANDIDATE_VALUES = 12 * 3;
++        /** For the last used column and grid row: index, y and squared horizontal distance of the 12 possible locations. */
++        private final int[] canvas$candidates = new int[CANVAS$CANDIDATE_VALUES];
++        private int canvas$candidatesX;
++        private int canvas$candidatesZ;
++        private int canvas$candidatesYAnchor = Integer.MIN_VALUE; // never returned by gridY
++
++        private void canvas$updateCandidates(final int blockX, final int blockZ, final int xAnchor, final int yAnchor, final int zAnchor) {
++            int[] candidates = this.canvas$candidates;
++            this.canvas$candidatesYAnchor = Integer.MIN_VALUE; // the positions below can be out of the grid
++            int candidate = 0;
++
++            for (int x1 = 0; x1 <= 1; x1++) {
++                for (int y1 = -1; y1 <= 1; y1++) {
++                    for (int z1 = 0; z1 <= 1; z1++) {
++                        int spacedGridX = xAnchor + x1;
++                        int spacedGridY = yAnchor + y1;
++                        int spacedGridZ = zAnchor + z1;
++                        int index = this.getIndex(spacedGridX, spacedGridY, spacedGridZ);
++                        long location = this.aquiferLocationCache[index];
++                        if (location == Long.MAX_VALUE) {
++                            RandomSource random = this.positionalRandomFactory.at(spacedGridX, spacedGridY, spacedGridZ);
++                            location = BlockPos.asLong(
++                                fromGridX(spacedGridX, random.nextInt(10)),
++                                fromGridY(spacedGridY, random.nextInt(9)),
++                                fromGridZ(spacedGridZ, random.nextInt(10))
++                            );
++                            this.aquiferLocationCache[index] = location;
++                        }
++
++                        int dx = BlockPos.getX(location) - blockX;
++                        int dz = BlockPos.getZ(location) - blockZ;
++                        candidates[candidate++] = index;
++                        candidates[candidate++] = BlockPos.getY(location);
++                        candidates[candidate++] = dx * dx + dz * dz;
++                    }
++                }
++            }
++
++            this.canvas$candidatesX = blockX;
++            this.canvas$candidatesZ = blockZ;
++            this.canvas$candidatesYAnchor = yAnchor;
++        }
++        // Canvas end - look up the aquifer candidates once per column
++
+         @Override
+         public @Nullable BlockState computeSubstance(final int blockX, final int blockY, final int blockZ, final double density) {
+             if (density > 0.0) {
+@@ -220,9 +266,14 @@ public interface Aquifer {
+                 return SharedConstants.DEBUG_DISABLE_FLUID_GENERATION ? Blocks.AIR.defaultBlockState() : Blocks.LAVA.defaultBlockState();
+             }
+ 
++            // Canvas start - look up the aquifer candidates once per column
+             int xAnchor = gridX(blockX + -5);
+             int yAnchor = gridY(blockY + 1);
+             int zAnchor = gridZ(blockZ + -5);
++            if (blockX != this.canvas$candidatesX || blockZ != this.canvas$candidatesZ || yAnchor != this.canvas$candidatesYAnchor) {
++                this.canvas$updateCandidates(blockX, blockZ, xAnchor, yAnchor, zAnchor);
++            }
++
+             int distanceSqr1 = Integer.MAX_VALUE;
+             int distanceSqr2 = Integer.MAX_VALUE;
+             int distanceSqr3 = Integer.MAX_VALUE;
+@@ -231,60 +282,39 @@ public interface Aquifer {
+             int closestIndex2 = 0;
+             int closestIndex3 = 0;
+             int closestIndex4 = 0;
+-
+-            for (int x1 = 0; x1 <= 1; x1++) {
+-                for (int y1 = -1; y1 <= 1; y1++) {
+-                    for (int z1 = 0; z1 <= 1; z1++) {
+-                        int spacedGridX = xAnchor + x1;
+-                        int spacedGridY = yAnchor + y1;
+-                        int spacedGridZ = zAnchor + z1;
+-                        int index = this.getIndex(spacedGridX, spacedGridY, spacedGridZ);
+-                        long existingLocation = this.aquiferLocationCache[index];
+-                        long location;
+-                        if (existingLocation != Long.MAX_VALUE) {
+-                            location = existingLocation;
+-                        } else {
+-                            RandomSource random = this.positionalRandomFactory.at(spacedGridX, spacedGridY, spacedGridZ);
+-                            location = BlockPos.asLong(
+-                                fromGridX(spacedGridX, random.nextInt(10)),
+-                                fromGridY(spacedGridY, random.nextInt(9)),
+-                                fromGridZ(spacedGridZ, random.nextInt(10))
+-                            );
+-                            this.aquiferLocationCache[index] = location;
+-                        }
+-
+-                        int dx = BlockPos.getX(location) - blockX;
+-                        int dy = BlockPos.getY(location) - blockY;
+-                        int dz = BlockPos.getZ(location) - blockZ;
+-                        int newDistance = dx * dx + dy * dy + dz * dz;
+-                        if (distanceSqr1 >= newDistance) {
+-                            closestIndex4 = closestIndex3;
+-                            closestIndex3 = closestIndex2;
+-                            closestIndex2 = closestIndex1;
+-                            closestIndex1 = index;
+-                            distanceSqr4 = distanceSqr3;
+-                            distanceSqr3 = distanceSqr2;
+-                            distanceSqr2 = distanceSqr1;
+-                            distanceSqr1 = newDistance;
+-                        } else if (distanceSqr2 >= newDistance) {
+-                            closestIndex4 = closestIndex3;
+-                            closestIndex3 = closestIndex2;
+-                            closestIndex2 = index;
+-                            distanceSqr4 = distanceSqr3;
+-                            distanceSqr3 = distanceSqr2;
+-                            distanceSqr2 = newDistance;
+-                        } else if (distanceSqr3 >= newDistance) {
+-                            closestIndex4 = closestIndex3;
+-                            closestIndex3 = index;
+-                            distanceSqr4 = distanceSqr3;
+-                            distanceSqr3 = newDistance;
+-                        } else if (distanceSqr4 >= newDistance) {
+-                            closestIndex4 = index;
+-                            distanceSqr4 = newDistance;
+-                        }
+-                    }
++            int[] candidates = this.canvas$candidates;
++
++            for (int candidate = 0; candidate < CANVAS$CANDIDATE_VALUES; candidate += 3) {
++                int index = candidates[candidate];
++                int dy = candidates[candidate + 1] - blockY;
++                int newDistance = candidates[candidate + 2] + dy * dy;
++                if (distanceSqr1 >= newDistance) {
++                    closestIndex4 = closestIndex3;
++                    closestIndex3 = closestIndex2;
++                    closestIndex2 = closestIndex1;
++                    closestIndex1 = index;
++                    distanceSqr4 = distanceSqr3;
++                    distanceSqr3 = distanceSqr2;
++                    distanceSqr2 = distanceSqr1;
++                    distanceSqr1 = newDistance;
++                } else if (distanceSqr2 >= newDistance) {
++                    closestIndex4 = closestIndex3;
++                    closestIndex3 = closestIndex2;
++                    closestIndex2 = index;
++                    distanceSqr4 = distanceSqr3;
++                    distanceSqr3 = distanceSqr2;
++                    distanceSqr2 = newDistance;
++                } else if (distanceSqr3 >= newDistance) {
++                    closestIndex4 = closestIndex3;
++                    closestIndex3 = index;
++                    distanceSqr4 = distanceSqr3;
++                    distanceSqr3 = newDistance;
++                } else if (distanceSqr4 >= newDistance) {
++                    closestIndex4 = index;
++                    distanceSqr4 = newDistance;
+                 }
+             }
++            // Canvas end - look up the aquifer candidates once per column
+ 
+             Aquifer.FluidStatus closestStatus1 = this.getAquiferStatus(closestIndex1);
+             double similarity12 = similarity(distanceSqr1, distanceSqr2);
+diff --git a/net/minecraft/world/level/levelgen/LegacyRandomSource.java b/net/minecraft/world/level/levelgen/LegacyRandomSource.java
+index 9f2a3857879db2d2724b6287f93937ed4b5b6ec3..71149bf51a231f5df43c7b596fc722a719b75750 100644
+--- a/net/minecraft/world/level/levelgen/LegacyRandomSource.java
++++ b/net/minecraft/world/level/levelgen/LegacyRandomSource.java
+@@ -67,6 +67,14 @@ public class LegacyRandomSource implements BitRandomSource {
+             return new LegacyRandomSource(randomSeed);
+         }
+ 
++        // Canvas start - do not allocate a random source for a single value
++        @Override
++        public float canvas$nextFloatAt(final int x, final int y, final int z) {
++            long state = (Mth.getSeed(x, y, z) ^ this.seed ^ MULTIPLIER) & MODULUS_MASK;
++            return (int)((state * MULTIPLIER + INCREMENT & MODULUS_MASK) >> MODULUS_BITS - 24) * 5.9604645E-8F;
++        }
++        // Canvas end - do not allocate a random source for a single value
++
+         @Override
+         public RandomSource fromHashOf(final String name) {
+             int positionalSeed = name.hashCode();
+diff --git a/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java b/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
+index f623c7d9abe36f33b4b8fa8e994fcda2647aee6f..22710e21f10b191bfd3eb32ba630ca1cd78515b2 100644
+--- a/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
++++ b/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
+@@ -439,6 +439,8 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+         DensityVolume volume = noiseChunk.volume();
+         DensitySampler.Bound finalDensity = noiseChunk.cachingSamplers().get(this.settings.value().noiseRouter().finalDensity());
+ 
++        BlockState defaultBlock = this.settings.value().defaultBlock(); // Canvas - look up chunk sections and settings once
++
+         try (ScopedDensityBuffer densityBuffer = finalDensity.sampleVolume(volume)) {
+             for (int z = 0; z < volume.sizeZ(); z++) {
+                 int blockZ = volume.blockZ(z);
+@@ -446,13 +448,21 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+                 for (int x = 0; x < volume.sizeX(); x++) {
+                     int blockX = volume.blockX(x);
+ 
++                    // Canvas start - look up chunk sections and settings once
++                    int columnIndex = volume.indexUnchecked(x, 0, z);
++                    LevelChunkSection section = null;
++
+                     for (int y = volume.sizeY() - 1; y >= 0; y--) {
+                         int blockY = volume.blockY(y);
+-                        LevelChunkSection section = chunk.getSection(chunk.getSectionIndex(blockY));
+-                        float density = densityBuffer.get(volume.indexUnchecked(x, y, z));
++                        if (section == null || SectionPos.sectionRelative(blockY) == 15) {
++                            section = chunk.getSection(chunk.getSectionIndex(blockY));
++                        }
++
++                        float density = densityBuffer.get(columnIndex + y);
++                        // Canvas end - look up chunk sections and settings once
+                         BlockState state = aquifer.computeSubstance(blockX, blockY, blockZ, density);
+                         if (state == null) {
+-                            state = this.settings.value().defaultBlock();
++                            state = defaultBlock; // Canvas - look up chunk sections and settings once
+                         }
+ 
+                         state = this.debugPreliminarySurfaceLevel(noiseChunk, blockX, blockY, blockZ, state);
+diff --git a/net/minecraft/world/level/levelgen/PositionalRandomFactory.java b/net/minecraft/world/level/levelgen/PositionalRandomFactory.java
+index 0e6ce5959bc89b023de451c5fa8c12de1696897c..6c532c72a5f16d15c31d2c97bf40a16fee6a59fa 100644
+--- a/net/minecraft/world/level/levelgen/PositionalRandomFactory.java
++++ b/net/minecraft/world/level/levelgen/PositionalRandomFactory.java
+@@ -20,6 +20,13 @@ public interface PositionalRandomFactory {
+ 
+     RandomSource at(final int x, final int y, final int z);
+ 
++    // Canvas start - do not allocate a random source for a single value
++    /** Same value as {@code at(x, y, z).nextFloat()}. */
++    default float canvas$nextFloatAt(final int x, final int y, final int z) {
++        return this.at(x, y, z).nextFloat();
++    }
++    // Canvas end - do not allocate a random source for a single value
++
+     @VisibleForTesting
+     void parityConfigString(StringBuilder sb);
+ }
+diff --git a/net/minecraft/world/level/levelgen/XoroshiroRandomSource.java b/net/minecraft/world/level/levelgen/XoroshiroRandomSource.java
+index 66c7a7f763d73805747c5efe2f09a780b17c12d3..483040477a38ef3a65f916efdf41b7b41dbe89e4 100644
+--- a/net/minecraft/world/level/levelgen/XoroshiroRandomSource.java
++++ b/net/minecraft/world/level/levelgen/XoroshiroRandomSource.java
+@@ -125,6 +125,19 @@ public class XoroshiroRandomSource implements RandomSource {
+             return new XoroshiroRandomSource(randomSeed, this.seedHi);
+         }
+ 
++        // Canvas start - do not allocate a random source for a single value
++        @Override
++        public float canvas$nextFloatAt(final int x, final int y, final int z) {
++            long lo = Mth.getSeed(x, y, z) ^ this.seedLo;
++            long hi = this.seedHi;
++            if ((lo | hi) == 0L) {
++                return this.at(x, y, z).nextFloat();
++            }
++
++            return (Long.rotateLeft(lo + hi, 17) + lo >>> 64 - 24) * FLOAT_UNIT;
++        }
++        // Canvas end - do not allocate a random source for a single value
++
+         @Override
+         public RandomSource fromHashOf(final String name) {
+             RandomSupport.Seed128bit seed = RandomSupport.seedFromHashOf(name);
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/CachingDensitySampler.java b/net/minecraft/world/level/levelgen/densityfunction/CachingDensitySampler.java
+index 4c093aed0b39ead8350daf5b0c805b5851ea3a4f..336b0c684fd82f0ac471e40d413c7c1abef28a08 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/CachingDensitySampler.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/CachingDensitySampler.java
+@@ -1,6 +1,8 @@
+ package net.minecraft.world.level.levelgen.densityfunction;
+ 
+ public record CachingDensitySampler(int id, DensitySampler input) implements DensitySampler {
++    @Override public int canvas$rowAlignment() { return this.input.canvas$rowAlignment(); } // Canvas - sample only the needed rows of density branches
++
+     @Override
+     public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+         context.sampleVolumeCached(this.id, this.input, outputBuffer, volume);
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/DensityRows.java b/net/minecraft/world/level/levelgen/densityfunction/DensityRows.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..90e55091ac4a20068a0f193e5bab9af7f5ad4f4e
+--- /dev/null
++++ b/net/minecraft/world/level/levelgen/densityfunction/DensityRows.java
+@@ -0,0 +1,132 @@
++package net.minecraft.world.level.levelgen.densityfunction;
++
++/**
++ * Canvas - sample only the needed rows of density branches
++ * <p>
++ * Choices between two functions (range_choice, interval_select, lerp) used to sample every branch for the whole volume and
++ * throw most of the values away: for example the cave functions were computed for all the air above the terrain. The helpers
++ * here restrict a branch to the rows (y indices) which can be selected.
++ * <p>
++ * The values must stay bit-identical, so a sampler has to declare with {@link DensitySampler#canvas$rowAlignment()} that a
++ * value does not depend on the volume it was sampled with.
++ */
++public final class DensityRows {
++    /** Volumes with fewer rows are always sampled as a whole. */
++    private static final int MIN_ROWS = 8;
++
++    private DensityRows() {
++    }
++
++    /** Alignment required by a sampler that reads two inputs, 0 if any of them can not be split. */
++    public static int combine(final int first, final int second) {
++        if (first <= 0 || second <= 0) {
++            return 0;
++        }
++        if (first % second == 0) {
++            return first;
++        }
++        return second % first == 0 ? second : first * second;
++    }
++
++    static boolean isAligned(final DensityVolume volume, final int alignment) {
++        return Math.floorMod(volume.minBlockY(), alignment) == 0;
++    }
++
++    /** Largest row {@code <= row} at which a sub volume may start. The first row is always valid: it is what the whole volume starts with. */
++    static int alignDown(final DensityVolume volume, final int alignment, int row) {
++        while (row > 0 && Math.floorMod(volume.blockY(row), alignment) != 0) {
++            row--;
++        }
++        return row;
++    }
++
++    static DensityVolume rows(final DensityVolume volume, final int minRow, final int maxRow) {
++        return new DensityVolume(
++            volume.sizeX(), maxRow - minRow + 1, volume.sizeZ(),
++            volume.minBlockX(), volume.blockY(minRow), volume.minBlockZ(),
++            volume.stepBlockX(), volume.stepBlockY(), volume.stepBlockZ()
++        );
++    }
++
++    /** Copies rows between two buffers that have the same columns. */
++    static void copyRows(
++        final DensityBuffer from, final int fromSizeY, final int fromRow, final DensityBuffer to, final int toSizeY, final int toRow, final int rows, final int columns
++    ) {
++        for (int column = 0; column < columns; column++) {
++            System.arraycopy(from.values, column * fromSizeY + fromRow, to.values, column * toSizeY + toRow, rows);
++        }
++    }
++
++    /**
++     * Samples the rows {@code minRow..maxRow}, the other rows of the output are undefined afterwards.
++     * Does nothing when the range is empty.
++     */
++    public static void sampleRows(
++        final DensitySampler sampler, final SamplerContext context, final DensityBuffer output, final DensityVolume volume, final int minRow, final int maxRow
++    ) {
++        if (minRow > maxRow) {
++            return;
++        }
++
++        int sizeY = volume.sizeY();
++        if (sizeY >= MIN_ROWS && maxRow - minRow + 1 < sizeY) {
++            int alignment = sampler.canvas$rowAlignment();
++            if (alignment > 0) {
++                int start = alignDown(volume, alignment, minRow);
++                int rows = maxRow - start + 1;
++                if (rows < sizeY) {
++                    DensityVolume narrowed = rows(volume, start, maxRow);
++
++                    try (ScopedDensityBuffer buffer = context.acquireBuffer(narrowed)) {
++                        sampler.sampleVolume(context, buffer, narrowed);
++                        copyRows(buffer, rows, 0, output, sizeY, start, rows, volume.sizeX() * volume.sizeZ());
++                    }
++
++                    return;
++                }
++            }
++        }
++
++        sampler.sampleVolume(context, output, volume);
++    }
++
++    /** Samples every row that has at least one value whose selector differs from {@code skip}; the other values are undefined afterwards. */
++    static void sampleRowsExcept(
++        final DensitySampler sampler, final SamplerContext context, final DensityBuffer output, final DensityVolume volume, final DensityBuffer selector, final float skip
++    ) {
++        int sizeY = volume.sizeY();
++        int size = volume.size();
++        float[] values = selector.values;
++        int minRow = sizeY;
++        int maxRow = -1;
++
++        for (int base = 0; base < size; base += sizeY) {
++            for (int row = 0; row < minRow; row++) {
++                if (values[base + row] != skip) {
++                    minRow = row;
++                }
++            }
++
++            for (int row = sizeY - 1; row > maxRow; row--) {
++                if (values[base + row] != skip) {
++                    maxRow = row;
++                }
++            }
++        }
++
++        sampleRows(sampler, context, output, volume, minRow, maxRow);
++    }
++
++    /** Whether any value of the selector differs from {@code skip}. */
++    public static boolean anyExcept(final DensityBuffer selector, final float skip) {
++        float[] values = selector.values;
++
++        for (int i = 0, size = selector.size(); i < size; i++) {
++            if (values[i] != skip) {
++                return true;
++            }
++        }
++
++        return false;
++    }
++}
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/DensitySampler.java b/net/minecraft/world/level/levelgen/densityfunction/DensitySampler.java
+index c2fabcf2f68375c4c61123741632106ac0eb6430..ed07fc0ad5e2086ff9a6ff9ce24374d198b9a20a 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/DensitySampler.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/DensitySampler.java
+@@ -22,6 +22,23 @@ public interface DensitySampler {
+ 
+     float sampleValue(SamplerContext context, int blockX, int blockY, int blockZ);
+ 
++    // Canvas start - sample only the needed rows of density branches
++    /**
++     * A positive value declares that the value of a block does not depend on the volume it is sampled with, as long as the
++     * volume starts at a multiple of the returned block count on the y-axis. 0: not known, always sample the whole volume.
++     */
++    default int canvas$rowAlignment() {
++        return 0;
++    }
++
++    /** Like sampleVolume, but the values where the selector equals {@code skip} are not needed and undefined afterwards. */
++    default void canvas$sampleVolumeExcept(
++        final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final DensityBuffer selector, final float skip
++    ) {
++        DensityRows.sampleRowsExcept(this, context, outputBuffer, volume, selector, skip);
++    }
++    // Canvas end - sample only the needed rows of density branches
++
+     default DensitySampler.Bound bind(final SamplerContext context) {
+         return new DensitySampler.Bound(this, context);
+     }
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java b/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java
+index b4520b2b9942ce5e16eb7290b1aa79dfb9e46189..af40617da25523de371b8cb57860a53cb31fd3b3 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java
+@@ -61,6 +61,7 @@ public class SamplerContext {
+             input.sampleVolume(this, outputBuffer, volume);
+         } else {
+             if (cell.buffer == null || !volume.equals(cell.volume)) {
++                if (this.canvas$reuseCachedRows(cell, input, outputBuffer, volume)) return; // Canvas - sample only the needed rows of density branches
+                 if (cell.buffer != null) {
+                     cell.buffer.close();
+                 }
+@@ -74,6 +75,84 @@ public class SamplerContext {
+         }
+     }
+ 
++    // Canvas start - sample only the needed rows of density branches
++    /**
++     * The branches of a choice request different rows of the same cached function. Serves rows which are already there, and
++     * extends the cached rows when only a part is missing, so that no row is computed twice.
++     */
++    private boolean canvas$reuseCachedRows(
++        final SamplerContext.CacheCell cell, final DensitySampler input, final DensityBuffer outputBuffer, final DensityVolume volume
++    ) {
++        DensityVolume cached = cell.volume;
++        if (cell.buffer == null || cached == null
++            || cached.sizeX() != volume.sizeX() || cached.sizeZ() != volume.sizeZ()
++            || cached.minBlockX() != volume.minBlockX() || cached.minBlockZ() != volume.minBlockZ()
++            || cached.stepBlockX() != volume.stepBlockX() || cached.stepBlockY() != volume.stepBlockY() || cached.stepBlockZ() != volume.stepBlockZ()) {
++            return false;
++        }
++
++        int step = volume.stepBlockY();
++        int minDifference = volume.minBlockY() - cached.minBlockY();
++        if (minDifference % step != 0) {
++            return false;
++        }
++
++        int alignment = input.canvas$rowAlignment();
++        if (alignment <= 0 || minDifference != 0 && !(DensityRows.isAligned(cached, alignment) && DensityRows.isAligned(volume, alignment))) {
++            return false;
++        }
++
++        // rows relative to the cached volume
++        int minRow = minDifference / step;
++        int maxRow = minRow + volume.sizeY() - 1;
++        int unionMinRow = Math.min(minRow, 0);
++        int unionMaxRow = Math.max(maxRow, cached.sizeY() - 1);
++        int unionRows = unionMaxRow - unionMinRow + 1;
++        int columns = volume.sizeX() * volume.sizeZ();
++        if (unionRows != cached.sizeY()) {
++            if (unionRows - cached.sizeY() > 2 * volume.sizeY()) {
++                return false; // too far from each other
++            }
++
++            DensityVolume union = new DensityVolume(
++                volume.sizeX(), unionRows, volume.sizeZ(),
++                volume.minBlockX(), cached.minBlockY() + unionMinRow * step, volume.minBlockZ(),
++                volume.stepBlockX(), step, volume.stepBlockZ()
++            );
++            int cachedStart = -unionMinRow;
++            int cachedEnd = cachedStart + cached.sizeY();
++            ScopedDensityBuffer unionBuffer = this.acquireBuffer(union);
++            DensityRows.copyRows(cell.buffer, cached.sizeY(), 0, unionBuffer, unionRows, cachedStart, cached.sizeY(), columns);
++            if (cachedStart > 0) {
++                this.canvas$sampleRows(input, unionBuffer, union, 0, cachedStart - 1, columns);
++            }
++
++            if (cachedEnd < unionRows) {
++                this.canvas$sampleRows(input, unionBuffer, union, DensityRows.alignDown(union, alignment, cachedEnd), unionRows - 1, columns);
++            }
++
++            cell.buffer.close();
++            cell.buffer = unionBuffer;
++            cell.volume = union;
++            minRow -= unionMinRow;
++        }
++
++        DensityRows.copyRows(cell.buffer, unionRows, minRow, outputBuffer, volume.sizeY(), 0, volume.sizeY(), columns);
++        return true;
++    }
++
++    private void canvas$sampleRows(
++        final DensitySampler input, final DensityBuffer output, final DensityVolume volume, final int minRow, final int maxRow, final int columns
++    ) {
++        DensityVolume rows = DensityRows.rows(volume, minRow, maxRow);
++
++        try (ScopedDensityBuffer buffer = this.acquireBuffer(rows)) {
++            input.sampleVolume(this, buffer, rows);
++            DensityRows.copyRows(buffer, rows.sizeY(), 0, output, volume.sizeY(), minRow, rows.sizeY(), columns);
++        }
++    }
++    // Canvas end - sample only the needed rows of density branches
++
+     float sampleValueCached(final int cacheId, final DensitySampler input, final int blockX, final int blockY, final int blockZ) {
+         SamplerContext.CacheCell cell = this.getCacheCell(cacheId);
+         if (cell == null) {
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/generator/ConstantFunction.java b/net/minecraft/world/level/levelgen/densityfunction/generator/ConstantFunction.java
+index b46205f228ee1e06fa80d44bc34c75b0d262ce96..556959ca0936f0dc61703d6455cc6ce02da1602d 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/generator/ConstantFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/generator/ConstantFunction.java
+@@ -42,6 +42,8 @@ public record ConstantFunction(float value) implements DensityFunction {
+     }
+ 
+     public record Sampler(float value) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return 1; } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             outputBuffer.fill(this.value);
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/generator/DistanceToPointFunction.java b/net/minecraft/world/level/levelgen/densityfunction/generator/DistanceToPointFunction.java
+index d186b2d95c356c026b822242f3863e62195d121e..590693467ba95bf4953e06993f4854f614623f7b 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/generator/DistanceToPointFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/generator/DistanceToPointFunction.java
+@@ -47,6 +47,8 @@ public record DistanceToPointFunction(Vec3i point, DistanceMetric metric) implem
+     }
+ 
+     private record Sampler(int x, int y, int z, DistanceMetric metric) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return 1; } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             int index = 0;
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/generator/EndIslandFunction.java b/net/minecraft/world/level/levelgen/densityfunction/generator/EndIslandFunction.java
+index 04060959dc10bae58d39d41c3d30138e1eecc36d..677789edad710754be2fa3c72f9a5a11d8c3f374 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/generator/EndIslandFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/generator/EndIslandFunction.java
+@@ -70,6 +70,8 @@ public record EndIslandFunction() implements DensityFunction {
+     }
+ 
+     private record Sampler(SimplexNoise islandNoise) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return 1; } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             for (int z = 0; z < volume.sizeZ(); z++) {
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/generator/GradientFunction.java b/net/minecraft/world/level/levelgen/densityfunction/generator/GradientFunction.java
+index d556f6231a43e31a22239b27702da0f836685642..c728febe52b1b7fa600424d66aad0c9332829873 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/generator/GradientFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/generator/GradientFunction.java
+@@ -96,6 +96,8 @@ public record GradientFunction(Direction.Axis axis, TilingMode tiling, int fromC
+     }
+ 
+     private interface GradientSampler extends DensitySampler {
++        @Override default int canvas$rowAlignment() { return 1; } // Canvas - sample only the needed rows of density branches
++
+         static void sampleVolume(final GradientFunction.GradientSampler sampler, final DensityBuffer output, final DensityVolume volume) {
+             switch (sampler.axis()) {
+                 case X:
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java b/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java
+index 3d1453a90f743a2ed21c7f4bd10a9099db4d9c28..2d9892ec2fd6fea2184823e4ad0bfd57d902e036 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java
+@@ -7,6 +7,7 @@ import net.minecraft.core.Holder;
+ import net.minecraft.util.Interval;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityBuffer;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
++import net.minecraft.world.level.levelgen.densityfunction.DensityRows; // Canvas
+ import net.minecraft.world.level.levelgen.densityfunction.DensityFunctions;
+ import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
+@@ -83,12 +84,28 @@ public record NoiseFunction(
+     }
+ 
+     public record Sampler(Noise noise, double xzScale, double yScale) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return 1; } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             outputBuffer.fill(0.0F);
+             this.noise.addToVolume(outputBuffer, volume, this.xzScale, this.yScale, 1.0F);
+         }
+ 
++        // Canvas start - sample only the needed rows of density branches
++        @Override
++        public void canvas$sampleVolumeExcept(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final DensityBuffer selector, final float skip
++        ) {
++            if (!DensityRows.anyExcept(selector, skip)) {
++                return;
++            }
++
++            outputBuffer.fill(0.0F);
++            this.noise.canvas$addToVolumeExcept(outputBuffer, volume, this.xzScale, this.yScale, 1.0F, selector, skip);
++        }
++        // Canvas end - sample only the needed rows of density branches
++
+         @Override
+         public float sampleValue(final SamplerContext context, final int blockX, final int blockY, final int blockZ) {
+             return this.noise.get(blockX * this.xzScale, blockY * this.yScale, blockZ * this.xzScale);
+@@ -97,6 +114,8 @@ public record NoiseFunction(
+ 
+     public record ShiftedXyzSampler(DensitySampler shiftX, DensitySampler shiftY, DensitySampler shiftZ, Noise noise, double xzScale, double yScale)
+         implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return DensityRows.combine(this.shiftX.canvas$rowAlignment(), DensityRows.combine(this.shiftY.canvas$rowAlignment(), this.shiftZ.canvas$rowAlignment())); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.shiftX.sampleVolume(context, outputBuffer, volume);
+@@ -137,6 +156,8 @@ public record NoiseFunction(
+     }
+ 
+     public record ShiftedXzSampler(DensitySampler shiftX, DensitySampler shiftZ, Noise noise, double xzScale, double yScale) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return DensityRows.combine(this.shiftX.canvas$rowAlignment(), this.shiftZ.canvas$rowAlignment()); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.shiftX.sampleVolume(context, outputBuffer, volume);
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/BinaryFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/BinaryFunction.java
+index f54ddd8943e503f251e0db5c6dd0edb8f5ca700e..2930fec0eabb963a706d6e076f1652b0834e1aef 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/BinaryFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/BinaryFunction.java
+@@ -6,6 +6,7 @@ import com.mojang.serialization.codecs.RecordCodecBuilder;
+ import net.minecraft.util.Interval;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityBuffer;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
++import net.minecraft.world.level.levelgen.densityfunction.DensityRows; // Canvas
+ import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
+ import net.minecraft.world.level.levelgen.densityfunction.DfRewriteRule;
+@@ -152,6 +153,8 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record AddSampler(DensitySampler left, DensitySampler right) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return DensityRows.combine(this.left.canvas$rowAlignment(), this.right.canvas$rowAlignment()); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.left.sampleVolume(context, outputBuffer, volume);
+@@ -172,6 +175,8 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record ConstAddSampler(DensitySampler left, float right) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return this.left.canvas$rowAlignment(); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.left.sampleVolume(context, outputBuffer, volume);
+@@ -181,6 +186,19 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+             }
+         }
+ 
++        // Canvas start - sample only the needed rows of density branches
++        @Override
++        public void canvas$sampleVolumeExcept(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final DensityBuffer selector, final float skip
++        ) {
++            this.left.canvas$sampleVolumeExcept(context, outputBuffer, volume, selector, skip);
++
++            for (int i = 0; i < outputBuffer.size(); i++) {
++                outputBuffer.set(i, outputBuffer.get(i) + this.right);
++            }
++        }
++        // Canvas end - sample only the needed rows of density branches
++
+         @Override
+         public float sampleValue(final SamplerContext context, final int blockX, final int blockY, final int blockZ) {
+             return this.left.sampleValue(context, blockX, blockY, blockZ) + this.right;
+@@ -188,6 +206,8 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record ConstDivSampler(float left, DensitySampler right) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return this.right.canvas$rowAlignment(); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.right.sampleVolume(context, outputBuffer, volume);
+@@ -204,6 +224,8 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record ConstMaxSampler(DensitySampler left, float right) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return this.left.canvas$rowAlignment(); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.left.sampleVolume(context, outputBuffer, volume);
+@@ -222,6 +244,8 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record ConstMinSampler(DensitySampler left, float right) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return this.left.canvas$rowAlignment(); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.left.sampleVolume(context, outputBuffer, volume);
+@@ -240,6 +264,8 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record ConstMulSampler(DensitySampler left, float right) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return this.left.canvas$rowAlignment(); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.left.sampleVolume(context, outputBuffer, volume);
+@@ -249,6 +275,19 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+             }
+         }
+ 
++        // Canvas start - sample only the needed rows of density branches
++        @Override
++        public void canvas$sampleVolumeExcept(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final DensityBuffer selector, final float skip
++        ) {
++            this.left.canvas$sampleVolumeExcept(context, outputBuffer, volume, selector, skip);
++
++            for (int i = 0; i < outputBuffer.size(); i++) {
++                outputBuffer.set(i, outputBuffer.get(i) * this.right);
++            }
++        }
++        // Canvas end - sample only the needed rows of density branches
++
+         @Override
+         public float sampleValue(final SamplerContext context, final int blockX, final int blockY, final int blockZ) {
+             return this.left.sampleValue(context, blockX, blockY, blockZ) * this.right;
+@@ -256,6 +295,8 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record ConstSubSampler(float left, DensitySampler right) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return this.right.canvas$rowAlignment(); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.right.sampleVolume(context, outputBuffer, volume);
+@@ -272,6 +313,8 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record DivSampler(DensitySampler left, DensitySampler right) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return DensityRows.combine(this.left.canvas$rowAlignment(), this.right.canvas$rowAlignment()); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.left.sampleVolume(context, outputBuffer, volume);
+@@ -293,6 +336,8 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record MaxSampler(DensitySampler left, DensitySampler right, float rightMaxValue) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return DensityRows.combine(this.left.canvas$rowAlignment(), this.right.canvas$rowAlignment()); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.left.sampleVolume(context, outputBuffer, volume);
+@@ -317,6 +362,8 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record MinSampler(DensitySampler left, DensitySampler right, float rightMinValue) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return DensityRows.combine(this.left.canvas$rowAlignment(), this.right.canvas$rowAlignment()); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.left.sampleVolume(context, outputBuffer, volume);
+@@ -341,6 +388,8 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record MulSampler(DensitySampler left, DensitySampler right) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return DensityRows.combine(this.left.canvas$rowAlignment(), this.right.canvas$rowAlignment()); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.left.sampleVolume(context, outputBuffer, volume);
+@@ -362,6 +411,8 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record SubSampler(DensitySampler left, DensitySampler right) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return DensityRows.combine(this.left.canvas$rowAlignment(), this.right.canvas$rowAlignment()); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.left.sampleVolume(context, outputBuffer, volume);
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/BlendDensityFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/BlendDensityFunction.java
+index 8ef43ef0cdf5a31a00b4a99046d5e4490aabd457..da87b044afbddd3cb172397064e2db0e2beb2607 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/BlendDensityFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/BlendDensityFunction.java
+@@ -43,6 +43,8 @@ public record BlendDensityFunction(DensityFunction input) implements DensityFunc
+     }
+ 
+     private record Sampler(DensitySampler input) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return this.input.canvas$rowAlignment(); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/ClampFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/ClampFunction.java
+index c3cc591f4640a0a4484464dbd6b2583f2b6a394b..affa46e6470bfbb8934980cf32ef206bf8cb583a 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/ClampFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/ClampFunction.java
+@@ -57,6 +57,8 @@ public record ClampFunction(DensityFunction input, float min, float max) impleme
+     }
+ 
+     public record Sampler(DensitySampler input, float min, float max) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return this.input.canvas$rowAlignment(); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java
+index 69e7106a9006f8b3f48f201d2d0c996e83d8e6be..c0de8ad7d5e122384bf4414539bf40bae01f09f5 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java
+@@ -7,6 +7,7 @@ import net.minecraft.util.Interval;
+ import net.minecraft.util.Mth;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityBuffer;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
++import net.minecraft.world.level.levelgen.densityfunction.DensityRows; // Canvas
+ import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
+ import net.minecraft.world.level.levelgen.densityfunction.DfRewriteRule;
+@@ -52,6 +53,8 @@ public record InterpolatedFunction(DensityFunction input, int cellSizeXz, int ce
+     }
+ 
+     private record Sampler(DensitySampler input, int cellSizeXz, int cellSizeY, float cellSizeXzInv, float cellSizeYInv) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return DensityRows.combine(this.cellSizeY, this.input.canvas$rowAlignment()); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             if ((volume.stepBlockX() == this.cellSizeXz || volume.sizeX() == 1)
+@@ -120,83 +123,67 @@ public record InterpolatedFunction(DensityFunction input, int cellSizeXz, int ce
+             try (ScopedDensityBuffer cellBuffer = context.acquireBuffer(cellVolume)) {
+                 this.input.sampleVolume(context, cellBuffer, cellVolume);
+ 
+-                for (int cellZ = 0; cellZ < cellCountZ; cellZ++) {
+-                    int nextCellZ = Math.min(cellZ + 1, cellVolume.sizeZ() - 1);
+-
+-                    for (int cellX = 0; cellX < cellCountX; cellX++) {
+-                        int nextCellX = Math.min(cellX + 1, cellVolume.sizeX() - 1);
+-                        float v000 = cellBuffer.get(cellVolume.indexUnchecked(cellX, 0, cellZ));
+-                        float v100 = cellBuffer.get(cellVolume.indexUnchecked(nextCellX, 0, cellZ));
+-                        float v001 = cellBuffer.get(cellVolume.indexUnchecked(cellX, 0, nextCellZ));
+-                        float v101 = cellBuffer.get(cellVolume.indexUnchecked(nextCellX, 0, nextCellZ));
+-
+-                        for (int cellY = 0; cellY < cellCountY; cellY++) {
+-                            int nextCellY = Math.min(cellY + 1, cellVolume.sizeY() - 1);
+-                            float v010 = cellBuffer.get(cellVolume.indexUnchecked(cellX, nextCellY, cellZ));
+-                            float v110 = cellBuffer.get(cellVolume.indexUnchecked(nextCellX, nextCellY, cellZ));
+-                            float v011 = cellBuffer.get(cellVolume.indexUnchecked(cellX, nextCellY, nextCellZ));
+-                            float v111 = cellBuffer.get(cellVolume.indexUnchecked(nextCellX, nextCellY, nextCellZ));
+-                            this.fillCell(outputBuffer, volume, cellVolume, cellX, cellY, cellZ, v000, v100, v010, v110, v001, v101, v011, v111);
+-                            v000 = v010;
+-                            v100 = v110;
+-                            v001 = v011;
+-                            v101 = v111;
++                // Canvas start - interpolate whole columns
++                // Same operations as interpolating cell by cell: the upper corners of a cell are the lower ones of the next cell, so the values
++                // on the cell borders are computed once per block column, and the output is written in memory order.
++                float[] cells = cellBuffer.values;
++                float[] output = outputBuffer.values;
++                int levels = cellVolume.sizeY();
++                int sizeY = volume.sizeY();
++                int firstCellY = cellVolume.minBlockY() - volume.minBlockY();
++
++                try (ScopedDensityBuffer levelBuffer = context.acquireBuffer(new DensityVolume(1, levels, 1, 0, 0, 0))) {
++                    float[] level = levelBuffer.values;
++
++                    for (int z = 0, index = 0; z < volume.sizeZ(); z++) {
++                        int cellRelativeZ = volume.minBlockZ() + z - cellVolume.minBlockZ();
++                        int cellZ = cellRelativeZ / this.cellSizeXz;
++                        int nextCellZ = Math.min(cellZ + 1, cellVolume.sizeZ() - 1);
++                        float alphaZ = (cellRelativeZ - cellZ * this.cellSizeXz) * this.cellSizeXzInv;
++
++                        for (int x = 0; x < volume.sizeX(); x++, index += sizeY) {
++                            int cellRelativeX = volume.minBlockX() + x - cellVolume.minBlockX();
++                            int cellX = cellRelativeX / this.cellSizeXz;
++                            int nextCellX = Math.min(cellX + 1, cellVolume.sizeX() - 1);
++                            float alphaX = (cellRelativeX - cellX * this.cellSizeXz) * this.cellSizeXzInv;
++                            interpolateLevels(
++                                level, cells, levels, alphaX, alphaZ,
++                                cellVolume.indexUnchecked(cellX, 0, cellZ), cellVolume.indexUnchecked(cellX, 0, nextCellZ),
++                                cellVolume.indexUnchecked(nextCellX, 0, cellZ), cellVolume.indexUnchecked(nextCellX, 0, nextCellZ)
++                            );
++
++                            for (int cellY = 0; cellY < cellCountY; cellY++) {
++                                int cellOutputY = firstCellY + cellY * this.cellSizeY;
++                                int y0 = Math.max(0, -cellOutputY);
++                                int y1 = Math.min(this.cellSizeY, sizeY - cellOutputY);
++                                float value0 = level[cellY];
++                                float value1 = level[Math.min(cellY + 1, levels - 1)];
++                                float valueStep = (value1 - value0) * this.cellSizeYInv;
++                                float value = value0 + valueStep * y0;
++                                int outputIndex = index + cellOutputY;
++
++                                for (int y = y0; y < y1; y++) {
++                                    output[outputIndex + y] = value;
++                                    value += valueStep;
++                                }
++                            }
+                         }
+                     }
+                 }
+             }
+         }
+ 
+-        private void fillCell(
+-            final DensityBuffer outputBuffer,
+-            final DensityVolume outputVolume,
+-            final DensityVolume cellVolume,
+-            final int cellX,
+-            final int cellY,
+-            final int cellZ,
+-            final float v000,
+-            final float v100,
+-            final float v010,
+-            final float v110,
+-            final float v001,
+-            final float v101,
+-            final float v011,
+-            final float v111
++        private static void interpolateLevels(
++            final float[] level, final float[] cells, final int levels, final float alphaX, final float alphaZ,
++            final int index00, final int index01, final int index10, final int index11
+         ) {
+-            int cellOutputX = cellVolume.blockX(cellX) - outputVolume.minBlockX();
+-            int cellOutputY = cellVolume.blockY(cellY) - outputVolume.minBlockY();
+-            int cellOutputZ = cellVolume.blockZ(cellZ) - outputVolume.minBlockZ();
+-            int x0 = Math.max(0, -cellOutputX);
+-            int y0 = Math.max(0, -cellOutputY);
+-            int z0 = Math.max(0, -cellOutputZ);
+-            int x1 = Math.min(this.cellSizeXz, outputVolume.sizeX() - cellOutputX) - 1;
+-            int y1 = Math.min(this.cellSizeY, outputVolume.sizeY() - cellOutputY) - 1;
+-            int z1 = Math.min(this.cellSizeXz, outputVolume.sizeZ() - cellOutputZ) - 1;
+-
+-            for (int z = z0; z <= z1; z++) {
+-                int outputZ = cellOutputZ + z;
+-                float alphaZ = z * this.cellSizeXzInv;
+-                float v00_ = Mth.lerp(alphaZ, v000, v001);
+-                float v01_ = Mth.lerp(alphaZ, v010, v011);
+-                float v10_ = Mth.lerp(alphaZ, v100, v101);
+-                float v11_ = Mth.lerp(alphaZ, v110, v111);
+-
+-                for (int x = x0; x <= x1; x++) {
+-                    int outputX = cellOutputX + x;
+-                    float alphaX = x * this.cellSizeXzInv;
+-                    float v_0_ = Mth.lerp(alphaX, v00_, v10_);
+-                    float v_1_ = Mth.lerp(alphaX, v01_, v11_);
+-                    float valueStep = (v_1_ - v_0_) * this.cellSizeYInv;
+-                    float value = v_0_ + valueStep * y0;
+-                    int outputIndex = outputVolume.indexUnchecked(outputX, cellOutputY + y0, outputZ);
+-
+-                    for (int y = y0; y <= y1; y++) {
+-                        outputBuffer.set(outputIndex++, value);
+-                        value += valueStep;
+-                    }
+-                }
++            for (int y = 0; y < levels; y++) {
++                float v0 = Mth.lerp(alphaZ, cells[index00 + y], cells[index01 + y]);
++                float v1 = Mth.lerp(alphaZ, cells[index10 + y], cells[index11 + y]);
++                level[y] = Mth.lerp(alphaX, v0, v1);
+             }
+         }
++        // Canvas end - interpolate whole columns
+ 
+         @Override
+         public float sampleValue(final SamplerContext context, final int blockX, final int blockY, final int blockZ) {
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/IntervalSelectFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/IntervalSelectFunction.java
+index 817eb41b3ff89157bba4caf0081a553cd9e11d0a..6cfe56bd34bdb8093a5590fc2f593bbd8c4e8cec 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/IntervalSelectFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/IntervalSelectFunction.java
+@@ -13,6 +13,7 @@ import java.util.function.Function;
+ import net.minecraft.util.Interval;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityBuffer;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
++import net.minecraft.world.level.levelgen.densityfunction.DensityRows; // Canvas
+ import net.minecraft.world.level.levelgen.densityfunction.DensityFunctions;
+ import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
+@@ -97,29 +98,58 @@ public record IntervalSelectFunction(DensityFunction input, FloatList thresholds
+     }
+ 
+     private record Sampler(DensitySampler input, float[] thresholds, DensitySampler[] samplers) implements DensitySampler {
++        // Canvas start - sample only the needed rows of density branches
++        @Override
++        public int canvas$rowAlignment() {
++            int alignment = this.input.canvas$rowAlignment();
++            for (DensitySampler sampler : this.samplers) {
++                alignment = DensityRows.combine(alignment, sampler.canvas$rowAlignment());
++            }
++            return alignment;
++        }
++        // Canvas end - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
+-            ScopedDensityBuffer[] buffers = new ScopedDensityBuffer[this.samplers.length];
+-
+-            try {
+-                for (int i = 0; i < this.samplers.length; i++) {
+-                    ScopedDensityBuffer buffer = context.acquireBuffer(volume);
+-                    buffers[i] = buffer;
+-                    this.samplers[i].sampleVolume(context, buffer, volume);
++            // Canvas start - sample only the needed rows of density branches
++            float[] output = outputBuffer.values;
++            int size = volume.size();
++
++            try (ScopedDensityBuffer indexBuffer = context.acquireBuffer(volume);
++                 ScopedDensityBuffer selectorBuffer = context.acquireBuffer(volume);
++                 ScopedDensityBuffer valueBuffer = context.acquireBuffer(volume)) {
++                float[] index = indexBuffer.values;
++                float[] selector = selectorBuffer.values;
++                float[] value = valueBuffer.values;
++
++                for (int i = 0; i < size; i++) {
++                    index[i] = this.selectSamplerIndex(output[i]);
+                 }
+ 
+-                for (int i = 0; i < outputBuffer.size(); i++) {
+-                    int samplerIndex = this.selectSamplerIndex(outputBuffer.get(i));
+-                    outputBuffer.set(i, buffers[samplerIndex].get(i));
+-                }
+-            } finally {
+-                for (ScopedDensityBuffer buffer : buffers) {
+-                    if (buffer != null) {
+-                        buffer.close();
++                for (int samplerIndex = 0; samplerIndex < this.samplers.length; samplerIndex++) {
++                    boolean any = false;
++
++                    for (int i = 0; i < size; i++) {
++                        boolean selected = index[i] == samplerIndex;
++                        selector[i] = selected ? 1.0F : 0.0F;
++                        any |= selected;
++                    }
++
++                    if (!any) {
++                        continue;
++                    }
++
++                    this.samplers[samplerIndex].canvas$sampleVolumeExcept(context, valueBuffer, volume, selectorBuffer, 0.0F);
++
++                    for (int i = 0; i < size; i++) {
++                        if (selector[i] != 0.0F) {
++                            output[i] = value[i];
++                        }
+                     }
+                 }
+             }
++            // Canvas end - sample only the needed rows of density branches
+         }
+ 
+         @Override
+@@ -140,6 +170,8 @@ public record IntervalSelectFunction(DensityFunction input, FloatList thresholds
+     }
+ 
+     private record SingleThresholdSampler(DensitySampler input, float threshold, DensitySampler ifBelow, DensitySampler ifAbove) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return DensityRows.combine(this.input.canvas$rowAlignment(), DensityRows.combine(this.ifBelow.canvas$rowAlignment(), this.ifAbove.canvas$rowAlignment())); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/LerpFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/LerpFunction.java
+index 9eb77fed666fc692d2da205795e1486091209bdf..b0e0c490e0c7fd444c63cdc8a010f2965a81a6d0 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/LerpFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/LerpFunction.java
+@@ -6,6 +6,7 @@ import net.minecraft.util.Interval;
+ import net.minecraft.util.Mth;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityBuffer;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
++import net.minecraft.world.level.levelgen.densityfunction.DensityRows; // Canvas
+ import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
+ import net.minecraft.world.level.levelgen.densityfunction.DfRewriteRule;
+@@ -61,12 +62,14 @@ public record LerpFunction(DensityFunction alpha, DensityFunction first, Density
+     }
+ 
+     public record ConstFirstSampler(DensitySampler alpha, float first, DensitySampler second) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return DensityRows.combine(this.alpha.canvas$rowAlignment(), this.second.canvas$rowAlignment()); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.alpha.sampleVolume(context, outputBuffer, volume);
+ 
+             try (ScopedDensityBuffer secondBuffer = context.acquireBuffer(volume)) {
+-                this.second.sampleVolume(context, secondBuffer, volume);
++                this.second.canvas$sampleVolumeExcept(context, secondBuffer, volume, outputBuffer, 0.0F); // Canvas - sample only the needed rows of density branches
+ 
+                 for (int i = 0; i < outputBuffer.size(); i++) {
+                     float alpha = outputBuffer.get(i);
+@@ -96,12 +99,14 @@ public record LerpFunction(DensityFunction alpha, DensityFunction first, Density
+     }
+ 
+     public record ConstSecondSampler(DensitySampler alpha, DensitySampler first, float second) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return DensityRows.combine(this.alpha.canvas$rowAlignment(), this.first.canvas$rowAlignment()); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.alpha.sampleVolume(context, outputBuffer, volume);
+ 
+             try (ScopedDensityBuffer firstBuffer = context.acquireBuffer(volume)) {
+-                this.first.sampleVolume(context, firstBuffer, volume);
++                this.first.canvas$sampleVolumeExcept(context, firstBuffer, volume, outputBuffer, 1.0F); // Canvas - sample only the needed rows of density branches
+ 
+                 for (int i = 0; i < outputBuffer.size(); i++) {
+                     float alpha = outputBuffer.get(i);
+@@ -129,15 +134,17 @@ public record LerpFunction(DensityFunction alpha, DensityFunction first, Density
+     }
+ 
+     public record Sampler(DensitySampler alpha, DensitySampler first, DensitySampler second) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return DensityRows.combine(this.alpha.canvas$rowAlignment(), DensityRows.combine(this.first.canvas$rowAlignment(), this.second.canvas$rowAlignment())); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.alpha.sampleVolume(context, outputBuffer, volume);
+ 
+             try (ScopedDensityBuffer firstBuffer = context.acquireBuffer(volume)) {
+-                this.first.sampleVolume(context, firstBuffer, volume);
++                this.first.canvas$sampleVolumeExcept(context, firstBuffer, volume, outputBuffer, 1.0F); // Canvas - sample only the needed rows of density branches
+ 
+                 try (ScopedDensityBuffer secondBuffer = context.acquireBuffer(volume)) {
+-                    this.second.sampleVolume(context, secondBuffer, volume);
++                    this.second.canvas$sampleVolumeExcept(context, secondBuffer, volume, outputBuffer, 0.0F); // Canvas - sample only the needed rows of density branches
+ 
+                     for (int i = 0; i < outputBuffer.size(); i++) {
+                         float alpha = outputBuffer.get(i);
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction.java
+index ea54379dbdfce512a84578a4ae290804fafee72e..528459c52adb3e4a4af87809a57b9315045b7d78 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction.java
+@@ -5,6 +5,7 @@ import com.mojang.serialization.codecs.RecordCodecBuilder;
+ import net.minecraft.util.Interval;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityBuffer;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
++import net.minecraft.world.level.levelgen.densityfunction.DensityRows; // Canvas
+ import net.minecraft.world.level.levelgen.densityfunction.DensityFunctions;
+ import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
+@@ -64,6 +65,8 @@ public record RangeChoiceFunction(DensityFunction input, float minInclusive, flo
+ 
+     private record ConstSampler(DensitySampler input, float minInclusive, float maxExclusive, float whenInRange, float whenOutOfRange)
+         implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return this.input.canvas$rowAlignment(); } // Canvas - sample only the needed rows of density branches
++
+         private float choose(final float input) {
+             return input >= this.minInclusive && input < this.maxExclusive ? this.whenInRange : this.whenOutOfRange;
+         }
+@@ -85,24 +88,64 @@ public record RangeChoiceFunction(DensityFunction input, float minInclusive, flo
+ 
+     private record Sampler(DensitySampler input, float minInclusive, float maxExclusive, DensitySampler whenInRange, DensitySampler whenOutOfRange)
+         implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return DensityRows.combine(this.input.canvas$rowAlignment(), DensityRows.combine(this.whenInRange.canvas$rowAlignment(), this.whenOutOfRange.canvas$rowAlignment())); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+-            this.whenInRange.sampleVolume(context, outputBuffer, volume);
+-
++            // Canvas start - sample only the needed rows of density branches
+             try (ScopedDensityBuffer inputBuffer = context.acquireBuffer(volume)) {
+                 this.input.sampleVolume(context, inputBuffer, volume);
++                float[] input = inputBuffer.values;
++                int size = volume.size();
++                int sizeY = volume.sizeY();
++                int inMin = sizeY;
++                int inMax = -1;
++                int outMin = sizeY;
++                int outMax = -1;
++
++                for (int base = 0; base < size; base += sizeY) {
++                    // only look at the rows that can still extend one of the ranges
++                    for (int row = 0; row < inMin || row < outMin; row++) {
++                        if (this.isInRange(input[base + row])) {
++                            inMin = Math.min(inMin, row);
++                        } else {
++                            outMin = Math.min(outMin, row);
++                        }
++                    }
+ 
+-                try (ScopedDensityBuffer whenOutOfRangeBuffer = context.acquireBuffer(volume)) {
+-                    this.whenOutOfRange.sampleVolume(context, whenOutOfRangeBuffer, volume);
++                    for (int row = sizeY - 1; row > inMax || row > outMax; row--) {
++                        if (this.isInRange(input[base + row])) {
++                            inMax = Math.max(inMax, row);
++                        } else {
++                            outMax = Math.max(outMax, row);
++                        }
++                    }
++                }
++
++                DensityRows.sampleRows(this.whenInRange, context, outputBuffer, volume, inMin, inMax);
++                if (outMax == -1) {
++                    return;
++                }
+ 
+-                    for (int i = 0; i < outputBuffer.size(); i++) {
+-                        float input = inputBuffer.get(i);
+-                        if (!(input >= this.minInclusive) || !(input < this.maxExclusive)) {
+-                            outputBuffer.set(i, whenOutOfRangeBuffer.get(i));
++                try (ScopedDensityBuffer whenOutOfRangeBuffer = context.acquireBuffer(volume)) {
++                    DensityRows.sampleRows(this.whenOutOfRange, context, whenOutOfRangeBuffer, volume, outMin, outMax);
++                    float[] output = outputBuffer.values;
++                    float[] whenOutOfRange = whenOutOfRangeBuffer.values;
++
++                    for (int base = 0; base < size; base += sizeY) {
++                        for (int i = base + outMin; i <= base + outMax; i++) {
++                            if (!this.isInRange(input[i])) {
++                                output[i] = whenOutOfRange[i];
++                            }
+                         }
+                     }
+                 }
+             }
++            // Canvas end - sample only the needed rows of density branches
++        }
++
++        private boolean isInRange(final float value) {
++            return value >= this.minInclusive && value < this.maxExclusive;
+         }
+ 
+         @Override
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/SliceFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/SliceFunction.java
+index f949e352daf5eeb7ccb4614178cc35b9cb0027d0..9b544fbb4c3a3426caa4689f3c7d8ca5cd674364 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/SliceFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/SliceFunction.java
+@@ -73,6 +73,8 @@ public record SliceFunction(Direction.Axis axis, int coordinate, DensityFunction
+     }
+ 
+     public record XSampler(DensitySampler input, int x) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return this.input.canvas$rowAlignment(); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             if (volume.sizeX() == 1 && volume.minBlockX() == this.x) {
+@@ -113,6 +115,8 @@ public record SliceFunction(Direction.Axis axis, int coordinate, DensityFunction
+     }
+ 
+     public record XzSampler(DensitySampler input, int x, int z) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return this.input.canvas$rowAlignment(); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             if (volume.sizeX() == 1 && volume.sizeZ() == 1 && volume.minBlockX() == this.x && volume.minBlockZ() == this.z) {
+@@ -147,6 +151,8 @@ public record SliceFunction(Direction.Axis axis, int coordinate, DensityFunction
+     }
+ 
+     public record YSampler(DensitySampler input, int y) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return 1; } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             if (volume.sizeY() == 1 && volume.minBlockY() == this.y) {
+@@ -184,6 +190,8 @@ public record SliceFunction(Direction.Axis axis, int coordinate, DensityFunction
+     }
+ 
+     public record ZSampler(DensitySampler input, int z) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return this.input.canvas$rowAlignment(); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             if (volume.sizeZ() == 1 && volume.minBlockZ() == this.z) {
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java
+index c904dc092bfdae9d4dc700ba5858c20ca1191a6c..a5fd456d9460fbb4a8b02ea091f484fb1bb7ab1a 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java
+@@ -11,6 +11,7 @@ import net.minecraft.util.Interval;
+ import net.minecraft.util.Unit;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityBuffer;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
++import net.minecraft.world.level.levelgen.densityfunction.DensityRows; // Canvas
+ import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
+ import net.minecraft.world.level.levelgen.densityfunction.DfRewriteRule;
+@@ -148,6 +149,7 @@ public record SplineFunction(CubicSpline<SplineFunction.Coordinate> spline) impl
+     private static class Sampler implements DensitySampler {
+         private final BoundedFloatFunction<SplineFunction.SplineInput> sampler;
+         private final int coordinateCount;
++        private final int canvas$rowAlignment; // Canvas - sample only the needed rows of density branches
+ 
+         public Sampler(final DensityFunction.CompileContext context, final CubicSpline<SplineFunction.Coordinate> spline) {
+             Map<DensityFunction, SplineFunction.SamplerCoordinate> coordinates = new HashMap<>();
+@@ -157,8 +159,17 @@ public record SplineFunction(CubicSpline<SplineFunction.Coordinate> spline) impl
+                 return new SplineFunction.SamplerCoordinate(sampler, index, function.range());
+             })));
+             this.coordinateCount = coordinates.size();
++            // Canvas start - sample only the needed rows of density branches
++            int alignment = 1;
++            for (SplineFunction.SamplerCoordinate coordinate : coordinates.values()) {
++                alignment = DensityRows.combine(alignment, coordinate.sampler().canvas$rowAlignment());
++            }
++            this.canvas$rowAlignment = alignment;
++            // Canvas end - sample only the needed rows of density branches
+         }
+ 
++        @Override public int canvas$rowAlignment() { return this.canvas$rowAlignment; } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             try (SplineFunction.BufferSplineInput input = new SplineFunction.BufferSplineInput(context, volume, this.coordinateCount)) {
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/UnaryFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/UnaryFunction.java
+index 438f8f944ba27f2b935f6773cc5a9db093de8803..0f0f84c079d8cb7041cede9674b767cd19c44527 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/UnaryFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/UnaryFunction.java
+@@ -67,6 +67,8 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+     }
+ 
+     public record AbsSampler(DensitySampler input) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return this.input.canvas$rowAlignment(); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
+@@ -83,6 +85,8 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+     }
+ 
+     public record CubeSampler(DensitySampler input) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return this.input.canvas$rowAlignment(); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
+@@ -99,6 +103,8 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+     }
+ 
+     public record LeakyReLUSampler(DensitySampler input, float negativeFactor) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return this.input.canvas$rowAlignment(); } // Canvas - sample only the needed rows of density branches
++
+         private static float apply(final float negativeFactor, final float input) {
+             return input > 0.0F ? input : input * negativeFactor;
+         }
+@@ -119,6 +125,8 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+     }
+ 
+     public record LogSampler(DensitySampler input) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return this.input.canvas$rowAlignment(); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
+@@ -135,6 +143,8 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+     }
+ 
+     public record NegateSampler(DensitySampler input) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return this.input.canvas$rowAlignment(); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
+@@ -151,6 +161,8 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+     }
+ 
+     public record ReciprocalSampler(DensitySampler input) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return this.input.canvas$rowAlignment(); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
+@@ -167,6 +179,8 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+     }
+ 
+     public record SignSampler(DensitySampler input) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return this.input.canvas$rowAlignment(); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
+@@ -183,6 +197,8 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+     }
+ 
+     public record SqrtSampler(DensitySampler input) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return this.input.canvas$rowAlignment(); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
+@@ -199,6 +215,8 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+     }
+ 
+     public record SquareSampler(DensitySampler input) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return this.input.canvas$rowAlignment(); } // Canvas - sample only the needed rows of density branches
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
+@@ -215,6 +233,8 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+     }
+ 
+     public record SqueezeSampler(DensitySampler input) implements DensitySampler {
++        @Override public int canvas$rowAlignment() { return this.input.canvas$rowAlignment(); } // Canvas - sample only the needed rows of density branches
++
+         private static float apply(final float input) {
+             float clampedInput = Mth.clamp(input, -1.0F, 1.0F);
+             return clampedInput / 2.0F - Mth.cube(clampedInput) / 24.0F;
+diff --git a/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java b/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
+index 45a42f68a2aff0f2dae5c7a1abca8c8c1ff81639..41b82e225afc3334d711ce3c5457689daaeb0327 100644
+--- a/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
++++ b/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
+@@ -213,20 +213,45 @@ public final class MaterialRuleContext implements ca.spottedleaf.moonrise.patche
+ 
+     public MaterialRules.DensityGetter getDensitiesInChunk(final DensityFunction function, final boolean prefill) {
+         DensitySampler.Bound sampler = this.densitySamplers.get(function);
+-        if (prefill) {
+-            // Paper start - optimise chunk generation
+-            // The allocations here are huge (typically 16x16x(1/2 world height)), and avoidable with pooling.
+-            DensityBuffer buffer = this.allocator == null ? DensityBuffer.createUnpooled(this.expectedVolume.size()) : this.allocator.allocate(this.expectedVolume.size());
+-            // Paper end - optimise chunk generation
+-            sampler.sampleVolume(buffer, this.expectedVolume);
+-            return () -> {
+-                int index = this.expectedVolume.indexOfBlock(this.blockX, this.blockY, this.blockZ);
+-                return index == -1 ? sampler.sampleValue(this.blockX, this.blockY, this.blockZ) : buffer.get(index);
+-            };
+-        } else {
+-            return () -> sampler.sampleValue(this.blockX, this.blockY, this.blockZ);
++        return prefill ? new MaterialRuleContext.PrefilledDensity(sampler) : () -> sampler.sampleValue(this.blockX, this.blockY, this.blockZ); // Canvas - cheaper material rules
++    }
++
++    // Canvas start - cheaper material rules
++    /** Fills the volume at the first use: the richness of ore veins is not needed in chunks without a vein. */
++    private final class PrefilledDensity implements MaterialRules.DensityGetter {
++        private final DensitySampler.Bound sampler;
++        private @Nullable DensityBuffer buffer;
++        private long lastUpdateXZ = MaterialRuleContext.this.lastUpdateXZ - 1L;
++        private int columnIndex;
++
++        private PrefilledDensity(final DensitySampler.Bound sampler) {
++            this.sampler = sampler;
++        }
++
++        @Override
++        public float get() {
++            MaterialRuleContext context = MaterialRuleContext.this;
++            DensityVolume volume = context.expectedVolume;
++            if (this.buffer == null) {
++                // Paper start - optimise chunk generation
++                // The allocations here are huge (typically 16x16x(1/2 world height)), and avoidable with pooling.
++                this.buffer = context.allocator == null ? DensityBuffer.createUnpooled(volume.size()) : context.allocator.allocate(volume.size());
++                // Paper end - optimise chunk generation
++                this.sampler.sampleVolume(this.buffer, volume);
++            }
++
++            if (this.lastUpdateXZ != context.lastUpdateXZ) {
++                this.lastUpdateXZ = context.lastUpdateXZ;
++                this.columnIndex = volume.indexOfBlock(context.blockX, volume.minBlockY(), context.blockZ);
++            }
++
++            int row = context.blockY - volume.minBlockY();
++            return this.columnIndex == -1 || row < 0 || row >= volume.sizeY()
++                ? this.sampler.sampleValue(context.blockX, context.blockY, context.blockZ)
++                : this.buffer.get(this.columnIndex + row);
+         }
+     }
++    // Canvas end - cheaper material rules
+ 
+     public @Nullable Set<Holder<Biome>> possibleBiomes() {
+         return this.possibleBiomes;
+@@ -283,7 +308,7 @@ public final class MaterialRuleContext implements ca.spottedleaf.moonrise.patche
+     public abstract static class LazyXZCondition implements ConditionEvaluator {
+         protected final MaterialRuleContext context;
+         private long lastUpdate;
+-        private @Nullable Boolean result;
++        private boolean result; // Canvas - cheaper material rules
+ 
+         protected LazyXZCondition(final MaterialRuleContext context) {
+             this.context = context;
+@@ -293,17 +318,14 @@ public final class MaterialRuleContext implements ca.spottedleaf.moonrise.patche
+         @Override
+         public boolean test() {
+             long lastContextUpdate = this.context.lastUpdateXZ;
+-            if (lastContextUpdate == this.lastUpdate) {
+-                if (this.result == null) {
+-                    throw new IllegalStateException("Update triggered but the result is null");
+-                } else {
+-                    return this.result;
+-                }
+-            } else {
++            // Canvas start - cheaper material rules
++            if (lastContextUpdate != this.lastUpdate) {
+                 this.lastUpdate = lastContextUpdate;
+                 this.result = this.compute();
+-                return this.result;
+             }
++
++            return this.result;
++            // Canvas end - cheaper material rules
+         }
+ 
+         protected abstract boolean compute();
+@@ -312,7 +334,7 @@ public final class MaterialRuleContext implements ca.spottedleaf.moonrise.patche
+     public abstract static class LazyYCondition implements ConditionEvaluator {
+         protected final MaterialRuleContext context;
+         private long lastUpdate;
+-        private @Nullable Boolean result;
++        private boolean result; // Canvas - cheaper material rules
+ 
+         protected LazyYCondition(final MaterialRuleContext context) {
+             this.context = context;
+@@ -322,17 +344,14 @@ public final class MaterialRuleContext implements ca.spottedleaf.moonrise.patche
+         @Override
+         public boolean test() {
+             long lastContextUpdate = this.context.lastUpdateY;
+-            if (lastContextUpdate == this.lastUpdate) {
+-                if (this.result == null) {
+-                    throw new IllegalStateException("Update triggered but the result is null");
+-                } else {
+-                    return this.result;
+-                }
+-            } else {
++            // Canvas start - cheaper material rules
++            if (lastContextUpdate != this.lastUpdate) {
+                 this.lastUpdate = lastContextUpdate;
+                 this.result = this.compute();
+-                return this.result;
+             }
++
++            return this.result;
++            // Canvas end - cheaper material rules
+         }
+ 
+         protected abstract boolean compute();
+diff --git a/net/minecraft/world/level/levelgen/material/MaterialSystem.java b/net/minecraft/world/level/levelgen/material/MaterialSystem.java
+index b339467cb268a023dd160d011bcc9ee94875fe01..0ae399b7762c9cc78e376f31aa4a008609aec5ef 100644
+--- a/net/minecraft/world/level/levelgen/material/MaterialSystem.java
++++ b/net/minecraft/world/level/levelgen/material/MaterialSystem.java
+@@ -15,10 +15,15 @@ import net.minecraft.world.level.LevelHeightAccessor;
+ import net.minecraft.world.level.biome.Biome;
+ import net.minecraft.world.level.biome.BiomeManager;
+ import net.minecraft.world.level.biome.Biomes;
++import net.minecraft.world.level.biome.ChunkBiomeZoomCache; // Canvas
+ import net.minecraft.world.level.block.Blocks;
+ import net.minecraft.world.level.block.state.BlockState;
+ import net.minecraft.world.level.chunk.BlockColumn;
+ import net.minecraft.world.level.chunk.ChunkAccess;
++import net.minecraft.world.level.chunk.LevelChunkSection; // Canvas
++import net.minecraft.world.level.chunk.PalettedContainer; // Canvas
++import net.minecraft.world.level.chunk.ProtoChunk; // Canvas
++import net.minecraft.world.level.chunk.status.ChunkStatus; // Canvas
+ import net.minecraft.world.level.dimension.DimensionType;
+ import net.minecraft.world.level.levelgen.Heightmap;
+ import net.minecraft.world.level.levelgen.NoiseChunk;
+@@ -140,12 +145,20 @@ public class MaterialSystem {
+             fullVolume.minBlockY(),
+             fullVolume.minBlockZ()
+         );
++        final ChunkBiomeZoomCache biomes = new ChunkBiomeZoomCache(biomeManager, minBlockX, minBlockZ, minY, maxBlockY + 1); // Canvas - faster biome lookups of the surface rules
+         MaterialRuleContext context = new MaterialRuleContext(
+-            this, randomState, narrowedVolume, noiseChunk.cachingSamplers(), biomeManager::getBiome, generationContext, possibleBiomes
++            this, randomState, narrowedVolume, noiseChunk.cachingSamplers(), pos -> biomes.getBiome(pos.getX(), pos.getY(), pos.getZ()), generationContext, possibleBiomes // Canvas - faster biome lookups of the surface rules
+         );
+         context.moonrise$setDensityBufferAllocator(BUFFERS_FOR_BUILD_SURFACE.get().acquire()); // Paper - optimise chunk generation - provide a buffer allocator to significantly reduce memory allocations
+         RuleEvaluator rule = ruleSource.compile(context);
+         BlockPos.MutableBlockPos blockPos = new BlockPos.MutableBlockPos();
++        // Canvas start - read the columns of the surface step once
++        final LevelChunkSection[] sections = protoChunk.getSections();
++        final BlockState[] states = new BlockState[sections.length * 16];
++        final int sectionsMinY = protoChunk.getMinY();
++        // blocks below the surface can not change a heightmap, null: always use ProtoChunk#setBlockState
++        final Heightmap[] heightmaps = canvas$getHeightmaps(protoChunk);
++        // Canvas end - read the columns of the surface step once
+ 
+         for (int x = 0; x < 16; x++) {
+             for (int z = 0; z < 16; z++) {
+@@ -167,8 +180,11 @@ public class MaterialSystem {
+                 int nextCeilingStoneY = Integer.MAX_VALUE;
+                 int endY = protoChunk.getMinY();
+ 
++                // The rules only replace the current block, everything below is still unchanged when it is reached.
++                canvas$readColumn(sections, states, x, z, Math.min(height - sectionsMinY, states.length - 1)); // Canvas - read the columns of the surface step once
++                int belowHeightmaps = canvas$getBelowHeightmaps(heightmaps, x, z); // Canvas - read the columns of the surface step once
+                 for (int y = height; y >= endY; y--) {
+-                    BlockState old = column.getBlock(y);
++                    BlockState old = canvas$getBlock(states, y - sectionsMinY); // Canvas - read the columns of the surface step once
+                     if (old.isAir()) {
+                         stoneAboveDepth = 0;
+                         waterHeight = Integer.MIN_VALUE;
+@@ -181,7 +197,7 @@ public class MaterialSystem {
+                             nextCeilingStoneY = DimensionType.WAY_BELOW_MIN_Y;
+ 
+                             for (int lookaheadY = y - 1; lookaheadY >= endY - 1; lookaheadY--) {
+-                                BlockState nextState = column.getBlock(lookaheadY);
++                                BlockState nextState = canvas$getBlock(states, lookaheadY - sectionsMinY); // Canvas - read the columns of the surface step once
+                                 if (!this.isStone(nextState)) {
+                                     nextCeilingStoneY = lookaheadY + 1;
+                                     break;
+@@ -194,8 +210,15 @@ public class MaterialSystem {
+                         context.updateY(stoneAboveDepth, stoneBelowDepth, waterHeight, y);
+                         if (y >= minY && y <= maxY) {
+                             BlockState state = rule.tryApply(blockX, y, blockZ);
+-                            if (state != null) {
+-                                column.setBlock(y, state);
++                            if (state != null && state != old) { // Canvas - read the columns of the surface step once - most rules of the nether return the block which is already there
++                                // Canvas start - read the columns of the surface step once
++                                if (y <= belowHeightmaps && state.getFluidState().isEmpty()) {
++                                    sections[y - sectionsMinY >> 4].setBlockState(x, y & 15, z, state);
++                                } else {
++                                    column.setBlock(y, state);
++                                    belowHeightmaps = canvas$getBelowHeightmaps(heightmaps, x, z);
++                                }
++                                // Canvas end - read the columns of the surface step once
+                             }
+                         }
+                     }
+@@ -209,6 +232,67 @@ public class MaterialSystem {
+         BUFFERS_FOR_BUILD_SURFACE.get().release(); // Paper - optimise chunk generation
+     }
+ 
++    // Canvas start - read the columns of the surface step once
++    private static final BlockState VOID_AIR = Blocks.VOID_AIR.defaultBlockState();
++    private static final BlockState AIR = Blocks.AIR.defaultBlockState();
++
++    private static void canvas$readColumn(final LevelChunkSection[] sections, final BlockState[] states, final int x, final int z, final int maxIndex) {
++        for (int sectionIndex = maxIndex >> 4; sectionIndex >= 0; sectionIndex--) {
++            LevelChunkSection section = sections[sectionIndex];
++            int base = sectionIndex << 4;
++            if (section.hasOnlyAir()) {
++                Arrays.fill(states, base, base + 16, AIR);
++            } else {
++                PalettedContainer<BlockState> container = section.getStates();
++
++                for (int y = Math.min(15, maxIndex - base); y >= 0; y--) {
++                    states[base + y] = container.get(x, y, z);
++                }
++            }
++        }
++    }
++
++    /** Same results as reading the chunk, including the void air outside of it. */
++    private static BlockState canvas$getBlock(final BlockState[] states, final int index) {
++        return index < 0 || index >= states.length ? VOID_AIR : states[index];
++    }
++
++    private static Heightmap @Nullable [] canvas$getHeightmaps(final ChunkAccess chunk) {
++        if (chunk.getClass() != ProtoChunk.class || chunk.getPersistedStatus().isOrAfter(ChunkStatus.INITIALIZE_LIGHT)) {
++            return null;
++        }
++
++        Set<Heightmap.Types> types = chunk.getPersistedStatus().heightmapsAfter();
++        Heightmap[] heightmaps = new Heightmap[types.size()];
++        int count = 0;
++
++        for (Heightmap.Types type : types) {
++            if (!chunk.hasPrimedHeightmap(type)) {
++                return null;
++            }
++
++            heightmaps[count++] = chunk.getOrCreateHeightmapUnprimed(type);
++        }
++
++        return heightmaps;
++    }
++
++    /** Highest y at which {@link Heightmap#update} does nothing for all the heightmaps of the chunk. */
++    private static int canvas$getBelowHeightmaps(final Heightmap @Nullable [] heightmaps, final int x, final int z) {
++        if (heightmaps == null) {
++            return Integer.MIN_VALUE;
++        }
++
++        int firstAvailable = Integer.MAX_VALUE;
++
++        for (Heightmap heightmap : heightmaps) {
++            firstAvailable = Math.min(firstAvailable, heightmap.getFirstAvailable(x, z));
++        }
++
++        return firstAvailable - 2;
++    }
++    // Canvas end - read the columns of the surface step once
++
+     private static int getSurfaceGradientX(final ChunkAccess protoChunk, final int x, final int z) {
+         return protoChunk.getHeight(Heightmap.Types.WORLD_SURFACE_WG, Math.min(x + 1, 15), z)
+             - protoChunk.getHeight(Heightmap.Types.WORLD_SURFACE_WG, Math.max(x - 1, 0), z);
+diff --git a/net/minecraft/world/level/levelgen/material/condition/BiomeCondition.java b/net/minecraft/world/level/levelgen/material/condition/BiomeCondition.java
+index 8da4604be7c0715fee6eaeb5e39a12393c70890c..4aaf1b0053aa37884a9e4306fc0089d3d65a4236 100644
+--- a/net/minecraft/world/level/levelgen/material/condition/BiomeCondition.java
++++ b/net/minecraft/world/level/levelgen/material/condition/BiomeCondition.java
+@@ -25,11 +25,11 @@ public record BiomeCondition(HolderSet<Biome> biomes) implements MaterialConditi
+         Set<Holder<Biome>> possibleBiomes = ruleContext.possibleBiomes();
+         if (possibleBiomes != null) {
+             if (this.canNeverMatch(possibleBiomes)) {
+-                return () -> false;
++                return ConditionEvaluator.canvas$FALSE; // Canvas - cheaper material rules
+             }
+ 
+             if (this.willAlwaysMatch(possibleBiomes)) {
+-                return () -> true;
++                return ConditionEvaluator.canvas$TRUE; // Canvas - cheaper material rules
+             }
+         }
+ 
+diff --git a/net/minecraft/world/level/levelgen/material/condition/ConditionEvaluator.java b/net/minecraft/world/level/levelgen/material/condition/ConditionEvaluator.java
+index 6be8973dfd6b4f24ccb2cab45063a6f108d8e938..fe8bdd08f3c38ca3728ba8efff172b3639b7ecef 100644
+--- a/net/minecraft/world/level/levelgen/material/condition/ConditionEvaluator.java
++++ b/net/minecraft/world/level/levelgen/material/condition/ConditionEvaluator.java
+@@ -2,5 +2,11 @@ package net.minecraft.world.level.levelgen.material.condition;
+ 
+ @FunctionalInterface
+ public interface ConditionEvaluator {
++    // Canvas start - cheaper material rules
++    /** Known results, recognised by the rules at compile time. */
++    ConditionEvaluator canvas$TRUE = () -> true;
++    ConditionEvaluator canvas$FALSE = () -> false;
++    // Canvas end - cheaper material rules
++
+     boolean test();
+ }
+diff --git a/net/minecraft/world/level/levelgen/material/condition/NotCondition.java b/net/minecraft/world/level/levelgen/material/condition/NotCondition.java
+index fe2510dd7c184767249b3a7ef7ae2da07ae59e57..aee2b390e17877058a878b16d36dada82fbf14b9 100644
+--- a/net/minecraft/world/level/levelgen/material/condition/NotCondition.java
++++ b/net/minecraft/world/level/levelgen/material/condition/NotCondition.java
+@@ -17,6 +17,10 @@ public record NotCondition(MaterialCondition target) implements MaterialConditio
+     @Override
+     public ConditionEvaluator compile(final MaterialRuleContext context) {
+         ConditionEvaluator target = this.target.compile(context);
++        // Canvas start - cheaper material rules
++        if (target == ConditionEvaluator.canvas$TRUE) return ConditionEvaluator.canvas$FALSE;
++        if (target == ConditionEvaluator.canvas$FALSE) return ConditionEvaluator.canvas$TRUE;
++        // Canvas end - cheaper material rules
+         return () -> !target.test();
+     }
+ }
+diff --git a/net/minecraft/world/level/levelgen/material/condition/VerticalGradientCondition.java b/net/minecraft/world/level/levelgen/material/condition/VerticalGradientCondition.java
+index fe68d13f80bf9358e30939ea257a0bbe84dc42df..dae4e317ebcdf98cd31b76c60507294fc8e69a0f 100644
+--- a/net/minecraft/world/level/levelgen/material/condition/VerticalGradientCondition.java
++++ b/net/minecraft/world/level/levelgen/material/condition/VerticalGradientCondition.java
+@@ -4,7 +4,6 @@ import com.mojang.serialization.MapCodec;
+ import com.mojang.serialization.codecs.RecordCodecBuilder;
+ import net.minecraft.resources.Identifier;
+ import net.minecraft.util.Mth;
+-import net.minecraft.util.RandomSource;
+ import net.minecraft.world.level.levelgen.PositionalRandomFactory;
+ import net.minecraft.world.level.levelgen.VerticalAnchor;
+ import net.minecraft.world.level.levelgen.material.MaterialRuleContext;
+@@ -42,8 +41,7 @@ public record VerticalGradientCondition(Identifier randomName, VerticalAnchor tr
+                 }
+ 
+                 double probability = Mth.map(blockY, trueAtAndBelow, falseAtAndAbove, 1.0, 0.0);
+-                RandomSource random = randomFactory.at(this.context.blockX(), blockY, this.context.blockZ());
+-                return random.nextFloat() < probability;
++                return randomFactory.canvas$nextFloatAt(this.context.blockX(), blockY, this.context.blockZ()) < probability; // Canvas - do not allocate a random source for a single value
+             }
+         };
+     }
+diff --git a/net/minecraft/world/level/levelgen/material/condition/YCondition.java b/net/minecraft/world/level/levelgen/material/condition/YCondition.java
+index 7cfb2efcec0355cb47b9e8a9160463f3d1096e3e..ddc4d9be01a375ca254aec8c1868497f51de51d5 100644
+--- a/net/minecraft/world/level/levelgen/material/condition/YCondition.java
++++ b/net/minecraft/world/level/levelgen/material/condition/YCondition.java
+@@ -23,11 +23,12 @@ public record YCondition(VerticalAnchor anchor, int surfaceDepthMultiplier, bool
+ 
+     @Override
+     public ConditionEvaluator compile(final MaterialRuleContext ruleContext) {
++        final int anchorY = ruleContext.resolveAnchorY(this.anchor); // Canvas - cheaper material rules
+         return new MaterialRuleContext.LazyYCondition(ruleContext) {
+             @Override
+             protected boolean compute() {
+                 return this.context.blockY() + (YCondition.this.addStoneDepth ? this.context.stoneDepthAbove() : 0)
+-                    >= this.context.resolveAnchorY(YCondition.this.anchor) + this.context.surfaceDepth() * YCondition.this.surfaceDepthMultiplier;
++                    >= anchorY + this.context.surfaceDepth() * YCondition.this.surfaceDepthMultiplier;
+             }
+         };
+     }
+diff --git a/net/minecraft/world/level/levelgen/material/rule/ConditionRule.java b/net/minecraft/world/level/levelgen/material/rule/ConditionRule.java
+index c25262cb2db9c73cec35b1f74dd7cfb1b132599d..daa2027cf8d2b4629cb38aa073acc59a99e6cff0 100644
+--- a/net/minecraft/world/level/levelgen/material/rule/ConditionRule.java
++++ b/net/minecraft/world/level/levelgen/material/rule/ConditionRule.java
+@@ -2,9 +2,11 @@ package net.minecraft.world.level.levelgen.material.rule;
+ 
+ import com.mojang.serialization.MapCodec;
+ import com.mojang.serialization.codecs.RecordCodecBuilder;
++import net.minecraft.world.level.block.state.BlockState;
+ import net.minecraft.world.level.levelgen.material.MaterialRuleContext;
+ import net.minecraft.world.level.levelgen.material.condition.ConditionEvaluator;
+ import net.minecraft.world.level.levelgen.material.condition.MaterialCondition;
++import org.jspecify.annotations.Nullable;
+ 
+ public record ConditionRule(MaterialCondition ifTrue, MaterialRule thenRun) implements MaterialRule {
+     public static final MapCodec<ConditionRule> CODEC = RecordCodecBuilder.mapCodec(
+@@ -23,7 +25,25 @@ public record ConditionRule(MaterialCondition ifTrue, MaterialRule thenRun) impl
+     @Override
+     public RuleEvaluator compile(final MaterialRuleContext context) {
+         ConditionEvaluator ifTrue = this.ifTrue.compile(context);
++        // Canvas start - cheaper material rules
++        if (ifTrue == ConditionEvaluator.canvas$FALSE) {
++            return RuleEvaluator.canvas$NONE;
++        }
++
+         RuleEvaluator thenRun = this.thenRun.compile(context);
+-        return (blockX, blockY, blockZ) -> !ifTrue.test() ? null : thenRun.tryApply(blockX, blockY, blockZ);
++        if (ifTrue == ConditionEvaluator.canvas$TRUE || thenRun == RuleEvaluator.canvas$NONE) {
++            return thenRun;
++        }
++
++        return new ConditionRule.Evaluator(ifTrue, thenRun);
++    }
++
++    /** Not a lambda, so that a sequence can test the condition without calling the rule. */
++    record Evaluator(ConditionEvaluator ifTrue, RuleEvaluator thenRun) implements RuleEvaluator {
++        @Override
++        public @Nullable BlockState tryApply(final int blockX, final int blockY, final int blockZ) {
++            return !this.ifTrue.test() ? null : this.thenRun.tryApply(blockX, blockY, blockZ);
++        }
+     }
++    // Canvas end - cheaper material rules
+ }
+diff --git a/net/minecraft/world/level/levelgen/material/rule/RuleEvaluator.java b/net/minecraft/world/level/levelgen/material/rule/RuleEvaluator.java
+index 26ef504c95d06457891badee90d0387d74c1d0cc..8cd6749d690a9f8a0d48672cf57cb8a4db5529b6 100644
+--- a/net/minecraft/world/level/levelgen/material/rule/RuleEvaluator.java
++++ b/net/minecraft/world/level/levelgen/material/rule/RuleEvaluator.java
+@@ -5,5 +5,7 @@ import org.jspecify.annotations.Nullable;
+ 
+ @FunctionalInterface
+ public interface RuleEvaluator {
++    RuleEvaluator canvas$NONE = (blockX, blockY, blockZ) -> null; // Canvas - cheaper material rules
++
+     @Nullable BlockState tryApply(int blockX, int blockY, int blockZ);
+ }
+diff --git a/net/minecraft/world/level/levelgen/material/rule/SequenceRule.java b/net/minecraft/world/level/levelgen/material/rule/SequenceRule.java
+index a9cee750a9df27ba1a773445cd105a76c731d03b..93a7842b7001eda13cfbcc81aed7dc25b3f0b702 100644
+--- a/net/minecraft/world/level/levelgen/material/rule/SequenceRule.java
++++ b/net/minecraft/world/level/levelgen/material/rule/SequenceRule.java
+@@ -2,9 +2,12 @@ package net.minecraft.world.level.levelgen.material.rule;
+ 
+ import com.mojang.serialization.MapCodec;
+ import com.mojang.serialization.codecs.RecordCodecBuilder;
++import java.util.ArrayList;
+ import java.util.List;
+ import net.minecraft.world.level.block.state.BlockState;
+ import net.minecraft.world.level.levelgen.material.MaterialRuleContext;
++import net.minecraft.world.level.levelgen.material.condition.ConditionEvaluator;
++import org.jspecify.annotations.Nullable;
+ 
+ public record SequenceRule(List<MaterialRule> sequence) implements MaterialRule {
+     public static final MapCodec<SequenceRule> CODEC = RecordCodecBuilder.mapCodec(
+@@ -18,25 +21,58 @@ public record SequenceRule(List<MaterialRule> sequence) implements MaterialRule
+ 
+     @Override
+     public RuleEvaluator compile(final MaterialRuleContext context) {
+-        if (this.sequence.size() == 1) {
+-            return this.sequence.getFirst().compile(context);
++        // Canvas start - cheaper material rules
++        // rules that can never apply are dropped, nested sequences become part of this one: the order stays the same
++        List<RuleEvaluator> evaluators = new ArrayList<>(this.sequence.size());
++
++        for (MaterialRule rule : this.sequence) {
++            RuleEvaluator evaluator = rule.compile(context);
++            if (evaluator instanceof SequenceRule.Evaluator nested) {
++                evaluators.addAll(List.of(nested.rules));
++            } else if (evaluator != RuleEvaluator.canvas$NONE) {
++                evaluators.add(evaluator);
++            }
+         }
+ 
+-        RuleEvaluator[] sequence = new RuleEvaluator[this.sequence.size()];
++        if (evaluators.isEmpty()) {
++            return RuleEvaluator.canvas$NONE;
++        }
++
++        return evaluators.size() == 1 ? evaluators.getFirst() : new SequenceRule.Evaluator(evaluators.toArray(new RuleEvaluator[0]));
++    }
++
++    private static final class Evaluator implements RuleEvaluator {
++        private final RuleEvaluator[] rules;
++        private final @Nullable ConditionEvaluator[] conditions;
++        private final RuleEvaluator[] thenRun;
++
++        private Evaluator(final RuleEvaluator[] rules) {
++            this.rules = rules;
++            this.conditions = new ConditionEvaluator[rules.length];
++            this.thenRun = rules.clone();
+ 
+-        for (int i = 0; i < sequence.length; i++) {
+-            sequence[i] = this.sequence.get(i).compile(context);
++            for (int i = 0; i < rules.length; i++) {
++                if (rules[i] instanceof ConditionRule.Evaluator conditional) {
++                    this.conditions[i] = conditional.ifTrue();
++                    this.thenRun[i] = conditional.thenRun();
++                }
++            }
+         }
+ 
+-        return (blockX, blockY, blockZ) -> {
+-            for (RuleEvaluator rule : sequence) {
+-                BlockState state = rule.tryApply(blockX, blockY, blockZ);
+-                if (state != null) {
+-                    return state;
++        @Override
++        public @Nullable BlockState tryApply(final int blockX, final int blockY, final int blockZ) {
++            for (int i = 0; i < this.conditions.length; i++) {
++                ConditionEvaluator condition = this.conditions[i];
++                if (condition == null || condition.test()) {
++                    BlockState state = this.thenRun[i].tryApply(blockX, blockY, blockZ);
++                    if (state != null) {
++                        return state;
++                    }
+                 }
+             }
+ 
+             return null;
+-        };
++        }
+     }
++    // Canvas end - cheaper material rules
+ }
+diff --git a/net/minecraft/world/level/levelgen/synth/Noise.java b/net/minecraft/world/level/levelgen/synth/Noise.java
+index b70d58553a32dcbc5568db49d494802701adeef4..a21febf1f45b4a01e9c0af38887eeac95a9318e8 100644
+--- a/net/minecraft/world/level/levelgen/synth/Noise.java
++++ b/net/minecraft/world/level/levelgen/synth/Noise.java
+@@ -11,6 +11,15 @@ public interface Noise {
+ 
+     float get(double x, double y, double z);
+ 
++    // Canvas start - sample only the needed rows of density branches
++    /** Like addToVolume, but the values where the selector equals {@code skip} are not needed: they may or may not be added to. */
++    default void canvas$addToVolumeExcept(
++        final DensityBuffer buffer, final DensityVolume volume, final double xzScale, final double yScale, final float amplitude, final DensityBuffer selector, final float skip
++    ) {
++        this.addToVolume(buffer, volume, xzScale, yScale, amplitude);
++    }
++    // Canvas end - sample only the needed rows of density branches
++
+     default void addToVolume(final DensityBuffer buffer, final DensityVolume volume, final double xzScale, final double yScale, final float amplitude) {
+         int index = 0;
+ 
+diff --git a/net/minecraft/world/level/levelgen/synth/NoiseStack.java b/net/minecraft/world/level/levelgen/synth/NoiseStack.java
+index 3cb7094148b00eba7c46c3ec56653c02d179c6bb..0d0e75b981f7248452ea5732a20f9e393cfcbad8 100644
+--- a/net/minecraft/world/level/levelgen/synth/NoiseStack.java
++++ b/net/minecraft/world/level/levelgen/synth/NoiseStack.java
+@@ -64,6 +64,18 @@ public class NoiseStack implements Noise {
+         }
+     }
+ 
++    // Canvas start - sample only the needed rows of density branches
++    @Override
++    public void canvas$addToVolumeExcept(
++        final DensityBuffer buffer, final DensityVolume volume, final double xzScale, final double yScale, final float amplitude, final DensityBuffer selector, final float skip
++    ) {
++        for (NoiseStack.Layer layer : this.layers) {
++            double frequency = layer.frequency;
++            layer.noise.canvas$addToVolumeExcept(buffer, volume, xzScale * frequency, yScale * frequency, amplitude * layer.amplitude, selector, skip);
++        }
++    }
++    // Canvas end - sample only the needed rows of density branches
++
+     @VisibleForTesting
+     public Noise getLayer(final int index) {
+         return this.layers[index].noise;
+diff --git a/net/minecraft/world/level/levelgen/synth/PerlinNoise.java b/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
+index 12be06b795343d0f61cd908dd3f62fab70592a81..f57559008022b973ed5b6904b195d2aac2e1a6de 100644
+--- a/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
++++ b/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
+@@ -329,6 +329,106 @@ public class PerlinNoise extends GradientNoise implements ca.spottedleaf.moonris
+     }
+     // Paper end - optimise chunk generation
+ 
++    // Canvas start - sample only the needed rows of density branches
++    /** The y inside of the noise cell which is used for the gradients, SmearedPerlinNoise snaps it to steps. */
++    protected float canvas$gradientY(final double originalY, final double relativeY) {
++        return (float)relativeY;
++    }
++
++    // addToVolume from above with a selection
++    @Override
++    public void canvas$addToVolumeExcept(
++        final DensityBuffer buffer, final DensityVolume volume, final double xzScale, final double yScale, final float amplitude, final DensityBuffer selector, final float skip
++    ) {
++        final int sizeX = volume.sizeX();
++        final int sizeY = volume.sizeY();
++        final int sizeZ = volume.sizeZ();
++        final NoiseGradients.CoordCache[] cacheY = NoiseGradients.getCoordCache(NoiseGradients.COORD_CACHE_Y, sizeY);
++
++        for (int y = 0; y < sizeY; y++) {
++            final double original = volume.blockY(y) * yScale;
++            final double value = wrap(original) + this.offsetY;
++            final double floor = Math.floor(value);
++            final double relative = value - floor;
++            final NoiseGradients.CoordCache cy = cacheY[y];
++            cy.floor = (int)(long)floor;
++            cy.alpha = Mth.smoothstep((float)relative);
++            cy.relative = this.canvas$gradientY(original, relative);
++        }
++
++        final char[] p = this.pAdj;
++        final float[] output = buffer.values;
++        final float[] selection = selector.values;
++        float d000xz = 0.0F, d100xz = 0.0F, d010xz = 0.0F, d110xz = 0.0F, d001xz = 0.0F, d101xz = 0.0F, d011xz = 0.0F, d111xz = 0.0F;
++        float g000y = 0.0F, g100y = 0.0F, g010y = 0.0F, g110y = 0.0F, g001y = 0.0F, g101y = 0.0F, g011y = 0.0F, g111y = 0.0F;
++
++        for (int x = 0; x < sizeX; x++) {
++            final double valueX = wrap(volume.blockX(x) * xzScale) + this.offsetX;
++            final double floorXd = Math.floor(valueX);
++            final float relativeX = (float)(valueX - floorXd);
++            final float alphaX = Mth.smoothstep(relativeX);
++            final int x0 = p[(int)(long)floorXd & PERM_MASK];
++            final int x1 = x0 >>> PERM_SHIFT;
++
++            for (int z = 0; z < sizeZ; z++) {
++                final double valueZ = wrap(volume.blockZ(z) * xzScale) + this.offsetZ;
++                final double floorZd = Math.floor(valueZ);
++                final int floorZ = (int)(long)floorZd;
++                final float relativeZ = (float)(valueZ - floorZd);
++                final float alphaZ = Mth.smoothstep(relativeZ);
++                final int column = sizeY * (x + z * sizeX);
++                boolean hasCell = false;
++                int cellY = 0;
++
++                for (int y = 0; y < sizeY; y++) {
++                    if (selection[column + y] == skip) {
++                        continue;
++                    }
++
++                    final NoiseGradients.CoordCache cy = cacheY[y];
++                    final int floorY = cy.floor;
++                    final float relativeY = cy.relative;
++                    if (!hasCell || cellY != floorY) {
++                        hasCell = true;
++                        cellY = floorY;
++                        final int xy0 = p[(x0 + floorY) & PERM_MASK];
++                        final int xy1 = p[(x1 + floorY) & PERM_MASK];
++                        final int z00 = p[(xy0 + floorZ) & PERM_MASK];
++                        final int z01 = p[((xy0 >>> PERM_SHIFT) + floorZ) & PERM_MASK];
++                        final int z10 = p[(xy1 + floorZ) & PERM_MASK];
++                        final int z11 = p[((xy1 >>> PERM_SHIFT) + floorZ) & PERM_MASK];
++
++                        d000xz = NoiseGradients.dotXz(z00 & 15, relativeX, relativeZ);
++                        g000y = NoiseGradients.gradY(z00 & 15);
++                        d001xz = NoiseGradients.dotXz((z00 >>> PERM_SHIFT) & 15, relativeX, relativeZ - 1.0F);
++                        g001y = NoiseGradients.gradY((z00 >>> PERM_SHIFT) & 15);
++                        d010xz = NoiseGradients.dotXz(z01 & 15, relativeX, relativeZ);
++                        g010y = NoiseGradients.gradY(z01 & 15);
++                        d011xz = NoiseGradients.dotXz((z01 >>> PERM_SHIFT) & 15, relativeX, relativeZ - 1.0F);
++                        g011y = NoiseGradients.gradY((z01 >>> PERM_SHIFT) & 15);
++                        d100xz = NoiseGradients.dotXz(z10 & 15, relativeX - 1.0F, relativeZ);
++                        g100y = NoiseGradients.gradY(z10 & 15);
++                        d101xz = NoiseGradients.dotXz((z10 >>> PERM_SHIFT) & 15, relativeX - 1.0F, relativeZ - 1.0F);
++                        g101y = NoiseGradients.gradY((z10 >>> PERM_SHIFT) & 15);
++                        d110xz = NoiseGradients.dotXz(z11 & 15, relativeX - 1.0F, relativeZ);
++                        g110y = NoiseGradients.gradY(z11 & 15);
++                        d111xz = NoiseGradients.dotXz((z11 >>> PERM_SHIFT) & 15, relativeX - 1.0F, relativeZ - 1.0F);
++                        g111y = NoiseGradients.gradY((z11 >>> PERM_SHIFT) & 15);
++                    }
++
++                    // the gradients are -1, 0 or 1: the products are exact, fma would give the same result
++                    output[column + y] += amplitude * Mth.lerp3(
++                        alphaX, cy.alpha, alphaZ,
++                        d000xz + g000y * relativeY, d100xz + g100y * relativeY, d010xz + g010y * (relativeY - 1.0F),
++                        d110xz + g110y * (relativeY - 1.0F), d001xz + g001y * relativeY, d101xz + g101y * relativeY,
++                        d011xz + g011y * (relativeY - 1.0F), d111xz + g111y * (relativeY - 1.0F)
++                    );
++                }
++            }
++        }
++    }
++    // Canvas end - sample only the needed rows of density branches
++
+     private void addToVolumeVanilla(final DensityBuffer buffer, final DensityVolume volume, final double xzScale, final double yScale, final float amplitude) { // Paper - optimise chunk generation - rename, keep for debug parity check
+         float d000xz = 0.0F;
+         float d100xz = 0.0F;
+diff --git a/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java b/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java
+index e8eafc7063c7563b0e97ec508dd5401efa3d2b31..1e92d8b36a053438732302b37106035b212aa74f 100644
+--- a/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java
++++ b/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java
+@@ -59,6 +59,13 @@ public class SmearedPerlinNoise extends PerlinNoise {
+         return Mth.floor(fudgeLimit / this.fudgeYScale + 1.0E-7F) * this.fudgeYScale;
+     }
+ 
++    // Canvas start - sample only the needed rows of density branches
++    @Override
++    protected float canvas$gradientY(final double originalY, final double relativeY) {
++        return (float)(relativeY - this.computeFudgeY(originalY, relativeY));
++    }
++    // Canvas end - sample only the needed rows of density branches
++
+     // Paper start - optimise chunk generation
+     // Optimise this function (reduce p-table lookups by 2x, eliminate redundant coordinate calculation)
+     @Override

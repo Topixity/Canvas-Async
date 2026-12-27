@@ -1,0 +1,829 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:52:59 +0100
+Subject: [PATCH] Track waypoints without quadratic cost
+
+- Look at waypoints once per tick instead of on every position change
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/io/canvasmc/canvas/threadedregions/world/waypoints/PlayerWaypoints.java b/io/canvasmc/canvas/threadedregions/world/waypoints/PlayerWaypoints.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f33aa074666bece0a73865faaf106fbf9b199c5
+--- /dev/null
++++ b/io/canvasmc/canvas/threadedregions/world/waypoints/PlayerWaypoints.java
+@@ -0,0 +1,272 @@
++package io.canvasmc.canvas.threadedregions.world.waypoints;
++
++import ca.spottedleaf.moonrise.common.util.TickThread;
++import ca.spottedleaf.moonrise.patches.chunk_system.player.RegionizedPlayerChunkLoader;
++import java.util.Arrays;
++import net.minecraft.core.BlockPos;
++import net.minecraft.server.level.ServerPlayer;
++import net.minecraft.world.entity.LivingEntity;
++import net.minecraft.world.phys.Vec3;
++import net.minecraft.world.waypoints.WaypointTransmitter;
++import org.jspecify.annotations.NullMarked;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * The waypoint connections of one receiving player, see {@link RegionizedWaypointManager}.
++ * <br></br>
++ * Everything besides {@link #refresh()} is only used by the thread that ticks the player.
++ * <br></br>
++ * The arrays are aligned with the slots of the transmitter snapshot of the manager. After a pair was evaluated, the
++ * position of the transmitter relative to the player and the distance this relative position can change before there may
++ * be something to do again are remembered. Until then a pair costs one position read and one comparison per tick.
++ */
++@NullMarked
++public final class PlayerWaypoints {
++
++    /**
++     * Every pair is evaluated at least once in this many ticks, even if nothing seems to have changed. Has to be a power of two.
++     */
++    private static final int REFRESH_INTERVAL = 32;
++
++    /**
++     * Within this horizontal distance the player may ride the transmitter, see {@link WaypointTransmitter#doesSourceIgnoreReceiver}.
++     */
++    private static final double RIDING_DISTANCE = 2.0;
++    private static final double SQRT_OF_TWO = 1.4142135623730951;
++
++    private static final RegionizedWaypointManager.@Nullable Transmitter[] NO_TRANSMITTERS = new RegionizedWaypointManager.Transmitter[0];
++
++    private final ServerPlayer player;
++    private volatile boolean refresh;
++
++    /**
++     * the manager of the level the player receives waypoints in
++     */
++    private @Nullable RegionizedWaypointManager manager;
++    private RegionizedWaypointManager.@Nullable Transmitter[] transmitters = NO_TRANSMITTERS;
++    private WaypointTransmitter.@Nullable Connection[] connections = new WaypointTransmitter.Connection[0];
++    /**
++     * With an allowed movement: the block position of the transmitter when only leaving that block matters, or else null.
++     * Without an allowed movement: the position of the transmitter when the pair was evaluated.
++     */
++    private @Nullable Object[] seen = new Object[0];
++    /**
++     * x, y, z of the transmitter relative to the player and the square of the allowed movement
++     */
++    private float[] slack = new float[0];
++    private boolean[] remake = new boolean[0];
++    private @Nullable Vec3 position;
++    private int ticks;
++
++    public PlayerWaypoints(final ServerPlayer player) {
++        this.player = player;
++    }
++
++    /**
++     * Evaluates all connections in the next tick of the player. Can be called from any thread.
++     */
++    public void refresh() {
++        this.refresh = true;
++    }
++
++    @Nullable
++    RegionizedWaypointManager manager() {
++        return this.manager;
++    }
++
++    void setManager(final @Nullable RegionizedWaypointManager manager) {
++        TickThread.ensureTickThread(this.player, "Cannot change the waypoint receiver async");
++        if (this.manager != manager) {
++            this.disconnectAll();
++            this.manager = manager;
++        }
++    }
++
++    void disconnectAll() {
++        TickThread.ensureTickThread(this.player, "Cannot disconnect waypoints async");
++        final WaypointTransmitter.@Nullable Connection[] connections = this.connections;
++        if (this.transmitters.length == 0) {
++            return;
++        }
++        // everything is new for the next tick
++        this.transmitters = NO_TRANSMITTERS;
++        for (int i = 0; i < connections.length; ++i) {
++            final WaypointTransmitter.Connection connection = connections[i];
++            if (connection != null) {
++                connections[i] = null;
++                connection.disconnect();
++            }
++        }
++        Arrays.fill(this.seen, null);
++    }
++
++    void tick(final RegionizedWaypointManager.@Nullable Transmitter[] transmitters, final double scale) {
++        final ServerPlayer player = this.player;
++        if (transmitters != this.transmitters) {
++            this.align(transmitters);
++        }
++
++        final Vec3 own = player.position();
++        final boolean moved = own != this.position;
++        this.position = own;
++
++        final boolean refresh = this.refresh;
++        if (refresh) {
++            this.refresh = false;
++        }
++
++        final int ticks = ++this.ticks;
++        final @Nullable Object[] seen = this.seen;
++        final float[] slack = this.slack;
++        final double ownX = own.x;
++        final double ownY = own.y;
++        final double ownZ = own.z;
++
++        for (int i = 0; i < transmitters.length; ++i) {
++            final RegionizedWaypointManager.Transmitter transmitter = transmitters[i];
++            if (transmitter == null || transmitter.entity == player) {
++                continue;
++            }
++            final LivingEntity source = transmitter.entity;
++            final Vec3 position = source.position();
++            final Object last = seen[i];
++
++            if (!refresh && ((ticks + i) & (REFRESH_INTERVAL - 1)) != 0) {
++                final int base = i << 2;
++                final float allowed = slack[base + 3];
++                if (allowed > 0.0F) {
++                    if (last == null || last == source.blockPosition()) {
++                        final double dx = position.x - ownX - slack[base];
++                        final double dy = position.y - ownY - slack[base + 1];
++                        final double dz = position.z - ownZ - slack[base + 2];
++                        if (dx * dx + dy * dy + dz * dz < allowed) {
++                            continue;
++                        }
++                        if (!moved && last == null && !this.shouldUpdate(position, own, scale)) {
++                            continue;
++                        }
++                    }
++                } else if (!moved && last == position) {
++                    continue;
++                }
++            }
++
++            this.evaluate(i, source, position, own);
++        }
++    }
++
++    /**
++     * The further away a transmitter is, the later its movements are looked at.
++     */
++    private boolean shouldUpdate(final Vec3 position, final Vec3 own, final double scale) {
++        final double distanceSquared = position.distanceToSqr(own);
++        return distanceSquared <= (double) WaypointTransmitter.REALLY_FAR_DISTANCE * WaypointTransmitter.REALLY_FAR_DISTANCE
++            || this.player.getRandom().nextDouble() < 1.0 / (1.0 + distanceSquared / (scale * scale));
++    }
++
++    private void align(final RegionizedWaypointManager.@Nullable Transmitter[] transmitters) {
++        final RegionizedWaypointManager.@Nullable Transmitter[] previous = this.transmitters;
++        final int length = transmitters.length;
++
++        // Disconnect first: a transmitter which is tracked again in another slot has to stay connected in the end.
++        for (int i = 0; i < previous.length; ++i) {
++            final RegionizedWaypointManager.Transmitter before = previous[i];
++            final RegionizedWaypointManager.Transmitter now = i < length ? transmitters[i] : null;
++            if (before == now || before == null) {
++                continue;
++            }
++            this.slack[(i << 2) + 3] = 0.0F;
++            this.seen[i] = null;
++            if (now != null && now.entity == before.entity) {
++                this.remake[i] = true;
++                continue;
++            }
++            final WaypointTransmitter.Connection connection = this.connections[i];
++            if (connection != null) {
++                this.connections[i] = null;
++                connection.disconnect();
++            }
++        }
++
++        final int capacity = this.connections.length;
++        final int size = (length + 15) & -16;
++        if (size > capacity || size < capacity >> 2) {
++            this.connections = Arrays.copyOf(this.connections, size);
++            this.seen = Arrays.copyOf(this.seen, size);
++            this.slack = Arrays.copyOf(this.slack, size << 2);
++            this.remake = Arrays.copyOf(this.remake, size);
++        }
++        for (int i = 0; i < length; ++i) {
++            if (i >= previous.length || previous[i] == null) {
++                this.slack[(i << 2) + 3] = 0.0F;
++                this.seen[i] = null;
++                this.remake[i] = false;
++            }
++        }
++        this.transmitters = transmitters;
++    }
++
++    private void evaluate(final int index, final LivingEntity source, final Vec3 position, final Vec3 own) {
++        final ServerPlayer player = this.player;
++        // Read before the connection looks at the transmitter, which may move or tick in another region at the same time.
++        final BlockPos block = source.blockPosition();
++        final boolean firstTick = source.canvas$isFirstTick();
++
++        final boolean remake = this.remake[index];
++        this.remake[index] = false;
++
++        WaypointTransmitter.Connection connection = this.connections[index];
++        if (connection == null || remake || connection.isBroken()) {
++            final WaypointTransmitter.Connection previous = connection;
++            connection = source.makeWaypointConnectionWith(player).orElse(null);
++            this.connections[index] = connection;
++            if (connection != null) {
++                connection.connect();
++            } else if (previous != null) {
++                previous.disconnect();
++            }
++        } else {
++            connection.update();
++        }
++
++        final double dx = position.x - own.x;
++        final double dy = position.y - own.y;
++        final double dz = position.z - own.z;
++        final double horizontal = Math.sqrt(dx * dx + dz * dz);
++        final double distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
++        final double range = Math.min(source.waypointTransmitRangeCached, player.waypointReceiveRangeCached);
++
++        // The distance the relative position can change until the connection has something to do. Zero: look again as soon as one of the two moves.
++        double allowed = 0.0;
++        BlockPos leaves = null;
++        if (connection instanceof WaypointTransmitter.EntityAzimuthConnection azimuth) {
++            allowed = horizontal * azimuth.canvas$remainingAngle(position, own);
++            allowed = Math.min(allowed, distance - WaypointTransmitter.REALLY_FAR_DISTANCE);
++            allowed = Math.min(allowed, range - distance);
++            // the chunk of the transmitter may be sent to the player
++            allowed = Math.min(allowed, horizontal - (RegionizedPlayerChunkLoader.getAPISendViewDistance(player) + 3) * 16 * SQRT_OF_TWO);
++        } else if (connection instanceof WaypointTransmitter.EntityBlockConnection) {
++            allowed = Math.min(horizontal - RIDING_DISTANCE, range - distance);
++            leaves = block;
++        } else if (connection == null && !firstTick) {
++            if (distance >= range) {
++                allowed = distance - range;
++            } else if (horizontal > RIDING_DISTANCE) {
++                allowed = Double.MAX_VALUE; // not visible, this does not depend on the positions
++            }
++        }
++        allowed = allowed * 0.999 - distance * 0x1.0p-22; // the relative position is stored as float
++
++        final int base = index << 2;
++        if (allowed > 0.01) {
++            this.slack[base] = (float) dx;
++            this.slack[base + 1] = (float) dy;
++            this.slack[base + 2] = (float) dz;
++            this.slack[base + 3] = (float) Math.min(allowed * allowed, Float.MAX_VALUE);
++            this.seen[index] = leaves;
++        } else {
++            this.slack[base + 3] = 0.0F;
++            this.seen[index] = firstTick ? null : position; // null: look again in the next tick
++        }
++    }
++}
+diff --git a/io/canvasmc/canvas/threadedregions/world/waypoints/RegionizedWaypointManager.java b/io/canvasmc/canvas/threadedregions/world/waypoints/RegionizedWaypointManager.java
+index aa39e474d76a3e80635814b7120d12a40aa389a1..6f7314b85279689c6ceaa5ce477c1efa5426edb4 100644
+--- a/io/canvasmc/canvas/threadedregions/world/waypoints/RegionizedWaypointManager.java
++++ b/io/canvasmc/canvas/threadedregions/world/waypoints/RegionizedWaypointManager.java
+@@ -1,11 +1,9 @@
+ package io.canvasmc.canvas.threadedregions.world.waypoints;
+ 
+-import ca.spottedleaf.moonrise.common.util.TickThread;
+-import com.google.common.collect.Sets;
+ import io.canvasmc.canvas.GlobalConfiguration;
+-import it.unimi.dsi.fastutil.objects.Object2ObjectMap;
++import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
++import java.util.Arrays;
+ import java.util.HashSet;
+-import java.util.Map;
+ import java.util.Set;
+ import net.minecraft.server.level.ServerLevel;
+ import net.minecraft.server.level.ServerPlayer;
+@@ -18,30 +16,35 @@ import org.jspecify.annotations.Nullable;
+ /**
+  * A region-threading-safe implementation of the {@link ServerWaypointManager}.
+  * <br></br>
++ * Moving does not cost anything: once per tick, every receiving player looks at all transmitters of its level, on the
++ * thread that ticks the player. The position of an entity is an immutable object, so it can be read from any region
++ * and nothing has to be scheduled to other regions. See {@link PlayerWaypoints} for how most of these looks end after
++ * a single comparison.
++ * <br></br>
+  * <b>Note:</b> With Folia's region threading implementation, most players will be spread out
+  * very far. As a result, the {@link net.minecraft.world.waypoints.WaypointTransmitter.EntityAzimuthConnection} will be
+- * the most used. This is optimized enough for region-threading, but this may be revisited in the future for even faster
+- * handling of this.
++ * the most used.
+  *
+  * @author dueris
+  */
+ // TODO - PR to Paper
+-@SuppressWarnings("CodeBlock2Expr")
+ @NullMarked
+ public class RegionizedWaypointManager extends ServerWaypointManager {
+ 
++    private static final @Nullable Transmitter[] NO_TRANSMITTERS = new Transmitter[0];
++
+     /**
+      * A rough distance scale that defines how often waypoint updates happen between faraway players.
+      * <p>
+      * The idea here is simple enough: as players get farther apart, updates become less frequent. This system works
+      * great for region threading, where players are usually scattered across huge distances.
+      * <br><br>
+-     * In practice, it's used by {@link #shouldScheduleBasedOnDistance(LivingEntity, ServerPlayer)} like this:
++     * In practice, it's used by {@link PlayerWaypoints} when a transmitter moved far enough to be noticed:
+      * <pre>{@code
+      * probability = 1 / (1 + (distance / SCALE)^2)
+      * }</pre>
+-     * That means a player right next to you almost always triggers an update, while someone thousands of blocks away
+-     * might only do so occasionally — depending on how unlucky (or lucky) their random roll is.
++     * That means a player right next to you always triggers an update, while someone thousands of blocks away
++     * might only do so some ticks later — depending on how unlucky (or lucky) their random roll is.
+      * <br><br>
+      * A value of {@code 4000.0} is a decent middle ground. It avoids constant update spam across regions, but still
+      * keeps nearby players synced up. The ideal value probably depends on your server’s density and how forgiving you
+@@ -49,236 +52,161 @@ public class RegionizedWaypointManager extends ServerWaypointManager {
+      */
+     private final double scale;
+ 
+-    private final Set<WaypointTransmitter> waypoints = Sets.newConcurrentHashSet();
+-    private final Set<ServerPlayer> players = Sets.newConcurrentHashSet();
++    /**
++     * the slot of every transmitter in the snapshot, also the lock for changing the snapshot
++     */
++    private final Reference2IntOpenHashMap<LivingEntity> slots = new Reference2IntOpenHashMap<>();
++    /**
++     * An immutable snapshot, every change replaces the array. Free slots are null.
++     */
++    private volatile @Nullable Transmitter[] transmitters = NO_TRANSMITTERS;
+     private final ServerLevel level;
+ 
+     public RegionizedWaypointManager(final ServerLevel level) {
+         super(level);
+         this.level = level;
+         this.scale = level.canvasConfig().waypointUpdateScale;
++        this.slots.defaultReturnValue(-1);
+     }
+ 
+-    private boolean shouldScheduleBasedOnDistance(final LivingEntity origin, final ServerPlayer target) {
+-        final double scaled = origin.distanceTo(target) / scale;
+-        return origin.getRandom().nextDouble() < (1.0 / (1.0 + (scaled * scaled)));
++    /**
++     * A tracked transmitter. A new object for the same entity means that all connections to it have to be made again.
++     */
++    static final class Transmitter {
++        // the living entity class is what implements the transmitter interface
++        final LivingEntity entity;
++
++        private Transmitter(final LivingEntity entity) {
++            this.entity = entity;
++        }
+     }
+ 
+     public boolean isLocatorBarDisabled() {
+         return !super.locatorBarEnabled || GlobalConfiguration.getInstance().disableLocatorBarInAllWorlds;
+     }
+ 
++    // note: this should be called by the region that ticks the players
+     @Override
+-    public void trackWaypoint(final WaypointTransmitter waypoint) {
+-        if (!waypoints.contains(waypoint)) waypoints.add(waypoint);
+-        if (isLocatorBarDisabled()) return;
+-
+-        for (final ServerPlayer trackedPlayer : players) {
+-            trackedPlayer.getBukkitEntity().taskScheduler.scheduleOrExecute((ServerPlayer entityPlayer) -> {
+-                createConnection(entityPlayer, waypoint);
+-            });
++    public void tick(final Iterable<ServerPlayer> players) {
++        final boolean disabled = this.isLocatorBarDisabled();
++        final @Nullable Transmitter[] transmitters = this.transmitters;
++        for (final ServerPlayer player : players) {
++            final PlayerWaypoints waypoints = player.canvas$waypoints;
++            if (waypoints.manager() != this || player.connection == null) {
++                continue;
++            }
++            if (disabled) {
++                waypoints.disconnectAll();
++            } else {
++                waypoints.tick(transmitters, this.scale);
++            }
+         }
+     }
+ 
+     @Override
+-    public void updateWaypoint(final WaypointTransmitter waypoint) {
+-        if (isLocatorBarDisabled()) return;
+-        if (!waypoints.contains(waypoint)) return;
+-
+-        // the living entity class is what implements the transmitter interface,
+-        // so we can safely cast to that
+-
+-        final LivingEntity updating = (LivingEntity) waypoint;
+-
+-        for (final ServerPlayer trackedPlayer : players) {
+-            if (trackedPlayer == updating) continue;
+-
+-            if (updating.distanceTo(trackedPlayer) > 332.0F && !shouldScheduleBasedOnDistance(updating, trackedPlayer)) {
+-                continue;
++    public void trackWaypoint(final WaypointTransmitter waypoint) {
++        final LivingEntity entity = (LivingEntity) waypoint;
++        synchronized (this.slots) {
++            final @Nullable Transmitter[] current = this.transmitters;
++            int slot = this.slots.getInt(entity);
++            if (slot == -1) {
++                slot = 0;
++                while (slot < current.length && current[slot] != null) {
++                    ++slot;
++                }
++                this.slots.put(entity, slot);
+             }
+-
+-            trackedPlayer.getBukkitEntity().taskScheduler.scheduleOrExecute((ServerPlayer entityPlayer) -> {
+-                updateWaypoint(waypoint, entityPlayer);
+-            });
++            this.set(current, slot, new Transmitter(entity));
+         }
+     }
+ 
+     @Override
+     public void untrackWaypoint(final WaypointTransmitter waypoint) {
+-        for (final ServerPlayer trackedPlayer : players) {
+-            trackedPlayer.getBukkitEntity().taskScheduler.scheduleOrExecute((ServerPlayer entityPlayer) -> {
+-                disconnectWaypoint(waypoint, entityPlayer);
+-            });
++        synchronized (this.slots) {
++            final int slot = this.slots.removeInt(waypoint);
++            if (slot != -1) {
++                this.set(this.transmitters, slot, null);
++            }
+         }
++    }
+ 
+-        waypoints.remove(waypoint);
++    private void set(final @Nullable Transmitter[] current, final int slot, final @Nullable Transmitter transmitter) {
++        int length = Math.max(current.length, slot + 1);
++        if (transmitter == null && length == slot + 1) {
++            do {
++                --length;
++            } while (length > 0 && current[length - 1] == null);
++        }
++        final @Nullable Transmitter[] updated = Arrays.copyOf(current, length);
++        if (slot < length) {
++            updated[slot] = transmitter;
++        }
++        this.transmitters = updated;
++    }
++
++    @Override
++    public void updateWaypoint(final WaypointTransmitter waypoint) {
++        // the receivers look at the position of every transmitter once per tick
+     }
+ 
+     // note: this should be called on the "player" param
+     @Override
+     public void addPlayer(final ServerPlayer player) {
+-        if (!players.contains(player)) players.add(player);
+-
+-        if (isLocatorBarDisabled()) return;
+-        for (WaypointTransmitter waypoint : waypoints) {
+-            createConnection(player, waypoint);
+-        }
++        player.canvas$waypoints.setManager(this);
+ 
+         if (player.isTransmittingWaypoint()) {
+             trackWaypoint(player);
+         }
+     }
+ 
+-    // note: this should be called on the "player" param
+     @Override
+     public void updatePlayer(final ServerPlayer player) {
+-        if (isLocatorBarDisabled()) return;
+-        player.getBukkitEntity().taskScheduler.scheduleOrExecute((ServerPlayer entityPlayer) -> {
+-            final Object2ObjectMap<WaypointTransmitter, WaypointTransmitter.Connection> map = player.canvas$activeWaypoints;
+-            // only contains null entries if has fewer callbacks than active waypoints
+-            final @Nullable Runnable[] callbacks = new Runnable[map.size()];
+-
+-            int idx = 0;
+-            for (final Map.Entry<WaypointTransmitter, WaypointTransmitter.Connection> entry : map.object2ObjectEntrySet()) {
+-                final Runnable callback = updateConnection(entityPlayer, entry.getKey(), entry.getValue());
+-                if (callback != null) {
+-                    callbacks[idx] = callback;
+-                    idx++;
+-                }
+-            }
+-
+-            for (final Runnable callback : callbacks) {
+-                if (callback == null) break;
+-                callback.run();
+-            }
+-
+-            for (final WaypointTransmitter waypoint : waypoints) {
+-                if (!map.containsKey(waypoint)) {
+-                    createConnection(entityPlayer, waypoint);
+-                }
+-            }
+-        });
++        player.canvas$waypoints.refresh();
+     }
+ 
+     // note: this should be called on the "player" param
+     @Override
+     public void removePlayer(final ServerPlayer player) {
+-        breakConnection(player);
++        if (player.canvas$waypoints.manager() == this) {
++            player.canvas$waypoints.setManager(null);
++        }
+ 
+         untrackWaypoint(player);
+-        players.remove(player);
+     }
+ 
+     @Override
+     public void breakAllConnections() {
+-        for (final ServerPlayer trackedPlayer : players) {
+-            trackedPlayer.getBukkitEntity().taskScheduler.scheduleOrExecute((ServerPlayer entityPlayer) -> {
+-                breakConnection(entityPlayer);
++        for (final ServerPlayer player : this.level.players()) {
++            player.getBukkitEntity().taskScheduler.scheduleOrExecute((ServerPlayer entityPlayer) -> {
++                if (entityPlayer.canvas$waypoints.manager() == this) {
++                    entityPlayer.canvas$waypoints.disconnectAll();
++                }
+             });
+         }
+     }
+ 
+     @Override
+     public void remakeConnections(final WaypointTransmitter waypoint) {
+-        if (isLocatorBarDisabled()) return;
+-        for (final ServerPlayer trackedPlayer : players) {
+-            trackedPlayer.getBukkitEntity().taskScheduler.scheduleOrExecute((ServerPlayer entityPlayer) -> {
+-                createConnection(entityPlayer, waypoint);
+-            });
++        synchronized (this.slots) {
++            final int slot = this.slots.getInt(waypoint);
++            if (slot != -1) {
++                this.set(this.transmitters, slot, new Transmitter((LivingEntity) waypoint));
++            }
+         }
+     }
+ 
+     @Override
+     public Set<WaypointTransmitter> transmitters() {
+-        return new HashSet<>(waypoints);
+-    }
+-
+-    // note: this should be scheduled on the "player" param
+-    private void updateWaypoint(final WaypointTransmitter waypoint, final ServerPlayer player) {
+-        TickThread.ensureTickThread(player, "Cannot update waypoint async");
+-        final Object2ObjectMap<WaypointTransmitter, WaypointTransmitter.Connection> map = player.canvas$activeWaypoints;
+-        final WaypointTransmitter.Connection conn = map.get(waypoint);
+-
+-        if (conn != null) {
+-            final Runnable callback = updateConnection(player, waypoint, conn);
+-            if (callback != null) {
+-                callback.run();
++        final Set<WaypointTransmitter> ret = new HashSet<>();
++        for (final Transmitter transmitter : this.transmitters) {
++            if (transmitter != null) {
++                ret.add(transmitter.entity);
+             }
+         }
+-        else createConnection(player, waypoint);
+-    }
+-
+-    // note: this should be scheduled on the "player" param
+-    private void disconnectWaypoint(final WaypointTransmitter waypoint, final ServerPlayer player) {
+-        TickThread.ensureTickThread(player, "Cannot disconnect waypoint async");
+-        final Object2ObjectMap<WaypointTransmitter, WaypointTransmitter.Connection> map = player.canvas$activeWaypoints;
+-        final WaypointTransmitter.Connection conn = map.remove(waypoint);
+-        if (conn != null) {
+-            conn.disconnect();
+-        }
+-    }
+-
+-    // note: this should be scheduled on "player" param
+-    private void createConnection(final ServerPlayer player, final WaypointTransmitter waypoint) {
+-        if (player == waypoint) return;
+-        TickThread.ensureTickThread(player, "Cannot create waypoint connection async");
+-        // may have left this world between scheduling and running
+-        if (!players.contains(player)) return;
+-
+-        final Object2ObjectMap<WaypointTransmitter, WaypointTransmitter.Connection> map = player.canvas$activeWaypoints;
+-
+-        waypoint.makeWaypointConnectionWith(player).ifPresentOrElse(connection -> {
+-            map.put(waypoint, connection);
+-            connection.connect();
+-        }, () -> {
+-            final WaypointTransmitter.Connection existing = map.remove(waypoint);
+-            if (existing != null) {
+-                existing.disconnect();
+-            }
+-        });
+-    }
+-
+-    // note: this should be scheduled on the "player" param
+-    @Nullable
+-    private Runnable updateConnection(
+-        final ServerPlayer player, final WaypointTransmitter waypoint, final WaypointTransmitter.Connection connection
+-    ) {
+-        if (player == waypoint) return null;
+-        TickThread.ensureTickThread(player, "Cannot update waypoint connection async");
+-
+-        final Object2ObjectMap<WaypointTransmitter, WaypointTransmitter.Connection> map = player.canvas$activeWaypoints;
+-
+-        if (!connection.isBroken()) {
+-            connection.update();
+-        }
+-        else {
+-            var ref = new Object() {
+-                @Nullable
+-                Runnable returnRef;
+-            };
+-            waypoint.makeWaypointConnectionWith(player).ifPresentOrElse(newConn -> ref.returnRef = () -> {
+-                newConn.connect();
+-                map.put(waypoint, newConn);
+-            }, () -> ref.returnRef = () -> {
+-                connection.disconnect();
+-                map.remove(waypoint);
+-            });
+-            return ref.returnRef;
+-        }
+-        return null;
++        return ret;
+     }
+ 
+     public ServerLevel getLevel() {
+         return level;
+     }
+-
+-    // note: this should be scheduled on the "player" param
+-    private static void breakConnection(final ServerPlayer player) {
+-        TickThread.ensureTickThread(player, "Cannot update break connection async");
+-        final Object2ObjectMap<WaypointTransmitter, WaypointTransmitter.Connection> map = player.canvas$activeWaypoints;
+-        for (final WaypointTransmitter.Connection conn : map.values()) {
+-            conn.disconnect();
+-        }
+-        map.clear();
+-    }
+ }
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index b284aef3a28b5810ecc40660615ce44af8bd6e07..aabef198c70d7e6c732de899bc11ed0f7007a6d5 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -713,9 +713,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     public void move(final ServerPlayer player) {
+         if (!player.isRemoved()) {
+             this.chunkMap.move(player);
+-            if (player.isReceivingWaypoints()) {
+-                this.level.getWaypointManager().updatePlayer(player);
+-            }
++            // Canvas - look at waypoints once per tick - moved to ServerLevel#tick
+         }
+     }
+ 
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 70e3992a8b31096ad1b1af3f59ae0bb67aa74de6..e6b2a9c9575d7f7ad5b2b234e5692b3bd426ea03 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -1031,6 +1031,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             } // Paper - option to disable ticking
+             regionizedWorldData.currentPrimedTnt = 0; // Spigot // Folia - region threading
+         }
++        this.waypointManager.tick(regionizedWorldData.getLocalPlayers()); // Canvas - look at waypoints once per tick
+ 
+         // Paper - rewrite chunk system
+         // Folia & Canvas start - region threading
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index f776ab735881db363a2fa30160168e37ad51a252..5df90071421e356cc72ce1cae25b4923f0f1924d 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -278,8 +278,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     private Vec3 lastKnownClientMovement = Vec3.ZERO;
+     private Input lastClientInput = Input.EMPTY;
+     // Canvas start - region threading
+-    public final it.unimi.dsi.fastutil.objects.Object2ObjectMap<net.minecraft.world.waypoints.WaypointTransmitter, net.minecraft.world.waypoints.WaypointTransmitter.Connection>
+-        canvas$activeWaypoints = new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<>();
++    public final io.canvasmc.canvas.threadedregions.world.waypoints.PlayerWaypoints canvas$waypoints = new io.canvasmc.canvas.threadedregions.world.waypoints.PlayerWaypoints(this);
+     public volatile double waypointReceiveRangeCached = Attributes.WAYPOINT_RECEIVE_RANGE.value().getDefaultValue();
+ 
+     public void updateWaypointCache() {
+diff --git a/net/minecraft/server/level/ServerPlayerGameMode.java b/net/minecraft/server/level/ServerPlayerGameMode.java
+index 3909785650fbbf92bc7a0de115e06e2dd97c01b4..2a6db0547f4e8d1a7dd70ef58e5f7a764a7f3418 100644
+--- a/net/minecraft/server/level/ServerPlayerGameMode.java
++++ b/net/minecraft/server/level/ServerPlayerGameMode.java
+@@ -105,7 +105,14 @@ public class ServerPlayerGameMode {
+ 
+     protected void setGameModeForPlayer(final GameType gameModeForPlayer, final @Nullable GameType previousGameModeForPlayer) {
+         this.previousGameModeForPlayer = previousGameModeForPlayer;
++        // Canvas start - look at waypoints once per tick
++        boolean spectatorChanged = this.gameModeForPlayer != gameModeForPlayer && (this.gameModeForPlayer == GameType.SPECTATOR || gameModeForPlayer == GameType.SPECTATOR);
+         this.gameModeForPlayer = gameModeForPlayer;
++        if (spectatorChanged && this.level != null) {
++            this.level.getWaypointManager().updatePlayer(this.player);
++            this.level.getWaypointManager().remakeConnections(this.player);
++        }
++        // Canvas end - look at waypoints once per tick
+         Abilities abilities = this.player.getAbilities();
+         gameModeForPlayer.updatePlayerAbilities(abilities);
+     }
+diff --git a/net/minecraft/server/waypoints/ServerWaypointManager.java b/net/minecraft/server/waypoints/ServerWaypointManager.java
+index ff28dfbc71e9935f67c02dbfc0e7a0548c44a1b3..603b9c2e421530e24b58b6eca2e4afef711f3a2b 100644
+--- a/net/minecraft/server/waypoints/ServerWaypointManager.java
++++ b/net/minecraft/server/waypoints/ServerWaypointManager.java
+@@ -46,6 +46,11 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+         // Folia - region threading
+     }
+ 
++    // Canvas start - look at waypoints once per tick
++    public void tick(final Iterable<ServerPlayer> players) {
++    }
++    // Canvas end - look at waypoints once per tick
++
+     public void updatePlayer(final ServerPlayer player) {
+         // Folia - region threading
+     }
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 598cc65314d0776072a5e88a50eaf688c399c705..261771a59288c27eea2aa282c422ffdfbb831965 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -6866,15 +6866,7 @@ public abstract class Entity
+             }
+ 
+             this.levelCallback.onMove();
+-            if (!this.firstTick && this.level instanceof ServerLevel serverLevel && !this.isRemoved()) {
+-                if (this instanceof WaypointTransmitter waypoint && waypoint.isTransmittingWaypoint()) {
+-                    serverLevel.getWaypointManager().updateWaypoint(waypoint);
+-                }
+-
+-                if (this instanceof ServerPlayer player && player.isReceivingWaypoints() && player.connection != null) {
+-                    serverLevel.getWaypointManager().updatePlayer(player);
+-                }
+-            }
++            // Canvas - look at waypoints once per tick - moved to ServerLevel#tick
+             // Paper start - Fix MC-44654
+             if (!this.getType().hasUpdateInterval()) {
+                 this.needsSync = true;
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index 7116dd8b366c2f742ed1c0f827dffa6a197b2fe7..f771db97f5ccd48d3f6beabe9551840724672926 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -335,6 +335,10 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         waypointTransmitRangeCached = attributes.getValue(Attributes.WAYPOINT_TRANSMIT_RANGE);
+     }
+ 
++    public final boolean canvas$isFirstTick() {
++        return this.firstTick;
++    }
++
+     // Canvas end - region threading
+     @Override
+     public void updateTicks(long fromTickOffset, long fromRedstoneTimeOffset) {
+diff --git a/net/minecraft/world/waypoints/WaypointTransmitter.java b/net/minecraft/world/waypoints/WaypointTransmitter.java
+index 654d48de383eefbb489a810b83a02dff0c8887c5..b739fdb4b789abba0c87c6b705d714c813aebf37 100644
+--- a/net/minecraft/world/waypoints/WaypointTransmitter.java
++++ b/net/minecraft/world/waypoints/WaypointTransmitter.java
+@@ -130,6 +130,16 @@ public interface WaypointTransmitter extends Waypoint {
+                 this.lastAngle = currentAngle;
+             }
+         }
++
++        // Canvas start - look at waypoints once per tick
++        /**
++         * @return a lower bound for the change of the direction (in radians) that needs an update, seen from these positions
++         */
++        public double canvas$remainingAngle(final Vec3 sourcePosition, final Vec3 receiverPosition) {
++            Vec3 direction = receiverPosition.subtract(sourcePosition).rotateClockwise90();
++            return 0.008726646F - Mth.abs((float)Mth.atan2(direction.z(), direction.x()) - this.lastAngle) - 1.0E-4;
++        }
++        // Canvas end - look at waypoints once per tick
+     }
+ 
+     class EntityBlockConnection implements WaypointTransmitter.BlockConnection {
+@@ -158,12 +168,22 @@ public interface WaypointTransmitter extends Waypoint {
+         @Override
+         public void update() {
+             BlockPos currentPosition = this.source.blockPosition();
+-            if (currentPosition.distManhattan(this.lastPosition) > 0) {
++            if (currentPosition.distManhattan(this.lastPosition) > (this.canvas$isTracked() ? 1 : 0)) { // Canvas - look at waypoints once per tick
+                 this.receiver.connection.send(ClientboundTrackedWaypointPacket.updateWaypointPosition(this.source.getUUID(), this.icon, currentPosition));
+                 this.lastPosition = currentPosition;
+             }
+         }
+ 
++        // Canvas start - look at waypoints once per tick
++        // A client that has the entity uses the position of the entity, unless it is more than 3 blocks away from the position sent last.
++        private boolean canvas$isTracked() {
++            net.minecraft.server.level.ChunkMap.TrackedEntity tracked = this.source.moonrise$getTrackedEntity();
++            return tracked != null
++                && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.source)
++                && tracked.seenBy.contains(this.receiver.connection);
++        }
++        // Canvas end - look at waypoints once per tick
++
+         @Override
+         public int distanceManhattan() {
+             return this.lastPosition.distManhattan(this.source.blockPosition());

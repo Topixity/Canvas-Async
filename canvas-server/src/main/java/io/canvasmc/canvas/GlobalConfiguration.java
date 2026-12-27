@@ -339,6 +339,17 @@ public class GlobalConfiguration extends Part {
                         .literal("Default: 0.1ms, Higher is safer, lower means more work is done")
                     ).greaterThanOrEqualTo(0.0F);
 
+                option("taskCoalesceMillis")
+                    .docs(
+                        Style.wrap(
+                            "Minimum time (in milliseconds) between two runs of intermediate tasks and packets on a tick thread.",
+                            "Tasks that arrive in between are executed together, which avoids waking the thread for each packet",
+                            "under load. The first task after a quiet period is always executed immediately."
+                        )
+                        .blank()
+                        .literal("Default: 1.0ms, 0 disables this")
+                    ).greaterThanOrEqualTo(0.0F);
+
                 option("tickRegionAffinity")
                     .docs("Thread affinity for the AFFINITY scheduler provided by Canvas. By using this, you could pin the threads of region scheduler to cpu cores")
                     .greaterThanOrEqualTo(0.0F);
@@ -347,6 +358,7 @@ public class GlobalConfiguration extends Part {
 
             public long stealThresholdMillis = AffinitySchedulerThreadPool.DEFAULT_STEAL_THRESH_MILLIS;
             public double runTasksBufferMillis = AffinitySchedulerThreadPool.DEFAULT_RUN_TASKS_BUFFER_MILLIS;
+            public double taskCoalesceMillis = AffinitySchedulerThreadPool.DEFAULT_TASK_COALESCE_MILLIS;
 
             public int[] tickRegionAffinity = new int[0];
             public boolean enableAffinitySchedulerCpuAffinity = false;
@@ -438,6 +450,17 @@ public class GlobalConfiguration extends Part {
         }
 
         public boolean optimizeTreasureMapLocating = false;
+
+        {
+            option("compressUnusedChunkData")
+                .docs(
+                    "Keeps the blocks and the light of loaded chunk sections which are not in use compressed in memory. Single",
+                    "values can still be read, sections which are changed or read a lot are decompressed. This only changes",
+                    "how much memory is used"
+                );
+        }
+
+        public boolean compressUnusedChunkData = true;
     }
 
     // TODO - check these on minecraft updates
@@ -529,6 +552,13 @@ public class GlobalConfiguration extends Part {
                     "No entity renders it, and encoding lore text is most of the cost of sending such an item. The item",
                     "itself keeps its lore"
                 );
+
+            option("maxUnsentMegabytesPerConnection")
+                .docs(
+                    "Disconnects a client when more than this many megabytes wait to be sent to it. A client which stops",
+                    "reading, or reads very slowly on purpose, could otherwise fill the memory of the server. A normal client",
+                    "stays far below this, even while it loads chunks. Set to 0 to disable"
+                );
         }
 
         public boolean filterVelocityPacket = false;
@@ -536,6 +566,7 @@ public class GlobalConfiguration extends Part {
         public boolean alternativePlayerListTick = false;
         public int playerInfoSendInterval = 600;
         public boolean purpurAlternativeKeepalive = false;
+        public int maxUnsentMegabytesPerConnection = 64;
 
         // Originally from Leaf: https://github.com/Winds-Studio/Leaf/blob/58a4a9cb7994474e63ba49205cd21e89f8dacc9a/leaf-server/minecraft-patches/features/0216-Flush-location-while-knockback.patch
         // License described in Leaf-Flush-location-while-knockback.patch

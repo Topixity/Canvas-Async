@@ -1,0 +1,688 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:01 +0100
+Subject: [PATCH] Load chunks faster and only save what changed
+
+- Index pending chunk ticks when they are needed
+- Do not save chunks which were only loaded
+- Mark chunks when an ore feature is placed into them
+- Mark a chunk when data is copied into its persistent data container
+- Mark the chunk before the side effects of a block change run
+- Save loaded chunks after direct writes to their sections
+- Mark chunks in the light engine when their light changed
+- Notice replaced container data and sections of other chunks
+- Forget every kind of change when a chunk is marked as saved
+- Skip dark and fully lit rows in light edge checks
+- Count the blocks of a section in two passes
+- Only compare ticket levels when a ticket expired
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+index 9fb845bcc8e4b930cbd708abc74fab1edef88f7c..4849332718e4df6a435b179fb2135e02f4008c0d 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+@@ -1010,12 +1010,18 @@ public final class ChunkHolderManager {
+                     final int expireCount = entry.getIntValue();
+ 
+                     final TicketSet tickets = this.tickets.get(chunkKey);
+-                    final int levelBefore = getTicketLevelAt(tickets);
++                    final Ticket firstBefore = tickets.isEmpty() ? null : tickets.first(); // Canvas - only compare ticket levels when a ticket expired
+ 
+                     if (tickets.size() > removedList.length) {
+                         removedList = new Ticket[tickets.size()];
+                     }
+                     final int removed = tickets.expireAndRemoveInto(removedList);
++                    // Canvas start - only compare ticket levels when a ticket expired
++                    if (removed == 0) {
++                        continue;
++                    }
++                    final int levelBefore = firstBefore.getTicketLevel();
++                    // Canvas end - only compare ticket levels when a ticket expired
+                     final int levelAfter = getTicketLevelAt(tickets);
+ 
+                     if (tickets.isEmpty()) {
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java
+index 7463cf5bf871033a0e5f6d54dd0d427c474d7cd4..09389b39af358282ce07f39a2bae60129cc76fcf 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java
+@@ -339,6 +339,8 @@ public final class ChunkLoadTask extends ChunkProgressionTask {
+             }
+ 
+             try {
++                // Canvas - do not save chunks which were only loaded - converted chunks have to be saved
++                final boolean currentVersion = net.minecraft.nbt.NbtUtils.getDataVersion(data) == net.minecraft.SharedConstants.getCurrentVersion().dataVersion().version();
+                 // run converters
+                 final CompoundTag converted = this.world.getChunkSource().chunkMap.upgradeChunkTag(data);
+ 
+@@ -356,6 +358,12 @@ public final class ChunkLoadTask extends ChunkProgressionTask {
+                     this.world, this.world.getPoiManager(), this.world.getChunkSource().chunkMap.storageInfo(),
+                     new ChunkPos(this.chunkX, this.chunkZ)
+                 );
++                // Canvas start - do not save chunks which were only loaded
++                if (currentVersion && chunk instanceof net.minecraft.world.level.chunk.ImposterProtoChunk full
++                    && chunkData.canvas$isUnchangedAfterRead(new ChunkPos(this.chunkX, this.chunkZ), full.getWrapped())) {
++                    full.getWrapped().canvas$setUnchangedSinceLoad();
++                }
++                // Canvas end - do not save chunks which were only loaded
+ 
+                 return new TaskResult<>(new ReadChunk(chunk, chunkData), null);
+             } catch (final Throwable thr2) {
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+index 79167083879b53cff08d382255770e3c7d1e491f..b14ad98ff4806aebbe35225fccb99bcdcddbba09 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+@@ -435,6 +435,57 @@ public final class SWMRNibbleArray {
+         return ((value >>> ((index & 1) << 2)) & 0xF);
+     }
+ 
++    // Canvas start - skip dark and fully lit rows in edge checks
++    /**
++     * Summarises the side of this section that faces the given horizontal direction. Bit {@code y} is set when the light on that height is zero for
++     * all blocks at the side and for all blocks next to them inside the section. Bit {@code 16 + y} is set when it is 15 for all blocks at the side.
++     */
++    // operation type: updating
++    int canvas$summariseEdge(final int offX, final int offZ) {
++        final byte[] bytes = this.storageUpdating;
++        if (bytes == null || bytes == SHARED_ZERO) {
++            return 0xFFFF;
++        }
++        if (bytes == SHARED_FULL) {
++            return 0xFFFF << 16;
++        }
++        int ret = 0;
++        if (offX != 0) {
++            // the block at the side and the one next to it are in the same byte
++            final int start = offX < 0 ? 0 : 7;
++            final int side = offX < 0 ? 0x0F : 0xF0;
++            for (int y = 0; y < 16; ++y) {
++                int or = 0;
++                int and = -1;
++                for (int index = (y << 7) | start, end = index + 128; index < end; index += 8) {
++                    final int value = bytes[index];
++                    or |= value;
++                    and &= value;
++                }
++                if (or == 0) {
++                    ret |= 1 << y;
++                }
++                if ((and & side) == side) {
++                    ret |= 1 << (16 + y);
++                }
++            }
++        } else {
++            final int side = offZ < 0 ? 0 : 15 << 3;
++            final int inside = offZ < 0 ? 1 << 3 : 14 << 3;
++            for (int y = 0; y < 16; ++y) {
++                final long row = (long)LONG_VIEW.get(bytes, (y << 7) | side);
++                if ((row | (long)LONG_VIEW.get(bytes, (y << 7) | inside)) == 0L) {
++                    ret |= 1 << y;
++                }
++                if (row == -1L) {
++                    ret |= 1 << (16 + y);
++                }
++            }
++        }
++        return ret;
++    }
++    // Canvas end - skip dark and fully lit rows in edge checks
++
+     // operation type: visible
+     public int getVisible(final int x, final int y, final int z) {
+         return this.getVisible((x & 15) | ((z & 15) << 4) | ((y & 15) << 8));
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
+index b7a2ea42eb457cfb28a49094fe8dd1dfd6dbc417..6fe6f420acb8710df08894a0d822af9c5fe1eaba 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
+@@ -266,6 +266,16 @@ public abstract class StarLightEngine {
+     }
+ 
+     protected final void updateVisible(final LightChunkGetter lightAccess) {
++        // Canvas start - do not save chunks which were only loaded
++        this.canvas$updateVisible(lightAccess, true);
++    }
++
++    /**
++     * @param changed false when sections were only created or removed because a chunk was loaded. The next load does the same again,
++     *                there is nothing to save.
++     */
++    private void canvas$updateVisible(final LightChunkGetter lightAccess, final boolean changed) {
++        // Canvas end - do not save chunks which were only loaded
+         for (int index = 0, max = this.nibbleCache.length; index < max; ++index) {
+             final SWMRNibbleArray nibble = this.nibbleCache[index];
+             if (!this.notifyUpdateCache[index] && (nibble == null || !nibble.isDirty())) {
+@@ -277,6 +287,18 @@ public abstract class StarLightEngine {
+             final int ySections = this.maxSection - this.minSection + 1;
+             final int chunkY = ((index / (5*5)) % (ySections + 2 + 2)) - this.chunkOffsetY;
+             if ((nibble != null && nibble.updateVisible()) || this.notifyUpdateCache[index]) {
++                // Canvas start - do not save chunks which were only loaded
++                if (!changed && lightAccess instanceof net.minecraft.server.level.ServerChunkCache chunkSource) {
++                    chunkSource.canvas$onLightUpdate(this.skylightPropagator ? LightLayer.SKY : LightLayer.BLOCK, SectionPos.of(chunkX, chunkY, chunkZ), false);
++                    continue;
++                }
++                // the task below may run after the unload of a neighbour which was only kept loaded for this light update. it is still needed, a
++                // save that runs right now could remove the mark
++                final ChunkAccess chunk = this.getChunkInCache(chunkX, chunkZ);
++                if (chunk != null) {
++                    chunk.markUnsaved();
++                }
++                // Canvas end - do not save chunks which were only loaded
+                 lightAccess.onLightUpdate(this.skylightPropagator ? LightLayer.SKY : LightLayer.BLOCK, SectionPos.of(chunkX, chunkY, chunkZ));
+             }
+         }
+@@ -458,6 +480,19 @@ public abstract class StarLightEngine {
+ 
+     protected final int[] chunkCheckDelayedUpdatesCenter = new int[16 * 16];
+     protected final int[] chunkCheckDelayedUpdatesNeighbour = new int[16 * 16];
++    private boolean canvas$edgesChanged; // Canvas - do not save chunks which were only loaded - whether an edge check found a wrong light level
++
++    // Canvas start - skip dark and fully lit rows in edge checks
++    private static final java.util.function.Predicate<BlockState> EMITS_LIGHT = state -> state.getLightEmission() != 0;
++
++    private boolean canvas$mayEmitLight(final int chunkX, final int chunkY, final int chunkZ) {
++        if (this.skylightPropagator) {
++            return false;
++        }
++        final LevelChunkSection section = this.getChunkSection(chunkX, chunkY, chunkZ);
++        return section != null && !section.hasOnlyAir() && section.maybeHas(EMITS_LIGHT);
++    }
++    // Canvas end - skip dark and fully lit rows in edge checks
+ 
+     protected void checkChunkEdge(final LightChunkGetter lightAccess, final ChunkAccess chunk,
+                                   final int chunkX, final int chunkY, final int chunkZ) {
+@@ -514,10 +549,29 @@ public abstract class StarLightEngine {
+                 startX = chunkX << 4;
+             }
+ 
++            // Canvas start - skip dark and fully lit rows in edge checks
++            // calculateLightValue returns the expected value for sky light of 15, and for 0 when nothing around the position is lit and the
++            // block does not emit light. most rows are one or the other over their whole length, on both sides of the edge.
++            final int edges = currNibble.canvas$summariseEdge(neighbourOffX, neighbourOffZ) & neighbourNibble.canvas$summariseEdge(-neighbourOffX, -neighbourOffZ);
++            final int fullRows = this.skylightPropagator ? edges >>> 16 : 0;
++            int darkRows = edges & 0xFFFF;
++            // the rows above and below have to be dark as well. the lowest and the highest row have one of them in another section
++            darkRows &= (darkRows << 1) & (darkRows >>> 1);
++            if (darkRows != 0 && (this.canvas$mayEmitLight(chunkX, chunkY, chunkZ) || this.canvas$mayEmitLight(chunkX + neighbourOffX, chunkY, chunkZ + neighbourOffZ))) {
++                darkRows = 0;
++            }
++            // Canvas end - skip dark and fully lit rows in edge checks
+             int centerDelayedChecks = 0;
+             int neighbourDelayedChecks = 0;
+             for (int currY = chunkY << 4, maxY = currY | 15; currY <= maxY; ++currY) {
+-                for (int i = 0, currX = startX, currZ = startZ; i < 16; ++i, currX += incX, currZ += incZ) {
++                // Canvas start - skip dark and fully lit rows in edge checks
++                if ((fullRows & (1 << (currY & 15))) != 0) {
++                    continue;
++                }
++                // the ends of a row are next to other chunks
++                final int step = (darkRows & (1 << (currY & 15))) != 0 ? 15 : 1;
++                for (int i = 0, currX = startX, currZ = startZ; i < 16; i += step, currX += incX * step, currZ += incZ * step) {
++                // Canvas end - skip dark and fully lit rows in edge checks
+                     final int neighbourX = currX + neighbourOffX;
+                     final int neighbourZ = currZ + neighbourOffZ;
+ 
+@@ -546,6 +600,7 @@ public abstract class StarLightEngine {
+                 }
+             }
+ 
++            this.canvas$edgesChanged |= (centerDelayedChecks | neighbourDelayedChecks) != 0; // Canvas - do not save chunks which were only loaded
+             final int currentChunkOffX = chunkX << 4;
+             final int currentChunkOffZ = chunkZ << 4;
+             final int neighbourChunkOffX = (chunkX + direction.x) << 4;
+@@ -712,7 +767,7 @@ public abstract class StarLightEngine {
+             if (ret != null) {
+                 this.setEmptinessMap(chunk, ret);
+             }
+-            this.updateVisible(lightAccess);
++            this.canvas$updateVisible(lightAccess, false); // Canvas - do not save chunks which were only loaded
+         } finally {
+             this.destroyCaches();
+         }
+@@ -869,8 +924,11 @@ public abstract class StarLightEngine {
+             if (chunk == null) {
+                 return;
+             }
++            // Canvas start - do not save chunks which were only loaded
++            this.canvas$edgesChanged = false;
+             this.checkChunkEdges(lightAccess, chunk, this.minLightSection, this.maxLightSection);
+-            this.updateVisible(lightAccess);
++            this.canvas$updateVisible(lightAccess, this.canvas$edgesChanged);
++            // Canvas end - do not save chunks which were only loaded
+         } finally {
+             this.destroyCaches();
+         }
+diff --git a/net/minecraft/server/level/ChunkHolder.java b/net/minecraft/server/level/ChunkHolder.java
+index 6daab2208262e1877a47f8ec654a939c737fd2a6..8318029a78959e79e0729ea6b1d9bf549ed2291c 100644
+--- a/net/minecraft/server/level/ChunkHolder.java
++++ b/net/minecraft/server/level/ChunkHolder.java
+@@ -260,12 +260,20 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+     }
+ 
+     public boolean sectionLightChanged(final LightLayer layer, final int chunkY) {
++        // Canvas start - do not save chunks which were only loaded
++        return this.canvas$sectionLightChanged(layer, chunkY, true);
++    }
++
++    public boolean canvas$sectionLightChanged(final LightLayer layer, final int chunkY, final boolean save) {
+         ChunkAccess chunk = this.getChunkIfPresent(ChunkStatus.INITIALIZE_LIGHT);
+         if (chunk == null) {
+             return false;
+         }
+ 
+-        chunk.markUnsaved();
++        if (save) {
++            chunk.markUnsaved();
++        }
++        // Canvas end - do not save chunks which were only loaded
+         LevelChunk tickingChunk = this.playersSentChunkTo.size() == 0 ? null : this.getChunkToSend(); // Paper - rewrite chunk system
+         if (tickingChunk == null) {
+             return false;
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index 0484485b92fee84ffd31b447911dbd9fcd9d00d9..61537c16838f5ad7aa7010c7c9776b7f9822c267 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -668,9 +668,15 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+ 
+     @Override
+     public void onLightUpdate(final LightLayer layer, final SectionPos pos) {
++        // Canvas start - do not save chunks which were only loaded
++        this.canvas$onLightUpdate(layer, pos, true);
++    }
++
++    public void canvas$onLightUpdate(final LightLayer layer, final SectionPos pos, final boolean save) {
+         Runnable run = () -> { // Folia - region threading
+             ChunkHolder chunk = this.getVisibleChunkIfPresent(pos.chunk().pack());
+-            if (chunk != null && chunk.sectionLightChanged(layer, pos.y())) {
++            if (chunk != null && chunk.canvas$sectionLightChanged(layer, pos.y(), save)) {
++                // Canvas end - do not save chunks which were only loaded
+                 ServerChunkCache.this.level.getCurrentWorldData().chunkHoldersToBroadcast.add(chunk); // Folia - region threading
+             }
+         // Folia start - region threading
+diff --git a/net/minecraft/util/SimpleBitStorage.java b/net/minecraft/util/SimpleBitStorage.java
+index 1ce445d71e981d5772c8812eea85d070eb64e345..fc0dbc2ef7ccb985f29e561e59b03939d0e688e1 100644
+--- a/net/minecraft/util/SimpleBitStorage.java
++++ b/net/minecraft/util/SimpleBitStorage.java
+@@ -218,41 +218,50 @@ public class SimpleBitStorage implements BitStorage {
+         final int size = this.size;
+ 
+         if (bits <= 6) {
+-            final ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry[] byPaletteId = new ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry[1 << bits];
+-            final java.util.List<ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry> ret = new java.util.ArrayList<>(1 << bits);
+-
+-            int index = 0;
+-
++            // Canvas start - count first, collect the positions of randomly ticking blocks only if there are any
++            final int[] counts = new int[1 << bits];
++            int remaining = size;
+             for (long value : this.data) {
+-                int li = 0;
+-                do {
+-                    final int paletteIdx = (int)(value & mask);
+-                    value >>= bits;
+-                    ++li;
++                for (int li = Math.min(valuesPerLong, remaining); li > 0; --li) {
++                    ++counts[(int)(value & mask)];
++                    value >>>= bits;
++                }
++                remaining -= valuesPerLong;
++            }
+ 
+-                    final ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry ifPresent = byPaletteId[paletteIdx];
+-                    if (ifPresent != null) {
+-                        ++ifPresent.count;
+-                        if (ifPresent.coords != null) {
+-                            ifPresent.coords.add((short)index);
+-                        }
+-                    } else {
+-                        final net.minecraft.world.level.block.state.BlockState state = palette.valueFor(paletteIdx);
+-                        final it.unimi.dsi.fastutil.shorts.ShortArrayList coords;
+-                        if (state.isRandomlyTicking()) {
+-                            coords = new it.unimi.dsi.fastutil.shorts.ShortArrayList(64);
+-                            coords.add((short)index);
+-                        } else {
+-                            coords = null;
+-                        }
++            final java.util.List<ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry> ret = new java.util.ArrayList<>(1 << bits);
++            final ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry[] ticking = new ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry[1 << bits];
++            boolean anyTicking = false;
++            for (int paletteIdx = 0; paletteIdx < counts.length; ++paletteIdx) {
++                final int count = counts[paletteIdx];
++                if (count == 0) {
++                    continue;
++                }
++                final net.minecraft.world.level.block.state.BlockState state = palette.valueFor(paletteIdx);
++                if (state.isRandomlyTicking()) {
++                    anyTicking = true;
++                    ticking[paletteIdx] = new ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry(count, state, new it.unimi.dsi.fastutil.shorts.ShortArrayList(count));
++                } else {
++                    ret.add(new ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry(count, state, null));
++                }
++            }
+ 
+-                        final ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry entry = new ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry(1, state, coords);
+-                        byPaletteId[paletteIdx] = entry;
+-                        ret.add(entry);
++            if (anyTicking) {
++                int index = 0;
++                for (long value : this.data) {
++                    for (int li = Math.min(valuesPerLong, size - index); li > 0; --li, ++index) {
++                        final ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry entry = ticking[(int)(value & mask)];
++                        value >>>= bits;
++                        if (entry != null) {
++                            if (entry.coords.isEmpty()) {
++                                ret.add(entry); // in the order of the first position
++                            }
++                            entry.coords.add((short)index);
++                        }
+                     }
+-                    ++index;
+-                } while (li < valuesPerLong && index < size);
++                }
+             }
++            // Canvas end - count first, collect the positions of randomly ticking blocks only if there are any
+ 
+             return ret;
+         } else {
+diff --git a/net/minecraft/world/level/chunk/ChunkAccess.java b/net/minecraft/world/level/chunk/ChunkAccess.java
+index 9f0e7b9e1ba3a18cc0d2f60ad06382d653443121..8be4141ccb3a3c807820a787cce239c786af2d21 100644
+--- a/net/minecraft/world/level/chunk/ChunkAccess.java
++++ b/net/minecraft/world/level/chunk/ChunkAccess.java
+@@ -648,8 +648,10 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     }
+ 
+     public boolean tryMarkSaved() {
+-        if (this.unsaved) {
++        // Canvas - do not save chunks which were only loaded - all of it, the chunk is not marked when only the data container or a section was changed
++        if (this.unsaved || this.persistentDataContainer.dirty() || this.canvas$unchangedSections != null && this.canvas$checkChangedSinceLoad()) {
+             this.unsaved = false;
++            this.canvas$unchangedSections = null; // Canvas - do not save chunks which were only loaded
+             this.persistentDataContainer.dirty(false); // CraftBukkit - SPIGOT-6814: chunk was saved, pdc is no longer dirty
+             return true;
+         } else {
+@@ -658,7 +660,8 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     }
+ 
+     public boolean isUnsaved() {
+-        return this.unsaved || this.persistentDataContainer.dirty(); // CraftBukkit - SPIGOT-6814: chunk is unsaved if pdc was mutated
++        return this.unsaved || this.persistentDataContainer.dirty() // CraftBukkit - SPIGOT-6814: chunk is unsaved if pdc was mutated
++            || this.canvas$unchangedSections != null && this.canvas$checkChangedSinceLoad(); // Canvas - do not save chunks which were only loaded
+     }
+ 
+     public abstract ChunkStatus getPersistedStatus();
+@@ -754,13 +757,59 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+         return this.inhabitedTime;
+     }
+ 
++    // Canvas start - do not save chunks which were only loaded
++    // The inhabited time grows without marking the chunk. This many ticks near a player are not worth a save on their own.
++    private static final int INHABITED_TICKS_WITHOUT_SAVE = 30 * 20;
++    private int canvas$inhabitedTicksUntilSave;
++    // the sections which were read from the disk, null if the chunk was saved since or has to be saved anyway
++    private LevelChunkSection @Nullable [] canvas$unchangedSections;
++
++    /**
++     * Called after the chunk was read from the disk and is the same as there. It is read with the setters, which mark it as
++     * changed, so every chunk was compressed and written again when it was unloaded, even when nothing happened in it.
++     */
++    public final void canvas$setUnchangedSinceLoad() {
++        for (final LevelChunkSection section : this.sections) {
++            section.canvas$setUnchanged();
++        }
++        this.canvas$unchangedSections = this.sections.clone();
++        this.unsaved = false;
++        this.persistentDataContainer.dirty(false);
++        this.canvas$inhabitedTicksUntilSave = INHABITED_TICKS_WITHOUT_SAVE;
++    }
++
++    /**
++     * Plugins may write to the sections, replace them or add block entities without marking the chunk. Up to the first save after
++     * loading that was enough to have it saved, because every loaded chunk was.
++     */
++    private boolean canvas$checkChangedSinceLoad() {
++        final LevelChunkSection[] unchanged = this.canvas$unchangedSections;
++        if (unchanged == null) {
++            return this.unsaved;
++        }
++        boolean changed = this.canvas$blockEntitySections != EMPTY_BUCKETS || !this.pendingBlockEntities.isEmpty();
++        for (int i = 0; !changed && i < this.sections.length; ++i) {
++            changed = this.sections[i] != unchanged[i] || unchanged[i].canvas$isChanged(); // may be a section of another chunk
++        }
++        if (changed) {
++            this.canvas$unchangedSections = null;
++            this.unsaved = true;
++        }
++        return changed;
++    }
++
+     public void incrementInhabitedTime() {
+         this.inhabitedTime++;
++        if (this.canvas$inhabitedTicksUntilSave > 0 && --this.canvas$inhabitedTicksUntilSave == 0) {
++            this.markUnsaved();
++        }
+     }
+ 
+     public void setInhabitedTime(final long inhabitedTime) {
+         this.inhabitedTime = inhabitedTime;
++        this.markUnsaved();
+     }
++    // Canvas end - do not save chunks which were only loaded
+ 
+     public static ShortList getOrCreateOffsetList(final @Nullable ShortList[] list, final int sectionIndex) {
+         ShortList result = list[sectionIndex];
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 672f2ec335495c0090a2ad6125ec4a2e57e42903..73feb37cbc1bf03f15d1a7dbfbb452931c2ec52e 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -422,6 +422,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         if (oldState == state) {
+             return null;
+         }
++        this.markUnsaved(); // Canvas - do not save chunks which were only loaded - the side effects below may throw
+ 
+         Block newBlock = state.getBlock();
+         // Canvas start - optimize heightmap
+@@ -866,6 +867,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+ 
+                 postProcessingSection.clear();
+                 this.postProcessing[sectionIndex] = null; // Canvas - reduce chunk memory
++                this.markUnsaved(); // Canvas - do not save chunks which were only loaded - the positions are done
+             }
+         }
+ 
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index 698857576495dac9a74d9973dfeef04c9adeb4e4..e79fa6b5a6804ff9556d5f4d25e7277a79aa0757 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -96,6 +96,17 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+     }
+     // Canvas end - reduce chunk memory
+ 
++    // Canvas start - do not save chunks which were only loaded
++    public final void canvas$setUnchanged() {
++        this.states.canvas$setUnchanged();
++        this.biomes.canvas$setUnchanged();
++    }
++
++    public final boolean canvas$isChanged() {
++        return this.states.canvas$isChanged() || this.biomes.canvas$isChanged();
++    }
++    // Canvas end - do not save chunks which were only loaded
++
+     // Paper start - block counting
+     private void updateBlockCallback(final int x, final int y, final int z, final BlockState newState,
+                                      final BlockState oldState) {
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index bc78486d0b90f28b10dbe5e5401fd59008fe92f7..748cf1cd24cbf1377ed93c59107b7256e24e7981 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -28,6 +28,21 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     public final Strategy<T> strategy; // Paper - optimise chunk generation - public
+     private final T @Nullable [] presetValues; // Paper - Anti-Xray - Add preset values
+     //private final ThreadingDetector threadingDetector = new ThreadingDetector("PalettedContainer"); // Paper - unused
++    // Canvas start - do not save chunks which were only loaded
++    // the data as it was read from the disk, null after a write. it is compared as well, because the field above is public
++    private PalettedContainer.@Nullable Data<T> canvas$unchangedData;
++
++    public final void canvas$setUnchanged() {
++        this.canvas$unchangedData = this.data;
++    }
++
++    /**
++     * Whether something was written since {@link #canvas$setUnchanged()}
++     */
++    public final boolean canvas$isChanged() {
++        return this.canvas$unchangedData != this.data;
++    }
++    // Canvas end - do not save chunks which were only loaded
+ 
+     public void acquire() {
+         // this.threadingDetector.checkAndLock(); // Paper - disable this - use proper synchronization
+@@ -212,6 +227,11 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         final int paletteIdx = this.data.palette.idFor(value, this);
+         final PalettedContainer.Data<T> data = this.data;
+         final int prev = data.storage.getAndSet(index, paletteIdx);
++        // Canvas start - do not save chunks which were only loaded
++        if (prev != paletteIdx) {
++            this.canvas$unchangedData = null;
++        }
++        // Canvas end - do not save chunks which were only loaded
+         return readPalette(data, prev);
+         // Paper end - optimise palette reads
+     }
+@@ -229,6 +249,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     public void set(final int index, final T value) { // Paper - optimise chunk generation - public
+         int id = this.data.palette.idFor(value, this);
+         this.data.storage.set(index, id);
++        this.canvas$unchangedData = null; // Canvas - do not save chunks which were only loaded
+     }
+ 
+     @Override
+@@ -261,6 +282,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+             buffer.readFixedSizeLongArray(newData.storage.getRaw());
+             this.data = newData;
+             this.addPresetValues(); // Paper - Anti-Xray - Add preset values (inefficient, but this isn't used by the server)
++            this.canvas$unchangedData = null; // Canvas - do not save chunks which were only loaded
+         } finally {
+             this.release();
+         }
+diff --git a/net/minecraft/world/level/chunk/storage/SerializableChunkData.java b/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+index f40a1d56d7c5e47d20bce5fe7ea0e29a1afeadec..8da3fb4db8dac4a3f933d5ada49dbc352963c9ee 100644
+--- a/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
++++ b/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+@@ -416,6 +416,25 @@ public record SerializableChunkData(
+         return this.loadStarlightLightData(level, protoChunk); // Paper - starlight
+     }
+ 
++    // Canvas start - do not save chunks which were only loaded
++    /**
++     * Whether the full chunk that {@link #read} returned does not have to be saved until something marks it as changed. That is not the
++     * case when it was completed while reading, and for chunks with content that can change without marking the chunk: items
++     * of a container that are changed in place, timers of block entities, the reference count of a structure start.
++     */
++    public boolean canvas$isUnchangedAfterRead(final ChunkPos pos, final ChunkAccess chunk) {
++        return this.chunkStatus.getChunkType() == ChunkType.LEVELCHUNK
++            && pos.equals(this.chunkPos)
++            && chunk.isLightCorrect()
++            && this.upgradeData.isEmpty()
++            && this.belowZeroRetrogen == null
++            && this.blockEntities.isEmpty()
++            && this.entities.isEmpty()
++            && chunk.getAllStarts().isEmpty()
++            && this.heightmaps.keySet().containsAll(this.chunkStatus.heightmapsAfter());
++    }
++    // Canvas end - do not save chunks which were only loaded
++
+     private static void logErrors(final ChunkPos pos, final int sectionY, final String message) {
+         LOGGER.error("Recoverable errors when loading section [{}, {}, {}]: {}", pos.x(), sectionY, pos.z(), message);
+     }
+diff --git a/net/minecraft/world/level/levelgen/feature/OreFeature.java b/net/minecraft/world/level/levelgen/feature/OreFeature.java
+index e6aee6a38f45b47413aa3bbddf3632bc0c6a93f5..96609914c8bc56e1c90e3b36bd879cb3c70389f2 100644
+--- a/net/minecraft/world/level/levelgen/feature/OreFeature.java
++++ b/net/minecraft/world/level/levelgen/feature/OreFeature.java
+@@ -157,6 +157,11 @@ public class OreFeature extends AbstractOreFeature {
+                                                                 section.setBlockState(
+                                                                     sectionRelativeX, sectionRelativeY, sectionRelativeZ, targetState.state(), false
+                                                                 );
++                                                                // Canvas start - do not save chunks which were only loaded - the section does not know its chunk
++                                                                if (level instanceof net.minecraft.server.level.ServerLevel) {
++                                                                    level.getChunk(orePos).markUnsaved();
++                                                                }
++                                                                // Canvas end - do not save chunks which were only loaded
+                                                                 placed++;
+                                                                 break;
+                                                             }
+diff --git a/net/minecraft/world/ticks/LevelChunkTicks.java b/net/minecraft/world/ticks/LevelChunkTicks.java
+index a285fc3e4f6404531a101ebad4d9d7ce3964a1ff..305668afd79277c012ae06038fbef912a25e3f07 100644
+--- a/net/minecraft/world/ticks/LevelChunkTicks.java
++++ b/net/minecraft/world/ticks/LevelChunkTicks.java
+@@ -25,6 +25,7 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+     // Canvas end - create tick collections on demand
+     private @Nullable List<SavedTick<T>> pendingTicks;
+     private Set<ScheduledTick<?>> ticksPerPosition = EMPTY_SET; // Canvas - create tick collections on demand
++    private boolean canvas$pendingNotIndexed; // Canvas - create tick collections on demand - pendingTicks is not in ticksPerPosition yet
+     private @Nullable BiConsumer<LevelChunkTicks<T>, ScheduledTick<T>> onTickAdded;
+ 
+     // Paper start - rewrite chunk system
+@@ -71,10 +72,7 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+ 
+     public LevelChunkTicks(final List<SavedTick<T>> pendingTicks) {
+         this.pendingTicks = pendingTicks;
+-
+-        for (SavedTick<T> pendingTick : pendingTicks) {
+-            this.canvas$writablePositions().add(ScheduledTick.probe(pendingTick.type(), pendingTick.pos()));
+-        }
++        this.canvas$pendingNotIndexed = !pendingTicks.isEmpty(); // Canvas - create tick collections on demand
+     }
+ 
+     public void setOnTickAdded(final @Nullable BiConsumer<LevelChunkTicks<T>, ScheduledTick<T>> onTickAdded) {
+@@ -106,6 +104,12 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+         if (this.ticksPerPosition == EMPTY_SET) {
+             this.ticksPerPosition = new ObjectOpenCustomHashSet<>(ScheduledTick.UNIQUE_TICK_HASH);
+         }
++        if (this.canvas$pendingNotIndexed) {
++            this.canvas$pendingNotIndexed = false;
++            for (final SavedTick<T> pendingTick : this.pendingTicks) {
++                this.ticksPerPosition.add(ScheduledTick.probe(pendingTick.type(), pendingTick.pos()));
++            }
++        }
+         return this.ticksPerPosition;
+     }
+ 
+@@ -124,6 +128,16 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+ 
+     @Override
+     public boolean hasScheduledTick(final BlockPos pos, final T type) {
++        // Canvas start - create tick collections on demand - only reads, like the lookup in the set
++        if (this.canvas$pendingNotIndexed) {
++            for (final SavedTick<T> pendingTick : this.pendingTicks) {
++                if (pendingTick.type() == type && pendingTick.pos().equals(pos)) {
++                    return true;
++                }
++            }
++            return false; // nothing was scheduled since, that would have filled the set
++        }
++        // Canvas end - create tick collections on demand
+         return this.ticksPerPosition.contains(ScheduledTick.probe(type, pos));
+     }
+ 
+@@ -170,10 +184,19 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+         if (this.pendingTicks != null) {
+             this.lastSaved = currentTick; // Paper - rewrite chunk system
+             int subTickBase = -this.pendingTicks.size();
++            // Canvas start - create tick collections on demand - put the ticks themselves into the set, no need for a second object each
++            final boolean index = this.canvas$pendingNotIndexed;
++            this.canvas$pendingNotIndexed = false;
++            final @Nullable Set<ScheduledTick<?>> positions = index ? this.canvas$writablePositions() : null;
+ 
+             for (SavedTick<T> pendingTick : this.pendingTicks) {
+-                this.scheduleUnchecked(pendingTick.unpack(currentTick, subTickBase++));
++                final ScheduledTick<T> tick = pendingTick.unpack(currentTick, subTickBase++);
++                if (index) {
++                    positions.add(tick);
++                }
++                this.scheduleUnchecked(tick);
+             }
++            // Canvas end - create tick collections on demand
+         }
+ 
+         this.pendingTicks = null;

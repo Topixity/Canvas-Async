@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:02 +0100
+Subject: [PATCH] Forget the items of predicate ingredients after a recipe
+
+- Forget the items of predicate ingredients after a recipe
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/io/papermc/paper/inventory/recipe/StackedContentsExtrasMap.java b/io/papermc/paper/inventory/recipe/StackedContentsExtrasMap.java
+index a9dcccefb19e6610076e1153547d2f9156042313..def85017a42f6bd2d32aeb1c92b8fd76fecbe950 100644
+--- a/io/papermc/paper/inventory/recipe/StackedContentsExtrasMap.java
++++ b/io/papermc/paper/inventory/recipe/StackedContentsExtrasMap.java
+@@ -20,6 +20,7 @@ public final class StackedContentsExtrasMap {
+     public Object2IntMap<ItemOrExact.Item> regularRemoved = new Object2IntOpenHashMap<>(); // needed for re-using the regular contents (for ShapelessRecipe)
+     public final ObjectSet<ItemStack> exactIngredients = new ObjectOpenCustomHashSet<>(ItemStackLinkedSet.TYPE_AND_TAG);
+     public final List<Predicate<ItemStack>> predicateIngredients = new ArrayList<>();
++    private final List<ItemOrExact.Exact> predicateAccounted = new ArrayList<>(); // Canvas - forget the items of predicate ingredients
+ 
+     public StackedContentsExtrasMap(final StackedContents<ItemOrExact> contents) {
+         this.contents = contents;
+@@ -58,6 +59,12 @@ public final class StackedContentsExtrasMap {
+         for (final ItemStack extra : this.exactIngredients) {
+             this.contents.amounts.removeInt(new ItemOrExact.Exact(extra));
+         }
++        // Canvas start - forget the items of predicate ingredients - the next recipe would find them in addition to the regular ones
++        for (final ItemOrExact.Exact extra : this.predicateAccounted) {
++            this.contents.amounts.removeInt(extra);
++        }
++        this.predicateAccounted.clear();
++        // Canvas end - forget the items of predicate ingredients
+         for (final Object2IntMap.Entry<ItemOrExact.Item> entry : this.regularRemoved.object2IntEntrySet()) {
+             this.contents.amounts.addTo(entry.getKey(), entry.getIntValue());
+         }
+@@ -69,7 +76,11 @@ public final class StackedContentsExtrasMap {
+     public boolean accountStack(final ItemStack stack, final int count) {
+         for (Predicate<ItemStack> stackPredicate : this.predicateIngredients) {
+             if (!stackPredicate.test(stack)) continue;
+-            this.contents.account(new ItemOrExact.Exact(stack), count);
++            // Canvas start - forget the items of predicate ingredients
++            final ItemOrExact.Exact exact = new ItemOrExact.Exact(stack);
++            this.contents.account(exact, count);
++            this.predicateAccounted.add(exact);
++            // Canvas end - forget the items of predicate ingredients
+             return true;
+         }
+         if (this.exactIngredients.contains(stack)) {

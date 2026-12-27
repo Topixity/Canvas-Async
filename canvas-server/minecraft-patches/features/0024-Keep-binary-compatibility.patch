@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:01 +0100
+Subject: [PATCH] Keep binary compatibility
+
+- Keep the field of the old waypoint connections
+- Show the real 5 and 15 minute TPS in spark
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index dd328542250d36617d00123b8d3de36ecb3c66a2..06ce188ee619ad9a0e76bab67d5564af660a9a30 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -278,6 +278,12 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     private Vec3 lastKnownClientMovement = Vec3.ZERO;
+     private Input lastClientInput = Input.EMPTY;
+     // Canvas start - region threading
++    /**
++     * @deprecated always empty, only here for binary compatibility. See {@link #canvas$waypoints}.
++     */
++    @Deprecated
++    public final it.unimi.dsi.fastutil.objects.Object2ObjectMap<net.minecraft.world.waypoints.WaypointTransmitter, net.minecraft.world.waypoints.WaypointTransmitter.Connection>
++        canvas$activeWaypoints = it.unimi.dsi.fastutil.objects.Object2ObjectMaps.emptyMap();
+     public final io.canvasmc.canvas.threadedregions.world.waypoints.PlayerWaypoints canvas$waypoints = new io.canvasmc.canvas.threadedregions.world.waypoints.PlayerWaypoints(this);
+     public volatile double waypointReceiveRangeCached = Attributes.WAYPOINT_RECEIVE_RANGE.value().getDefaultValue();
+ 

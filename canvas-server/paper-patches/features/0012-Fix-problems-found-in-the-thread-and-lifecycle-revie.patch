@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:00 +0100
+Subject: [PATCH] Fix problems found in the thread and lifecycle review
+
+- Clear the transfer state when teleportAsync is refused
+- Skip the fall criterion for players teleported by a damage listener
+- Do not spin when somebody interrupts the thread which writes player files
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
+index ea0d472dcb66d3848f605120f3fa32b4d4d151eb..489472c171b5e8bcf0bb614be1810363ddf7f626 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
+@@ -1270,7 +1270,7 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+ 
+         if (org.bukkit.Bukkit.isOwnedByCurrentRegion(this)) {
+             setPluginTransferState(transferState); // Canvas - region threading
+-            run.accept(this.getHandle());
++            canvas$runTeleport(run, this.getHandle(), transferState); // Canvas - do not leave a transfer state behind
+             return ret;
+         }
+ 
+@@ -1280,7 +1280,7 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+             (newEntity) -> {
+                 // set the transfer state first, then teleport
+                 setPluginTransferState(transferState);
+-                run.accept(newEntity);
++                canvas$runTeleport(run, newEntity, transferState); // Canvas - do not leave a transfer state behind
+             },
+             // Canvas end - region threading
+             // retired
+@@ -1311,6 +1311,24 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+ 
+         getHandleRaw().setRegionTransferState(setTo);
+     }
++
++    // Canvas start - do not leave a transfer state behind
++    private static void canvas$runTeleport(
++        final java.util.function.Consumer<Entity> run, final Entity entity,
++        final io.canvasmc.canvas.threadedregions.world.entities.EntityRegionTransferState transferState
++    ) {
++        try {
++            run.accept(entity);
++        } catch (final Throwable thrown) {
++            // refused before the entity left its region, for example while logging in. a state left behind would refuse every later teleport
++            if (entity.getRegionTransferState() == transferState && !transferState.hasFinishedInitialRemoval()
++                && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(entity)) {
++                entity.clearRegionTransferState();
++            }
++            throw thrown;
++        }
++    }
++    // Canvas end - do not leave a transfer state behind
+     // Canvas end - region threading
+     // Paper end - more teleport API / async chunk API
+ 

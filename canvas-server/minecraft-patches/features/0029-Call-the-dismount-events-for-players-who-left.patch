@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:01 +0100
+Subject: [PATCH] Call the dismount events for players who left
+
+- Let the vehicle dismount players who left
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index bdee0894f8d70e3f859edfbb8d547fee3a47bbcc..c0269498bce367f7e1e2eb44484a6a9efb730a03 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -5783,7 +5783,10 @@ public abstract class Entity
+      */
+     private void canvas$dropLostPassengers() {
+         for (final Entity passenger : this.passengers) {
+-            if (!passenger.isRemoved() && passenger.level() == this.level() && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(passenger)) {
++            if (passenger.level() == this.level() && (passenger.isRemoved()
++                // a player who left while others are on the vehicle: it dismounts with the usual events when the vehicle ticks
++                ? passenger.chunkPosition.getChessboardDistance(this.chunkPosition) <= 1
++                : ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(passenger))) {
+                 passenger.canvas$dropLostPassengers();
+                 continue;
+             }

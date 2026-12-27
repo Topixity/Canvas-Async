@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:52:59 +0100
+Subject: [PATCH] Track waypoints without quadratic cost
+
+- Look at waypoints once per tick instead of on every position change
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
+index 57268d3e68d1897c30cdc0f7566894509d35d7f4..ea0d472dcb66d3848f605120f3fa32b4d4d151eb 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
+@@ -797,6 +797,11 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+             }
+ 
+             this.getHandle().visibleByDefault = visible;
++            // Canvas start - look at waypoints once per tick
++            if (this.getHandle() instanceof net.minecraft.world.entity.LivingEntity living && living.level() instanceof net.minecraft.server.level.ServerLevel level) {
++                level.getWaypointManager().remakeConnections(living);
++            }
++            // Canvas end - look at waypoints once per tick
+         }
+     }
+ 
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+index 0af9a556573ead6efefb1d47bbf6913c74251761..25271d8733b7bb188f4acd07d5fd80cb1239a9b2 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+@@ -1969,6 +1969,7 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+             return false;
+         }
+         // Canvas end - fix folia visibility api
++        this.getHandle().canvas$waypoints.refresh(); // Canvas - look at waypoints once per tick
+ 
+         return true;
+     }
+@@ -2059,6 +2060,7 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+ 
+         invertedVisibilityEntities.remove(uuid, set);
+         // Canvas end - fix folia visibility api
++        this.getHandle().canvas$waypoints.refresh(); // Canvas - look at waypoints once per tick
+         return true;
+     }
+ 

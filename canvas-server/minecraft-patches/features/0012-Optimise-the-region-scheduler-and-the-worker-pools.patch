@@ -1,0 +1,819 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:52:59 +0100
+Subject: [PATCH] Optimise the region scheduler and the worker pools
+
+- Do not report pending tasks for retired or unloading regions
+- Skip scheduler lock and queue copy when a runner has no tasks before parking
+- Track the entry count of region task queues to avoid locking empty queues
+- Hand queued regions to idle runners in the affinity scheduler
+- Coalesce task and packet wake-ups on region threads
+- Align the first tick of regions to a 2ms grid
+- Do not spin on packets that the region cannot handle
+- Store the 5 and 15 minute tick history of regions compactly
+- Reuse idle threads in the async scheduler and drop cancelled timer tasks
+- Keep region scheduler tickets while repeating tasks are rescheduled
+- Respect container CPU limits in the default thread counts
+- Avoid copying all entities and connections every tick
+- Fix bogus chunks in ChunkRegion#getOwnedPackedChunkPositions
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/io/canvasmc/canvas/threadedregions/SchedulerRegistry.java b/io/canvasmc/canvas/threadedregions/SchedulerRegistry.java
+index 8f9e7740fae05255d88646c91f771b0de3d6f4c9..43be5dd912fa6000ba6904c76375ccd726c042e9 100644
+--- a/io/canvasmc/canvas/threadedregions/SchedulerRegistry.java
++++ b/io/canvasmc/canvas/threadedregions/SchedulerRegistry.java
+@@ -133,6 +133,7 @@ public class SchedulerRegistry<S extends Scheduler> {
+                     THREAD_FACTORY,
+                     (long) (affinityConfig.runTasksBufferMillis * 1_000_000L),
+                     affinityConfig.stealThresholdMillis * 1_000_000L,
++                    (long) (affinityConfig.taskCoalesceMillis * 1_000_000L), // Canvas - coalesce task wake-ups
+                     () -> TickRegions.getScheduler().supportsRegionProfiling(),
+                     affinityConfig.enableAffinitySchedulerCpuAffinity
+                 );
+diff --git a/io/canvasmc/canvas/threadedregions/scheduler/AffinitySchedulerThreadPool.java b/io/canvasmc/canvas/threadedregions/scheduler/AffinitySchedulerThreadPool.java
+index 71725a3ee7f26d2d39d6410eeb010927f1dc13ca..eee067d47d95b43cd8cc2fd1cc88fb657f9c19de 100644
+--- a/io/canvasmc/canvas/threadedregions/scheduler/AffinitySchedulerThreadPool.java
++++ b/io/canvasmc/canvas/threadedregions/scheduler/AffinitySchedulerThreadPool.java
+@@ -47,6 +47,8 @@ public final class AffinitySchedulerThreadPool extends Scheduler {
+     public static final long DEFAULT_STEAL_THRESH_MILLIS = 3L;
+     public static final double DEFAULT_RUN_TASKS_BUFFER_MILLIS = (double) 80_000 / 1_000_000; // 0.08ms
+ 
++    public static final double DEFAULT_TASK_COALESCE_MILLIS = 1.0; // Canvas - coalesce task wake-ups
++
+     static final Comparator<AffinitySchedulerThreadPool.ScheduledState> TICK_COMPARATOR_BY_TIME = (final AffinitySchedulerThreadPool.ScheduledState s1, final AffinitySchedulerThreadPool.ScheduledState s2) -> {
+         final SchedulableTick t1 = s1.tick;
+         final SchedulableTick t2 = s2.tick;
+@@ -83,6 +85,7 @@ public final class AffinitySchedulerThreadPool extends Scheduler {
+     private final Object scheduleLock = new Object();
+     private final long runTaskBuff;
+     private final long stealThresh;
++    private final long taskCoalesceNanos; // Canvas - coalesce task wake-ups
+     private final BooleanSupplier linkingSupported;
+ 
+     private final AtomicInteger nextSteal = new AtomicInteger(0);
+@@ -97,6 +100,21 @@ public final class AffinitySchedulerThreadPool extends Scheduler {
+         final BooleanSupplier linkingSupported,
+         final boolean enableAffinity
+     ) {
++    // Canvas start - coalesce task wake-ups
++        this(threads, threadFactory, runTaskBuff, stealThresh, 0L, linkingSupported, enableAffinity);
++    }
++
++    public AffinitySchedulerThreadPool(
++        final int threads,
++        final ThreadFactory threadFactory,
++        final long runTaskBuff,
++        final long stealThresh,
++        final long taskCoalesceNanos,
++        final BooleanSupplier linkingSupported,
++        final boolean enableAffinity
++    ) {
++        this.taskCoalesceNanos = taskCoalesceNanos;
++    // Canvas end - coalesce task wake-ups
+         this.runTaskBuff = runTaskBuff;
+         this.stealThresh = stealThresh;
+         this.linkingSupported = linkingSupported;
+@@ -432,9 +450,45 @@ public final class AffinitySchedulerThreadPool extends Scheduler {
+             }
+         }
+ 
++        // Canvas start - use idle runners
++        if (ret != null) {
++            // a linked runner never polls its local queue again, so it must not keep anything
++            this.offloadLocalQueue(runner, linkedToRunner != null && linkedToRunner.state != null);
++        }
++        // Canvas end - use idle runners
++
+         return ret;
+     }
+ 
++    // Canvas start - use idle runners
++    // must own the schedule lock
++    private void offloadLocalQueue(final TickThreadRunner from, final boolean everything) {
++        // nothing wakes an idle runner except being handed a task, since stealing is only attempted by runners that
++        // just finished a tick
++        for (int i = this.idleThreads.nextSetBit(0); i >= 0; i = this.idleThreads.nextSetBit(i + 1)) {
++            final TickThreadRunner idle = this.runners[i];
++            if (idle.linked != null) {
++                continue;
++            }
++
++            final ScheduledState surplus = from.localQueue.pollEdf();
++            if (surplus == null) {
++                return;
++            }
++
++            this.idleThreads.clear(i);
++            idle.acceptTask(surplus);
++        }
++
++        if (everything) {
++            ScheduledState surplus;
++            while ((surplus = from.localQueue.pollEdf()) != null) {
++                this.globalQueue.offer(surplus);
++            }
++        }
++    }
++    // Canvas end - use idle runners
++
+     public static final class ScheduledState {
+         private static final int SCHEDULE_STATE_NOT_SCHEDULED = 0;
+         private static final int SCHEDULE_STATE_SCHEDULED = 1;
+@@ -457,10 +511,11 @@ public final class AffinitySchedulerThreadPool extends Scheduler {
+         }
+ 
+         public boolean hasTasks() {
+-            if (markedWithTasks.getAndSet(false)) {
+-                return true;
+-            }
++            // Canvas start - coalesce task wake-ups
++            // tasks are always added before the flag is set, so once it is cleared the tick knows better than the flag
++            markedWithTasks.set(false);
+             return tick.hasTasks();
++            // Canvas end - coalesce task wake-ups
+         }
+ 
+         public boolean peekHasTasks() {
+@@ -539,6 +594,12 @@ public final class AffinitySchedulerThreadPool extends Scheduler {
+         @Nullable
+         private volatile SchedulableTick linked;
+ 
++        // Canvas start - coalesce task wake-ups
++        // only used by the runner thread
++        private long lastTaskRun;
++        private boolean coalescing;
++        // Canvas end - coalesce task wake-ups
++
+         public TickThreadRunner(final int id, final AffinitySchedulerThreadPool scheduler, final int affinity) {
+             this.id = id;
+             this.scheduler = scheduler;
+@@ -641,6 +702,7 @@ public final class AffinitySchedulerThreadPool extends Scheduler {
+         @Override
+         public void run() {
+             this.thread = Thread.currentThread();
++            this.lastTaskRun = System.nanoTime() - this.scheduler.taskCoalesceNanos; // Canvas - coalesce task wake-ups
+ 
+             if (affinity != -1) {
+                 Affinity.setAffinity(affinity);
+@@ -678,6 +740,7 @@ public final class AffinitySchedulerThreadPool extends Scheduler {
+ 
+                             // try exchange state and execute tick
+                             if (tryExchangeState(startState, new TickThreadRunnerState(startStateTask, STATE_EXECUTING_TICK))) {
++                                startStateTask.markedWithTasks.set(false); // Canvas - coalesce task wake-ups - the tick runs everything queued so far
+                                 final boolean reschedule = startStateTask.tick.runTick();
+ 
+                                 // if runTick throws, then the task is technically orphaned if the exception handler
+@@ -726,6 +789,35 @@ public final class AffinitySchedulerThreadPool extends Scheduler {
+                 }
+ 
+                 // haven't hit deadline yet, try tasks and then try park
++                // Canvas start - avoid scheduler lock and queue copies when no tasks are pending
++                // note: ownedBy is published before we look for tasks here, and notifyTasks sets the flag before
++                //       it reads ownedBy. so either we see the tasks, or the park below is unparked
++                if (!startStateTask.peekHasTasks() && (this.linked != null || !this.localQueue.hasAnyTasks())) {
++                    //noinspection ResultOfMethodCallIgnored
++                    Thread.interrupted();
++                    LockSupport.parkNanos(startState, diff);
++                    if (this.scheduler.halted) {
++                        return true;
++                    }
++                    continue;
++                }
++                // Canvas end - avoid scheduler lock and queue copies when no tasks are pending
++                // Canvas start - coalesce task wake-ups
++                // under load tasks and packets arrive every few microseconds, do not pay for a wake-up, two region
++                // state changes and a packet drain for each of them. the task flags stay set while we wait, so
++                // nobody unparks us in the meantime. the first task after a quiet period is never delayed
++                final long coalesceFor = this.scheduler.taskCoalesceNanos - (System.nanoTime() - this.lastTaskRun);
++                if (coalesceFor > 0L) {
++                    this.coalescing = true;
++                    //noinspection ResultOfMethodCallIgnored
++                    Thread.interrupted();
++                    LockSupport.parkNanos(startState, Math.min(coalesceFor, diff));
++                    if (this.scheduler.halted) {
++                        return true;
++                    }
++                    continue;
++                }
++                // Canvas end - coalesce task wake-ups
+                 final TickThreadRunnerState runTasksState = new TickThreadRunnerState(startStateTask, STATE_EXECUTING_TASKS);
+                 if (
+                     adjustedForRunBuffer - System.nanoTime() > 0L &&
+@@ -734,7 +826,16 @@ public final class AffinitySchedulerThreadPool extends Scheduler {
+                     // we are in run tasks state
+                     if (startStateTask.hasTasks()) {
+                         startStateTask.tick.runTasks(() -> !scheduler.halted && (adjustedForRunBuffer - System.nanoTime() > 0L));
++                        // Canvas start - coalesce task wake-ups
++                        this.lastTaskRun = System.nanoTime();
++                        if (this.coalescing) {
++                            // we are under load, so we will look again after the interval anyway. raise the flag ourselves
++                            // to save the producers from unparking us before that
++                            startStateTask.markedWithTasks.set(true);
++                        }
++                        // Canvas end - coalesce task wake-ups
+                     }
++                    else this.coalescing = false; // Canvas - coalesce task wake-ups
+ 
+                     if (!tryExchangeState(runTasksState, startState)) { // restore back to initial state
+                         throw new IllegalStateException("Couldn't set state back to AWAITING");
+@@ -803,6 +904,7 @@ public final class AffinitySchedulerThreadPool extends Scheduler {
+                                 } finally {
+                                     // unset this
+                                     cursor.ownedBy = null;
++                                    this.lastTaskRun = System.nanoTime(); // Canvas - coalesce task wake-ups
+                                 }
+ 
+                                 // restore back to previous state
+@@ -837,6 +939,13 @@ public final class AffinitySchedulerThreadPool extends Scheduler {
+                     }
+                 }
+ 
++                // Canvas start - coalesce task wake-ups
++                if (this.coalescing && startStateTask.markedWithTasks.get() && adjustedForRunBuffer - System.nanoTime() > 0L) {
++                    // nobody unparks us while the flag is raised, so we must not park for longer than the interval
++                    continue;
++                }
++                // Canvas end - coalesce task wake-ups
++
+                 // shouldn't or couldn't run tasks, park until deadline
+                 //noinspection ResultOfMethodCallIgnored
+                 Thread.interrupted();
+diff --git a/io/canvasmc/canvas/threadedregions/scheduler/SchedulableTickFastQueue.java b/io/canvasmc/canvas/threadedregions/scheduler/SchedulableTickFastQueue.java
+index 55f3559a9bdab6a32a8b03189b85ff270c21b1d4..327f15db881750033a681e3bc4e964a74e5c4ab2 100644
+--- a/io/canvasmc/canvas/threadedregions/scheduler/SchedulableTickFastQueue.java
++++ b/io/canvasmc/canvas/threadedregions/scheduler/SchedulableTickFastQueue.java
+@@ -61,6 +61,20 @@ final class SchedulableTickFastQueue {
+         }
+     }
+ 
++    // Canvas start - avoid scheduler lock and queue copies when no tasks are pending
++    public boolean hasAnyTasks() {
++        synchronized (lock) {
++            final AffinitySchedulerThreadPool.ScheduledState[] states = edf.arr;
++            for (int i = 0, len = edf.size(); i < len; ++i) {
++                if (states[i].peekHasTasks()) {
++                    return true;
++                }
++            }
++            return false;
++        }
++    }
++    // Canvas end - avoid scheduler lock and queue copies when no tasks are pending
++
+     public int size() {
+         synchronized (lock) {
+             return edf.size();
+diff --git a/io/papermc/paper/threadedregions/RegionizedServer.java b/io/papermc/paper/threadedregions/RegionizedServer.java
+index 6474d965429883da5911a96a8e6679217dadafea..d0a00622a96e532b3b68b6cd63513adc05ef728e 100644
+--- a/io/papermc/paper/threadedregions/RegionizedServer.java
++++ b/io/papermc/paper/threadedregions/RegionizedServer.java
+@@ -521,7 +521,15 @@ public final class RegionizedServer {
+     }
+ 
+     private void tickConnections() {
+-        final List<Connection> connections = new ArrayList<>(this.connections);
++        // Canvas start - only copy and shuffle connections owned by the global region
++        // almost all connections belong to a player in a region, which are skipped below
++        final List<Connection> connections = new ArrayList<>();
++        for (final Connection conn : this.connections) {
++            if (conn.becomeActive() && !isNotOwnedByGlobalRegion(conn)) {
++                connections.add(conn);
++            }
++        }
++        // Canvas end - only copy and shuffle connections owned by the global region
+         Collections.shuffle(connections); // shuffle to prevent people from "gaming" the server by re-logging
+         for (final Connection conn : connections) {
+             if (!conn.becomeActive()) {
+diff --git a/io/papermc/paper/threadedregions/RegionizedTaskQueue.java b/io/papermc/paper/threadedregions/RegionizedTaskQueue.java
+index 59255d5c05a1d8918051dab3dc4ba30153b79b53..2a2eded6990fe56e6ef6ef2d69b7650e055f8e48 100644
+--- a/io/papermc/paper/threadedregions/RegionizedTaskQueue.java
++++ b/io/papermc/paper/threadedregions/RegionizedTaskQueue.java
+@@ -283,8 +283,8 @@ public final class RegionizedTaskQueue {
+             final PrioritisedQueue tickTaskQueue = this.tickTaskQueue;
+             final PrioritisedQueue chunkTaskQueue = this.chunkQueue;
+ 
+-            int allowedTickTasks = tickTaskQueue.getScheduledTasks();
+-            int allowedChunkTasks = chunkTaskQueue.getScheduledTasks();
++            int allowedTickTasks = tickTaskQueue.isEmpty() ? 0 : tickTaskQueue.getScheduledTasks(); // Canvas - avoid locking to find out that the queue is empty
++            int allowedChunkTasks = chunkTaskQueue.isEmpty() ? 0 : chunkTaskQueue.getScheduledTasks(); // Canvas - avoid locking to find out that the queue is empty
+ 
+             boolean executeTickTasks = allowedTickTasks > 0;
+             boolean executeChunkTasks = allowedChunkTasks > 0;
+@@ -325,6 +325,12 @@ public final class RegionizedTaskQueue {
+ 
+         private boolean isDestroyed;
+ 
++        // Canvas start - avoid locking to find out that the queue is empty
++        // number of entries in all queues, only written while holding the lock. an entry is published by the write to
++        // this field, which happens before the region is notified of the task
++        private volatile int canvas$entries;
++        // Canvas end - avoid locking to find out that the queue is empty
++
+         public int getScheduledTasks() {
+             synchronized (this) {
+                 int ret = 0;
+@@ -338,6 +344,7 @@ public final class RegionizedTaskQueue {
+         }
+ 
+         public boolean isEmpty() {
++            if (this.canvas$entries == 0) return true; // Canvas - avoid locking to find out that the queue is empty
+             final ArrayDeque<ChunkBasedPriorityTask>[] queues = this.queues;
+             final int max = Priority.IDLE.priority;
+             synchronized (this) {
+@@ -373,6 +380,7 @@ public final class RegionizedTaskQueue {
+                     for (final Iterator<ChunkBasedPriorityTask> iterator = fromQ.descendingIterator(); iterator.hasNext();) {
+                         intoQ.addFirst(iterator.next());
+                     }
++                    target.canvas$entries += fromQ.size(); // Canvas - avoid locking to find out that the queue is empty
+                 }
+             }
+         }
+@@ -442,11 +450,13 @@ public final class RegionizedTaskQueue {
+                     return Boolean.FALSE;
+                 }
+                 queues[priority.priority].addLast(task);
++                ++this.canvas$entries; // Canvas - avoid locking to find out that the queue is empty
+                 return Boolean.TRUE;
+             }
+         }
+ 
+         private boolean executeTask() {
++            if (this.canvas$entries == 0) return false; // Canvas - avoid locking to find out that the queue is empty
+             final ArrayDeque<ChunkBasedPriorityTask>[] queues = this.queues;
+             final int max = Priority.IDLE.priority;
+             ChunkBasedPriorityTask task = null;
+@@ -460,6 +470,7 @@ public final class RegionizedTaskQueue {
+                 for (int i = 0; i <= max; ++i) {
+                     final ArrayDeque<ChunkBasedPriorityTask> queue = queues[i];
+                     while ((task = queue.pollFirst()) != null) {
++                        --this.canvas$entries; // Canvas - avoid locking to find out that the queue is empty
+                         if ((referenceCounter = task.trySetCompleting(i)) != null) {
+                             break search_loop;
+                         }
+diff --git a/io/papermc/paper/threadedregions/ThreadedRegionizer.java b/io/papermc/paper/threadedregions/ThreadedRegionizer.java
+index 08195949008ca315be761a4e84ba75a8afdb8090..25f3afb034ac13e7f9fbd25345824afab76a09f4 100644
+--- a/io/papermc/paper/threadedregions/ThreadedRegionizer.java
++++ b/io/papermc/paper/threadedregions/ThreadedRegionizer.java
+@@ -726,7 +726,7 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+                     ret.addAll(section.getChunks());
+                 }
+ 
+-                return ret.elements();
++                return ret.toLongArray(); // Canvas - do not return the unused capacity of the list
+             } finally {
+                 if (lock) {
+                     this.regioniser.regionLock.tryUnlockRead();
+diff --git a/io/papermc/paper/threadedregions/TickRegionScheduler.java b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+index 4f7fcf24563293faa7dea0eeeca64dda3dc4e071..31075b74283d1b53d421f1b7df1c429d24c5605d 100644
+--- a/io/papermc/paper/threadedregions/TickRegionScheduler.java
++++ b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+@@ -10,7 +10,9 @@ import ca.spottedleaf.moonrise.common.util.TickThread;
+ import com.mojang.logging.LogUtils;
+ import io.canvasmc.canvas.GlobalConfiguration;
+ import io.canvasmc.canvas.threadedregions.ScheduledHandleTickState;
++import io.canvasmc.canvas.region.RegionTickData;
+ import io.canvasmc.canvas.threadedregions.SchedulerRegistry;
++import io.canvasmc.canvas.threadedregions.TickHistory;
+ import io.canvasmc.canvas.threadedregions.scheduler.callback.SchedulerCallbacks;
+ import io.canvasmc.canvas.util.Util;
+ import io.papermc.paper.util.TraceUtil;
+@@ -400,6 +402,7 @@ public final class TickRegionScheduler {
+         public final TickData tickTimes1m;
+         public final TickData tickTimes5m;
+         public final TickData tickTimes15m;
++        private final TickHistory canvas$tickHistory = new TickHistory(TimeUnit.MINUTES.toNanos(5L), TimeUnit.MINUTES.toNanos(15L)); // Canvas - compact tick history
+         public TickTime currentTickData;
+         protected long intermediateTaskTime = 0L;
+         protected long intermediateTaskTimeCPU = 0L;
+@@ -425,8 +428,11 @@ public final class TickRegionScheduler {
+             this.tickTimes5s = new TickData(TimeUnit.SECONDS.toNanos(5L));
+             this.tickTimes15s = new TickData(TimeUnit.SECONDS.toNanos(15L));
+             this.tickTimes1m = new TickData(TimeUnit.MINUTES.toNanos(1L));
+-            this.tickTimes5m = new TickData(TimeUnit.MINUTES.toNanos(5L));
+-            this.tickTimes15m = new TickData(TimeUnit.MINUTES.toNanos(15L));
++            // Canvas start - compact tick history
++            // direct users of these two see the last minute, the reports below cover the full time
++            this.tickTimes5m = this.tickTimes1m;
++            this.tickTimes15m = this.tickTimes1m;
++            // Canvas end - compact tick history
+             this.region = region;
+ 
+             this.setScheduledStart(firstStart);
+@@ -462,7 +468,8 @@ public final class TickRegionScheduler {
+ 
+         @Override
+         public final boolean hasTasks() {
+-            return this.hasIntermediateTasks();
++            // Canvas - a retired handle never runs tasks, do not let the scheduler retry it until its deadline
++            return !this.cancelled.get() && this.hasIntermediateTasks();
+         }
+ 
+         @Override
+@@ -630,8 +637,7 @@ public final class TickRegionScheduler {
+                 this.tickTimes5s.addDataFrom(time);
+                 this.tickTimes15s.addDataFrom(time);
+                 this.tickTimes1m.addDataFrom(time);
+-                this.tickTimes5m.addDataFrom(time);
+-                this.tickTimes15m.addDataFrom(time);
++                this.canvas$tickHistory.addDataFrom(time, getTimeBetweenTicks()); // Canvas - compact tick history
+             }
+         }
+ 
+@@ -672,16 +678,72 @@ public final class TickRegionScheduler {
+ 
+         public final TickData.TickReportData getTickReport5m(final long currTime) {
+             synchronized (this) {
+-                return this.tickTimes5m.generateTickReport(this.adjustCurrentTickData(currTime), currTime, getTimeBetweenTicks()); // Canvas - region threading
++                return this.canvas$tickHistory.shortWindow.generateTickReport(this.adjustCurrentTickData(currTime), currTime, getTimeBetweenTicks()); // Canvas - region threading // Canvas - compact tick history
+             }
+         }
+ 
+         public final TickData.TickReportData getTickReport15m(final long currTime) {
+             synchronized (this) {
+-                return this.tickTimes15m.generateTickReport(this.adjustCurrentTickData(currTime), currTime, getTimeBetweenTicks()); // Canvas - region threading
++                return this.canvas$tickHistory.longWindow.generateTickReport(this.adjustCurrentTickData(currTime), currTime, getTimeBetweenTicks()); // Canvas - region threading // Canvas - compact tick history
+             }
+         }
+ 
++        // Canvas start - compact tick history
++        // the averages are what almost everyone wants, and a full report sorts three arrays with one entry per tick
++        // while holding the lock that the region needs to finish its tick
++
++        @Nullable
++        private TickTime getInProgressTick(final long currTime) {
++            final TickTime current = this.currentTickData;
++            return current == null ? null : new TickTime(
++                current.previousTickStart(), current.scheduledTickStart(), current.tickStart(), 0L, currTime, 0L, 0L, 0L, false
++            );
++        }
++
++        /**
++         * Same as the average of all ticks in the TPS data of the tick report for the time frame. Returns the current
++         * tick rate if the region never ticked.
++         */
++        public final double canvas$getAverageTPS(final RegionTickData.Frame timeFrame, final long currTime) {
++            final Double ret;
++            synchronized (this) {
++                final TickTime inProgress = this.getInProgressTick(currTime);
++                final long tickInterval = getTimeBetweenTicks();
++                ret = switch (timeFrame) {
++                    case _5_SECONDS -> this.tickTimes5s.getTPSAverage(inProgress, tickInterval);
++                    case _15_SECONDS -> this.tickTimes15s.getTPSAverage(inProgress, tickInterval);
++                    case _1_MINUTE -> this.tickTimes1m.getTPSAverage(inProgress, tickInterval);
++                    case _5_MINUTES -> this.canvas$tickHistory.shortWindow.getTPSAverage(inProgress, tickInterval);
++                    case _15_MINUTES -> this.canvas$tickHistory.longWindow.getTPSAverage(inProgress, tickInterval);
++                };
++            }
++            return ret == null ? getTickRate() : ret;
++        }
++
++        /**
++         * Same as the average of all ticks in the time per tick data of the tick report for the time frame, but in
++         * milliseconds. Returns {@code 0.0} if the region never ticked.
++         */
++        public final double canvas$getAverageMSPT(final RegionTickData.Frame timeFrame, final long currTime) {
++            synchronized (this) {
++                final TickTime inProgress = this.getInProgressTick(currTime);
++                final TickData shortData = switch (timeFrame) {
++                    case _5_SECONDS -> this.tickTimes5s;
++                    case _15_SECONDS -> this.tickTimes15s;
++                    case _1_MINUTE -> this.tickTimes1m;
++                    case _5_MINUTES, _15_MINUTES -> null;
++                };
++                if (shortData != null) {
++                    final TickData.MSPTData data = shortData.getMSPTData(inProgress, getTimeBetweenTicks());
++                    return data == null ? 0.0 : data.avg();
++                }
++                final Double average = (timeFrame == RegionTickData.Frame._5_MINUTES ? this.canvas$tickHistory.shortWindow : this.canvas$tickHistory.longWindow)
++                    .getTickTimeAverage(inProgress);
++                return average == null ? 0.0 : average / 1.0E6;
++            }
++        }
++        // Canvas end - compact tick history
++
+         /**
+          * Only safe to call if this tick data matches the current ticking region.
+          */
+diff --git a/io/papermc/paper/threadedregions/TickRegions.java b/io/papermc/paper/threadedregions/TickRegions.java
+index aa8cd5fc972056fda7d40deda572e542d810d9b7..f4199fde40281ad600ad9dd84ad9ae6bb36e40d7 100644
+--- a/io/papermc/paper/threadedregions/TickRegions.java
++++ b/io/papermc/paper/threadedregions/TickRegions.java
+@@ -69,6 +69,7 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+             } else {
+                 tickThreads =  tickThreads / 4;
+             }
++            tickThreads = Math.max(1, Math.min(tickThreads, Runtime.getRuntime().availableProcessors())); // Canvas - respect container CPU limits
+         } else {
+             tickThreads = config.threads;
+         }
+@@ -254,28 +255,12 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+ 
+         @Override
+         public double getMSPT(final RegionTickData.@NonNull Frame timeFrame) {
+-            final TickRegionScheduler.RegionScheduleHandle scheduleHandle = getRegionSchedulingHandle();
+-            final long nanos = System.nanoTime();
+-            return switch (timeFrame) {
+-                case _5_SECONDS -> scheduleHandle.getTickReport5s(nanos).timePerTickData().segmentAll().average() / 1.0E6;
+-                case _15_SECONDS -> scheduleHandle.getTickReport15s(nanos).timePerTickData().segmentAll().average() / 1.0E6;
+-                case _1_MINUTE -> scheduleHandle.getTickReport1m(nanos).timePerTickData().segmentAll().average() / 1.0E6;
+-                case _5_MINUTES -> scheduleHandle.getTickReport5m(nanos).timePerTickData().segmentAll().average() / 1.0E6;
+-                case _15_MINUTES -> scheduleHandle.getTickReport15m(nanos).timePerTickData().segmentAll().average() / 1.0E6;
+-            };
++            return getRegionSchedulingHandle().canvas$getAverageMSPT(timeFrame, System.nanoTime()); // Canvas - compact tick history
+         }
+ 
+         @Override
+         public double getTPS(final RegionTickData.@NonNull Frame timeFrame) {
+-            final TickRegionScheduler.RegionScheduleHandle scheduleHandle = getRegionSchedulingHandle();
+-            final long nanos = System.nanoTime();
+-            return switch (timeFrame) {
+-                case _5_SECONDS -> scheduleHandle.getTickReport5s(nanos).tpsData().segmentAll().average();
+-                case _15_SECONDS -> scheduleHandle.getTickReport15s(nanos).tpsData().segmentAll().average();
+-                case _1_MINUTE -> scheduleHandle.getTickReport1m(nanos).tpsData().segmentAll().average();
+-                case _5_MINUTES -> scheduleHandle.getTickReport5m(nanos).tpsData().segmentAll().average();
+-                case _15_MINUTES -> scheduleHandle.getTickReport15m(nanos).tpsData().segmentAll().average();
+-            };
++            return getRegionSchedulingHandle().canvas$getAverageTPS(timeFrame, System.nanoTime()); // Canvas - compact tick history
+         }
+ 
+         @Override
+@@ -410,9 +395,8 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+             }
+         }
+ 
+-        private boolean drainPackets(final List<ServerPlayer> players, final int max) {
+-            final long cutoff = System.nanoTime();
+-
++        // returns whether there are any packets to drain, in which case drainPackets must be called
++        private boolean collectPacketSources(final List<ServerPlayer> players, final long cutoff) {
+             for (final ServerPlayer player : players) {
+                 final PacketProcessor packetProcessor = player.getBukkitEntity().packetProcessor;
+                 final PacketProcessor.ListenerAndPacket<?> head = packetProcessor.peek();
+@@ -424,11 +408,10 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+                 sources.enqueue(new PacketSource(player, packetProcessor, head.arrivalNanos()));
+             }
+ 
+-            if (sources.isEmpty()) {
+-                // no players and/or no packets to drain
+-                return false;
+-            }
++            return !sources.isEmpty();
++        }
+ 
++        private boolean drainPackets(final int max, final long cutoff) {
+             int remaining = max;
+             while (remaining > 0 && !sources.isEmpty()) {
+                 // the first source is always the player with the oldest packet
+@@ -463,22 +446,29 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+             return hasPackets;
+         }
+ 
+-        private void drainAndUpdatePackets(int max) {
++        // returns whether packets were handled, or can be handled by calling this again
++        private boolean drainAndUpdatePackets(int max) {
+             final List<ServerPlayer> localPlayers = this.world.getCurrentWorldData().getLocalPlayers();
+             if (max == Integer.MIN_VALUE) {
+                 max = Math.max(10, localPlayers.size());
+             }
+ 
+-            for (final ServerPlayer player : localPlayers) {
+-                player.connection.suspendFlushing();
+-            }
++            final long cutoff = System.nanoTime();
++            final boolean hadPackets = collectPacketSources(localPlayers, cutoff);
++            boolean hasMore = false;
+ 
+-            final boolean hasMore;
+-            try {
+-                hasMore = drainPackets(localPlayers, max);
+-            } finally {
++            // only touch the flush state of every player if there is anything to handle
++            if (hadPackets) {
+                 for (final ServerPlayer player : localPlayers) {
+-                    player.connection.resumeFlushing();
++                    player.connection.suspendFlushing();
++                }
++
++                try {
++                    hasMore = drainPackets(max, cutoff);
++                } finally {
++                    for (final ServerPlayer player : localPlayers) {
++                        player.connection.resumeFlushing();
++                    }
+                 }
+             }
+ 
+@@ -486,13 +476,18 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+                 this.hasPackets.set(false);
+ 
+                 // handle race of packets being added during packet processing
++                // note: only consider packets we can handle, otherwise the caller retries them in a loop until the next
++                //       tick. if the player moves to another region then that region is flagged by CraftPlayer#updateRegion
+                 for (final ServerPlayer player : localPlayers) {
+-                    if (player.getBukkitEntity().packetProcessor.hasPackets()) {
++                    if (player.getBukkitEntity().packetProcessor.peek() != null && TickThread.isTickThreadFor(player)) {
+                         this.hasPackets.set(true);
++                        hasMore = true;
+                         break;
+                     }
+                 }
+             }
++
++            return hadPackets | hasMore;
+         }
+ 
+         public void drainAllPackets() {
+@@ -505,9 +500,7 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+                 return false;
+             }
+ 
+-            this.drainAndUpdatePackets(Integer.MIN_VALUE);
+-
+-            return true;
++            return this.drainAndUpdatePackets(Integer.MIN_VALUE);
+         }
+         // Canvas end - region threading
+ 
+@@ -711,9 +704,19 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+ 
+         private void checkInitialSchedule() {
+             if (this.getScheduledStart() == TimeUtil.DEADLINE_NOT_SET) {
+-                this.updateScheduledStart(System.nanoTime() + TickRegionScheduler.getTimeBetweenTicks()); // Canvas - region threading
++                this.updateScheduledStart(alignStart(System.nanoTime() + TickRegionScheduler.getTimeBetweenTicks())); // Canvas - region threading // Canvas - group tick starts
+             }
+         }
++        // Canvas start - group tick starts
++
++        // Rounds the first start of a region up to a common grid. Regions keep their phase for as long as they exist, so
++        // a tick thread can tick all of its regions that share a slot after one wake-up instead of parking between them.
++        private static final long START_GRID_NANOS = TimeUnit.MILLISECONDS.toNanos(2L);
++
++        private static long alignStart(final long start) {
++            return start + Math.floorMod(-start, START_GRID_NANOS);
++        }
++        // Canvas end - group tick starts
+ 
+         @Override
+         protected boolean tryMarkTicking() {
+@@ -782,6 +785,7 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+ 
+         @Override
+         protected boolean hasIntermediateTasks() {
++            if (this.region.world.canvas$unloadTicket.isPresent()) return false; // Canvas - runRegionTasks does nothing in this state
+             return this.region.taskQueueData.hasTasks() || this.region.hasPackets.get();
+         }
+     }
+diff --git a/io/papermc/paper/threadedregions/scheduler/FoliaRegionScheduler.java b/io/papermc/paper/threadedregions/scheduler/FoliaRegionScheduler.java
+index 37ed8e60511723472fa4152f3e34acee50004592..63ba6b638b2a8376a9b10d9b4fdcee46667099d5 100644
+--- a/io/papermc/paper/threadedregions/scheduler/FoliaRegionScheduler.java
++++ b/io/papermc/paper/threadedregions/scheduler/FoliaRegionScheduler.java
+@@ -9,6 +9,7 @@ import io.papermc.paper.threadedregions.TickRegionScheduler;
+ import io.papermc.paper.threadedregions.TickRegions;
+ import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
++import it.unimi.dsi.fastutil.longs.LongArrayList;
+ import it.unimi.dsi.fastutil.longs.Long2ReferenceOpenHashMap;
+ import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
+ import java.lang.invoke.VarHandle;
+@@ -239,31 +240,62 @@ public final class FoliaRegionScheduler implements RegionScheduler {
+             final int sectionX = task.chunkX >> shift;
+             final int sectionZ = task.chunkZ >> shift;
+ 
+-            final Long2ObjectOpenHashMap<List<LocationScheduledTask>> section =
+-                this.tasksByDeadlineBySection.computeIfAbsent(CoordinateUtils.getChunkKey(sectionX, sectionZ), (_) -> {
+-                    return new Long2ObjectOpenHashMap<>();
+-                }
+-            );
++            // Canvas start - keep the ticket while tasks are rescheduled
++            // note: we hold the ticket for exactly as long as the section is mapped, even if it is currently empty
++            final long sectionKey = CoordinateUtils.getChunkKey(sectionX, sectionZ);
++            Long2ObjectOpenHashMap<List<LocationScheduledTask>> section = this.tasksByDeadlineBySection.get(sectionKey);
+ 
+-            if (section.isEmpty()) {
++            if (section == null) {
++                this.tasksByDeadlineBySection.put(sectionKey, section = new Long2ObjectOpenHashMap<>());
+                 // need to keep the scheduler loaded for this location in order for tick() to be called...
+                 this.addTicket(sectionX, sectionZ);
+             }
++            // Canvas end - keep the ticket while tasks are rescheduled
+ 
+             section.computeIfAbsent(this.tickCount + delay, (_) -> {
+                 return new ArrayList<>();
+             }).add(task);
+         }
+ 
++        // Canvas start - purge cancelled tasks
++        private static final long PURGE_INTERVAL = 30L * 20L;
++
++        // a cancelled task stays queued until its deadline, and as long as a section has any task its ticket keeps the
++        // region alive and ticking
++        private void purgeCancelled() {
++            for (final Iterator<Long2ObjectMap.Entry<Long2ObjectOpenHashMap<List<LocationScheduledTask>>>> sectionIterator = this.tasksByDeadlineBySection.long2ObjectEntrySet().fastIterator();
++                 sectionIterator.hasNext();) {
++                final Long2ObjectMap.Entry<Long2ObjectOpenHashMap<List<LocationScheduledTask>>> entry = sectionIterator.next();
++                final Long2ObjectOpenHashMap<List<LocationScheduledTask>> section = entry.getValue();
++
++                section.values().removeIf((final List<LocationScheduledTask> tasks) -> {
++                    tasks.removeIf(LocationScheduledTask::isCancelled);
++                    return tasks.isEmpty();
++                });
++
++                if (section.isEmpty()) {
++                    this.removeTicket(entry.getLongKey());
++                    sectionIterator.remove();
++                }
++            }
++        }
++        // Canvas end - purge cancelled tasks
++
+         public void tick() {
+             ++this.tickCount;
++            if (this.tickCount % PURGE_INTERVAL == 0L && !this.tasksByDeadlineBySection.isEmpty()) this.purgeCancelled(); // Canvas - purge cancelled tasks
+ 
+-            final List<LocationScheduledTask> run = new ArrayList<>();
++            // Canvas start - keep the ticket while tasks are rescheduled
++            if (this.tasksByDeadlineBySection.isEmpty()) {
++                return;
++            }
++
++            List<LocationScheduledTask> run = null;
++            final LongArrayList emptied = new LongArrayList();
+ 
+             for (final Iterator<Long2ObjectMap.Entry<Long2ObjectOpenHashMap<List<LocationScheduledTask>>>> sectionIterator = this.tasksByDeadlineBySection.long2ObjectEntrySet().fastIterator();
+                  sectionIterator.hasNext();) {
+                 final Long2ObjectMap.Entry<Long2ObjectOpenHashMap<List<LocationScheduledTask>>> entry = sectionIterator.next();
+-                final long sectionKey = entry.getLongKey();
+                 final Long2ObjectOpenHashMap<List<LocationScheduledTask>> section = entry.getValue();
+ 
+                 final List<LocationScheduledTask> tasks = section.remove(this.tickCount);
+@@ -272,17 +304,36 @@ public final class FoliaRegionScheduler implements RegionScheduler {
+                     continue;
+                 }
+ 
+-                run.addAll(tasks);
++                if (run == null) {
++                    run = new ArrayList<>(tasks);
++                } else {
++                    run.addAll(tasks);
++                }
+ 
+                 if (section.isEmpty()) {
+-                    this.removeTicket(sectionKey);
+-                    sectionIterator.remove();
++                    emptied.add(entry.getLongKey());
+                 }
+             }
+ 
++            if (run == null) {
++                return;
++            }
++
+             for (LocationScheduledTask locationScheduledTask : run) {
+                 locationScheduledTask.run();
+             }
++
++            // only release sections that no repeating task was put back into, so that a task which runs every tick does
++            // not remove and add its ticket every tick
++            for (int i = 0, len = emptied.size(); i < len; ++i) {
++                final long sectionKey = emptied.getLong(i);
++                final Long2ObjectOpenHashMap<List<LocationScheduledTask>> section = this.tasksByDeadlineBySection.get(sectionKey);
++                if (section != null && section.isEmpty()) {
++                    this.tasksByDeadlineBySection.remove(sectionKey);
++                    this.removeTicket(sectionKey);
++                }
++            }
++            // Canvas end - keep the ticket while tasks are rescheduled
+         }
+     }
+ 
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index ea201ed935c4a7f5155f7beae2320912c6838252..e39a7ce17c424764aa09cf0feda72ec2fc52e0d2 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1673,9 +1673,23 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             }
+ 
+             // fix passenger desync
+-            for (final net.minecraft.world.entity.Entity entity : regionizedWorldData.getLocalEntitiesCopy()) {
+-                entity.fixPassengerDesync();
++            // Canvas start - do not copy all entities to find vehicles
++            // note: fixing can move entities, so we cannot do that while iterating
++            List<net.minecraft.world.entity.Entity> vehicles = null;
++            for (final net.minecraft.world.entity.Entity entity : regionizedWorldData.getLocalEntities()) {
++                if (entity.isVehicle() && !entity.isPassenger()) {
++                    if (vehicles == null) {
++                        vehicles = new java.util.ArrayList<>();
++                    }
++                    vehicles.add(entity);
++                }
++            }
++            if (vehicles != null) {
++                for (final net.minecraft.world.entity.Entity entity : vehicles) {
++                    entity.fixPassengerDesync();
++                }
+             }
++            // Canvas end - do not copy all entities to find vehicles
+         }
+ 
+         // consume unload ticket

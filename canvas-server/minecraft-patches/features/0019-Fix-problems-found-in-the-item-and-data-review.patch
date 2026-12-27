@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:00 +0100
+Subject: [PATCH] Fix problems found in the item and data review
+
+- Do not lose items dropped by a player that a listener teleports to another world
+- Finish placing and clicking when a listener teleports the player away
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/server/level/ServerPlayerGameMode.java b/net/minecraft/server/level/ServerPlayerGameMode.java
+index 2a6db0547f4e8d1a7dd70ef58e5f7a764a7f3418..fe3d71d6b26676463623c3e1f001914afc6c173a 100644
+--- a/net/minecraft/server/level/ServerPlayerGameMode.java
++++ b/net/minecraft/server/level/ServerPlayerGameMode.java
+@@ -659,7 +659,7 @@ public class ServerPlayerGameMode {
+                     }
+                 }
+ 
+-                if (result.consumesAction()) {
++                if (result.consumesAction() && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) { // Canvas - teleported away by a listener
+                     CriteriaTriggers.ITEM_USED_ON_BLOCK.trigger(player, pos, usedItemStack);
+                 }
+ 
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index f97941109e0793e10d702416f7d795c0ee0ee9e3..ba2c7b009ccee3c672d8783a57431ba9652d3b21 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -2396,6 +2396,7 @@ public class ServerGamePacketListenerImpl
+                                 // Paper end - Allow using signs inside spawn protection
+                                 this.player.stopUsingItem(); // CraftBukkit - SPIGOT-4706
+                                 InteractionResult interactionResult = this.player.gameMode.useItemOn(this.player, level, itemStack, hand, blockHit);
++                                if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.player)) return; // Canvas - teleported away by a listener, synchronised when placed
+                                 if (interactionResult.consumesAction()) {
+                                     CriteriaTriggers.ANY_BLOCK_USE.trigger(this.player, blockHit.getBlockPos(), itemStack);
+                                 }
+@@ -3681,6 +3682,12 @@ public class ServerGamePacketListenerImpl
+ 
+                         if (event.getResult() != org.bukkit.event.Event.Result.DENY) { // if denied, synchronizing is fully handled by broadcastChanges at the end
+                             this.player.containerMenu.clicked(slotIndex, packet.buttonNum(), packet.containerInput(), this.player);
++                            // Canvas start - teleported away by a listener, synchronised when placed
++                            if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.player)) {
++                                oldContainer.resumeRemoteUpdates();
++                                return;
++                            }
++                            // Canvas end - teleported away by a listener, synchronised when placed
+                         }
+ 
+                         if (event instanceof CraftItemEvent || event instanceof SmithItemEvent) {
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index f771db97f5ccd48d3f6beabe9551840724672926..f8bec8f5f45c74ab95f02dba813896333242429f 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -911,6 +911,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             return null;
+         }
+ 
++        final Level level = this.level(); // Canvas - do not lose items dropped by a player that is teleported by a listener
+         ItemEntity entity = this.createItemStackToDrop(itemStack, randomly, thrownFromHand); // Paper - Extend dropItem API (allow change randomly)
+         if (entity != null) {
+             // CraftBukkit start - fire PlayerDropItemEvent
+@@ -938,7 +939,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+                 }
+             }
+             // CraftBukkit end
+-            this.level().addFreshEntity(entity);
++            level.addFreshEntity(entity); // Canvas - do not lose items dropped by a player that is teleported by a listener
+         }
+ 
+         return entity;
+diff --git a/net/minecraft/world/item/BlockItem.java b/net/minecraft/world/item/BlockItem.java
+index 68f1e9483b93ef071877a4c99f4bd14e0d363145..c66a2883ed2c74ef8698a48a2404bb337cb48ca2 100644
+--- a/net/minecraft/world/item/BlockItem.java
++++ b/net/minecraft/world/item/BlockItem.java
+@@ -112,7 +112,7 @@ public class BlockItem extends Item {
+                 }
+             }
+             // CraftBukkit end
+-            if (player instanceof ServerPlayer serverPlayer) {
++            if (player instanceof ServerPlayer serverPlayer && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverPlayer)) { // Canvas - finish the placement when teleported away by a listener
+                 CriteriaTriggers.PLACED_BLOCK.trigger(serverPlayer, pos, itemStack);
+             }
+         }
+diff --git a/net/minecraft/world/item/BucketItem.java b/net/minecraft/world/item/BucketItem.java
+index 9929f3bb7145abdf401204876704e7bb48da84fc..8c29f2dfef683f1e68568fbfc3bc432043d02377 100644
+--- a/net/minecraft/world/item/BucketItem.java
++++ b/net/minecraft/world/item/BucketItem.java
+@@ -62,7 +62,7 @@ public class BucketItem extends Item implements DispensibleContainerItem {
+             BlockPos placePos = clicked.getBlock() instanceof LiquidBlockContainer && this.content == Fluids.WATER ? pos : directionOffsetPos;
+             if (this.emptyContents(player, level, placePos, hitResult, hitResult.getDirection(), pos, itemStack, hand)) { // CraftBukkit
+                 this.checkExtraContent(player, level, itemStack, placePos);
+-                if (player instanceof ServerPlayer serverPlayer && this.content != Fluids.EMPTY) {
++                if (player instanceof ServerPlayer serverPlayer && this.content != Fluids.EMPTY && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverPlayer)) { // Canvas - finish the use when teleported away by a listener
+                     CriteriaTriggers.PLACED_BLOCK.trigger(serverPlayer, placePos, itemStack);
+                 }
+ 

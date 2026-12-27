@@ -5,6 +5,7 @@ import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import io.canvasmc.canvas.GlobalConfiguration;
 import io.canvasmc.canvas.WorldConfig;
 import io.canvasmc.canvas.commands.SubCommand;
+import io.canvasmc.canvas.util.ConfigLock;
 import io.canvasmc.canvas.util.Util;
 import net.minecraft.commands.CommandBuildContext;
 import net.minecraft.commands.CommandSourceStack;
@@ -34,8 +35,11 @@ public class ReloadSubCommand implements SubCommand {
             );
 
             // reload global and world configs
-            GlobalConfiguration.reload();
-            WorldConfig.reload();
+            try (final ConfigLock.Held _ = ConfigLock.acquire()) {
+                ConfigLock.configurationReloaded();
+                GlobalConfiguration.reload();
+                WorldConfig.reload();
+            }
 
             GlobalConfiguration.broadcast(
                 "Reloaded all Canvas solid and patch configurations in " + Util.formatNanosToLargestWholeUnit(System.nanoTime() - start),

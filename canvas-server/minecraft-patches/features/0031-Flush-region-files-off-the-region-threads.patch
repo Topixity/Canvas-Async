@@ -1,0 +1,281 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:02 +0100
+Subject: [PATCH] Flush region files off the region threads
+
+- Do not stop the regions while region files are flushed
+- Wait for the player files before a flush is reported
+- Report a save as finished only once
+- Do not wait for player files on region threads when everything is saved
+- Complete a save when the world is unloaded meanwhile
+- Do not let a plain save-all wait for the disk
+- Do not delete entity data which does not exist
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
+index 513341df07f3ca85f0ca180512d3abbe0978716f..529142a36d56adb50571c592effaf20996d081e0 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
+@@ -186,6 +186,45 @@ public final class MoonriseRegionFileIO {
+         }
+     }
+ 
++    // Canvas start - flush region files off the tick threads
++    /**
++     * Returns when the writes that were queued before this call are done. The world goes on ticking meanwhile, there may never be a moment
++     * without any task.
++     */
++    public static void canvas$awaitQueuedWrites(final ServerLevel world) {
++        for (final RegionFileType type : CACHED_REGIONFILE_TYPES) {
++            final RegionDataController taskController = getControllerFor(world, type);
++            final java.util.List<ChunkIOTask> writes = new java.util.ArrayList<>();
++            for (final java.util.Iterator<ChunkIOTask> iterator = taskController.chunkTasks.valueIterator(); iterator.hasNext();) {
++                final ChunkIOTask task = iterator.next();
++                if (task.inProgressWrite != null) {
++                    writes.add(task);
++                }
++            }
++
++            for (final ChunkIOTask task : writes) {
++                final long chunkKey = CoordinateUtils.getChunkKey(task.chunkX, task.chunkZ);
++                long failures = 1L;
++                // a task whose write failed stays in the map, it is done as well
++                while (taskController.chunkTasks.get(chunkKey) == task && !task.failedWrite) {
++                    failures = ConcurrentUtil.linearLongBackoff(failures, 125_000L, 5_000_000L); // 125us, 5ms
++                }
++            }
++        }
++    }
++
++    /**
++     * Returns when at most this many chunks are read or written, entities and points of interest do not count.
++     */
++    public static void canvas$awaitQueuedChunks(final ServerLevel world, final int chunksRemaining) {
++        final RegionDataController taskController = getControllerFor(world, RegionFileType.CHUNK_DATA);
++        long failures = 1L;
++        while (taskController.getTotalWorkingTasks() > chunksRemaining) {
++            failures = ConcurrentUtil.linearLongBackoff(failures, 125_000L, 5_000_000L); // 125us, 5ms
++        }
++    }
++    // Canvas end - flush region files off the tick threads
++
+     public static void partialFlush(final ServerLevel world, final int tasksRemaining) {
+         for (long failures = 1L;;) { // start at 0.13ms
+             long totalTasks = 0L;
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+index 4849332718e4df6a435b179fb2135e02f4008c0d..55c1fc259431d3d432d4bc955ebb27df4e8af5ae 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+@@ -358,6 +358,24 @@ public final class ChunkHolderManager {
+         }
+     }
+ 
++    // Canvas start - flush region files off the tick threads
++    private static final List<java.lang.management.MemoryPoolMXBean> LONG_LIVED_MEMORY = java.lang.management.ManagementFactory.getMemoryPoolMXBeans().stream()
++        .filter(pool -> pool.getType() == java.lang.management.MemoryType.HEAP && !pool.getName().matches(".*(Eden|Survivor|Young).*"))
++        .toList();
++
++    /**
++     * Every queued chunk is a copy in memory until it is written, about 64 KB. They may use half of the memory that is left. Only when that
++     * is not enough a region has to wait for the disk.
++     */
++    private static int maxQueuedChunks() {
++        long used = 0L;
++        for (final java.lang.management.MemoryPoolMXBean pool : LONG_LIVED_MEMORY) {
++            used += pool.getUsage().getUsed();
++        }
++        return (int)Math.clamp((Runtime.getRuntime().maxMemory() - used) / 2L / (64L * 1024L), 1024L, Integer.MAX_VALUE);
++    }
++    // Canvas end - flush region files off the tick threads
++
+     public void saveAllChunks(final boolean flush, final boolean shutdown, final boolean logProgress,
+                               final boolean emergency) {
+         // Folia start - region threading
+@@ -417,6 +435,7 @@ public final class ChunkHolderManager {
+         long lastLog = start;
+         final int flushInterval = 200;
+         int lastFlush = 0;
++        final int maxQueuedChunks = flush || shutdown ? 0 : maxQueuedChunks(); // Canvas - flush region files off the tick threads
+ 
+         int savedChunk = 0;
+         int savedEntity = 0;
+@@ -464,6 +483,12 @@ public final class ChunkHolderManager {
+                 lastFlush = saved;
+                 MoonriseRegionFileIO.partialFlush(this.world, flushInterval / 2);
+             }
++            // Canvas start - flush region files off the tick threads
++            if (!flush && !shutdown && (savedChunk - lastFlush) > flushInterval) {
++                lastFlush = savedChunk;
++                MoonriseRegionFileIO.canvas$awaitQueuedChunks(this.world, maxQueuedChunks);
++            }
++            // Canvas end - flush region files off the tick threads
+             if (logProgress) {
+                 final long currTime = System.nanoTime();
+                 if ((currTime - lastLog) > TimeUnit.SECONDS.toNanos(10L)) {
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+index 0d1762c66d4b5263441a98577b88b566dd0a6279..344c74c030a935ae22c5dfe6f28f029c7b0000e4 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+@@ -108,6 +108,7 @@ public final class NewChunkHolder {
+             if (!transientChunk) {
+                 this.pendingEntityChunk = null;
+                 entityChunk = pendingEntityChunk == EMPTY_ENTITY_CHUNK ? null : pendingEntityChunk;
++                this.lastEntitySaveNull = entityChunk == null; // Canvas - do not delete entity data which does not exist
+             } else {
+                 entityChunk = null;
+             }
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index a88f74f127bcdeebbbeedeff8ab1a76a6c34183b..eccfce101683ba73ca7acf2659a94edff4b3b71e 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1888,15 +1888,27 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+         // Canvas start - region threading - save all command
+         region.canvas$saveAllTicket.consumeIfPresent(ticket -> {
++            boolean flushing = false; // Canvas - flush region files off the tick threads
+             try {
+                 ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)region.world).moonrise$getChunkTaskScheduler().chunkHolderManager.saveAllChunksRegionised(
+-                    ticket.flush(), false, false, false, false, true, false
++                    false, false, false, false, false, true, false // Canvas - flush region files off the tick threads
+                 );
+-                this.getPlayerList().saveAll();
++                this.getPlayerList().canvas$saveAllWithoutWaiting(-1); // Canvas - write player files off the tick threads - the queue contains the files of all regions
++                // Canvas start - flush region files off the tick threads
++                if (ticket.flush()) {
++                    region.world.canvas$regionFileFlusher.flush(thrown -> {
++                        if (thrown != null) {
++                            ticket.exceptionPropagator().accept(thrown);
++                        }
++                        ticket.callback().run();
++                    });
++                    flushing = true;
++                }
++                // Canvas end - flush region files off the tick threads
+             } catch (final Throwable thrown) {
+                 ticket.exceptionPropagator().accept(thrown);
+             } finally {
+-                ticket.callback().run();
++                if (!flushing) ticket.callback().run(); // Canvas - flush region files off the tick threads
+             }
+         });
+ 
+diff --git a/net/minecraft/server/commands/SaveAllCommand.java b/net/minecraft/server/commands/SaveAllCommand.java
+index a638e4c60c66e2ad73315132875dcf36cb6b6f0b..697185480abc3bf8249d34c11825c6392198056c 100644
+--- a/net/minecraft/server/commands/SaveAllCommand.java
++++ b/net/minecraft/server/commands/SaveAllCommand.java
+@@ -58,7 +58,7 @@ public class SaveAllCommand {
+             source.sendSuccess(() -> Component.literal("Saved global data"), true);
+ 
+             // regions next
+-            final java.util.concurrent.atomic.AtomicInteger count = new java.util.concurrent.atomic.AtomicInteger(0);
++            final java.util.concurrent.atomic.AtomicInteger count = new java.util.concurrent.atomic.AtomicInteger(1); // Canvas - the command itself, regions finish while others are still being asked
+             final java.util.concurrent.atomic.AtomicInteger total = new java.util.concurrent.atomic.AtomicInteger(0);
+ 
+             final org.apache.commons.lang3.mutable.MutableLong lastLogTime = new org.apache.commons.lang3.mutable.MutableLong(System.nanoTime());
+@@ -86,7 +86,11 @@ public class SaveAllCommand {
+                         }
+ 
+                         // now we have warned, so we can send success
+-                        source.sendSuccess(() -> Component.translatable("commands.save.success"), true);
++                        // Canvas start - write player files off the tick threads - the regions did not wait for them
++                        io.canvasmc.canvas.storage.OrderedFileWriter.PLAYER_DATA.whenWritten(() -> regionizedServer.addTask(
++                            () -> source.sendSuccess(() -> Component.translatable("commands.save.success"), true)
++                        ));
++                        // Canvas end - write player files off the tick threads
+                     }
+                 }
+             };
+@@ -122,11 +126,11 @@ public class SaveAllCommand {
+ 
+             if (total.get() == 0) {
+                 source.sendSuccess(() -> Component.literal("No regions to save"), true);
+-                callback.run();
+             }
+             else {
+                 source.sendSuccess(() -> Component.literal("Saving " + total.get() + " regions"), true);
+             }
++            callback.run(); // Canvas - every region was asked
+         });
+     }
+     // Canvas end - region threading
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index e6b2a9c9575d7f7ad5b2b234e5692b3bd426ea03..d98157086e2ca7cad871a266c506c197e312ee0b 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -783,6 +783,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+     // incremented by anything that fails to save a part of this level
+     public final java.util.concurrent.atomic.AtomicInteger canvas$saveFailures = new java.util.concurrent.atomic.AtomicInteger();
++    public final io.canvasmc.canvas.storage.RegionFileFlusher canvas$regionFileFlusher = new io.canvasmc.canvas.storage.RegionFileFlusher(this); // Canvas - flush region files off the tick threads
+     // Canvas end - async world unloading
+ 
+     public void canvas$decrementJoiningPlayers(final String key) {
+diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
+index f3efea02d85d8e8752884b0addbbb468f56d6daa..efca04fc75be38f275743009fa64bef1fae0c590 100644
+--- a/net/minecraft/server/players/PlayerList.java
++++ b/net/minecraft/server/players/PlayerList.java
+@@ -1175,7 +1175,13 @@ public abstract class PlayerList {
+         // Paper start - Incremental chunk and player saving
+         this.saveAll(-1);
+     }
++    // Canvas start - write player files off the tick threads
+     public void saveAll(final int interval) {
++        this.canvas$saveAllWithoutWaiting(interval);
++        if (interval == -1) io.canvasmc.canvas.storage.OrderedFileWriter.PLAYER_DATA.flush(); // explicit saves are on disk on return
++    }
++    public void canvas$saveAllWithoutWaiting(final int interval) {
++    // Canvas end - write player files off the tick threads
+         // Paper end - Incremental chunk and player saving
+         // io.papermc.paper.util.MCUtil.ensureMain("Save Players" , () -> { // Paper - Ensure main // Folia - region threading
+         // Paper start - Incremental chunk and player saving
+@@ -1207,7 +1213,6 @@ public abstract class PlayerList {
+             }
+         // Paper end - Incremental chunk and player saving
+         // return null; }); // Paper - ensure main // Folia - region threading
+-        if (interval == -1) io.canvasmc.canvas.storage.OrderedFileWriter.PLAYER_DATA.flush(); // Canvas - write player files off the tick threads - explicit saves are on disk on return
+     }
+ 
+     public UserWhiteList getWhiteList() {
+diff --git a/net/minecraft/world/level/chunk/storage/RegionFileStorage.java b/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
+index 7e815fee19ab2c283bf1fdc3d6a530d4101de3de..e6899a68c987180427b391353432e89585d1550c 100644
+--- a/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
++++ b/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
+@@ -381,20 +381,27 @@ public class RegionFileStorage implements AutoCloseable, ca.spottedleaf.moonrise
+ 
+     public void flush() throws IOException {
+         // Paper start - rewrite chunk system
++        // Canvas start - flush region files off the tick threads - chunk loads need the lock, do not hold it while the storage device writes
++        final java.util.List<RegionFile> regionFiles = new java.util.ArrayList<>();
+         synchronized (this) {
+-            final ExceptionCollector<IOException> exceptionCollector = new ExceptionCollector<>();
+             for (final Optional<RegionFile> entry : this.regionCache.values()) {
+-                if (entry.isEmpty()) {
+-                    continue;
+-                }
+-                try {
+-                    entry.get().flush();
+-                } catch (final IOException ex) {
+-                    exceptionCollector.add(ex);
+-                }
++                entry.ifPresent(regionFiles::add);
++            }
++        }
++        final ExceptionCollector<IOException> exceptionCollector = new ExceptionCollector<>();
++        for (final RegionFile regionFile : regionFiles) {
++            try {
++                regionFile.flush();
++            } catch (final java.nio.channels.ClosedByInterruptException ex) {
++                exceptionCollector.add(ex);
++            } catch (final java.nio.channels.ClosedChannelException ex) {
++                // removed from the cache in the meantime, it was forced to the storage device when it was closed
++            } catch (final IOException ex) {
++                exceptionCollector.add(ex);
+             }
+-            exceptionCollector.throwIfPresent();
+         }
++        exceptionCollector.throwIfPresent();
++        // Canvas end - flush region files off the tick threads
+         // Paper end - rewrite chunk system
+     }
+ 

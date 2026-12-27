@@ -1,3 +1,49 @@
+> [!NOTE]
+> This is the Topixity fork of [Canvas](https://github.com/CraftCanvasMC/Canvas), made for our own servers. Please don't report issues of this fork to Canvas.
+>
+> `main` is the only branch we work on. It is based on Canvas for Minecraft 26.3.
+>
+> **What it adds**
+> - `Server#createWorldAsync(WorldCreator)`: creates or loads a world while the server is running. The files are read and the level is constructed on another thread, the global region only registers the world and calls the events. The returned future completes on the global region.
+> - Unloading a world (`Server#unloadWorldAsync`) waits for its regions, saves and closes the files on another thread. A failure in there no longer stops the server, `save = false` is respected, `WorldUnloadEvent` is called, and players who are teleporting into the world are brought back.
+> - Less memory and CPU use with the same API and the same game, see below.
+> - Fixes for more than 30 bugs, among them lost and duplicated items, lost player and chunk data, and crashes of the whole server. Each commit describes what it changes.
+>
+> The async worlds are in the *Async world creation and unloading* feature patches and in `io.canvasmc.canvas.threadedregions.world`.
+>
+> **Memory and CPU**
+>
+> Measured against the same Canvas with only the async worlds, with bots and without plugins (the locator bar was off for it, with it it does not get past 2 TPS with 200 players in one place):
+>
+> | | before | after |
+> |---|---|---|
+> | smallest sensible heap, 300 scattered players, ZGC | 8 GB | 4 GB |
+> | smallest heap, 300 scattered players, G1 | 6 GB | 3 GB |
+> | CPU, 200 players in one place | 2.2 cores | 1.4 cores |
+> | CPU, 300 scattered players | 5.7 cores | 4.7 cores |
+> | loading 92,450 chunks from the disk | 47 s | 18 s |
+>
+> The behaviour of the game stays the same: 30 scenes with fights, every kind of mob, vehicles, displays, items, redstone, menus, growth, spawning, portals and moving regions were played tick by tick on the old and the new build, and every entity, block, packet, event and random number was compared. Known differences from Canvas: groups of mobs can walk out of the chunk they spawn in, as in vanilla, and the positions on the locator bar are looked at once per tick instead of on every move.
+>
+> Some of the fixes come from other people and are used under the GPLv3: fourteen commits of [Paper](https://github.com/PaperMC/Paper) by Nassim Jahnke, David, KioProject, Bjarne Koll and eastmadc, and changes from open pull requests of Canvas by Bekston (376), PluginsKers (383), semianarchymc (391) and MioArchive (397). Two more changes are based on the pull requests 360 and 361 by VertCode.
+>
+> Recommended: Java 25 with `-XX:+UseCompactObjectHeaders`, and `threaded-regions.grid-exponent: 3` in `paper-global.yml` when the players are spread over many places. With ZGC, `-XX:ZUncommitDelay=60 -XX:ZCollectionInterval=60` gives memory back to the system when it is not used.
+>
+> These parts can be switched off one by one if something looks wrong:
+>
+> | switch | what it turns off |
+> |---|---|
+> | `chunk-system.compress-unused-chunk-data: false` in the Canvas config | keeping blocks and light that are not in use packed in memory |
+> | `-Dcanvas.disablePacketLog=true` | storing the packets of a crowd once per region instead of once per player |
+> | `-Dcanvas.disableFramePath=true` | writing small packets without the handlers of the pipeline |
+> | `-Dcanvas.disableSharedChunkPackets=true` | sending the same chunk packet to several players |
+> | `-Dcanvas.disableComponentTags=true` | encoding texts without codecs |
+> | `-Dcanvas.packetCompressionCacheMb=0` | compressing a packet for many players only once |
+> | `-Dcanvas.disableNativeRegionCompression=true` | compressing region files with libdeflate |
+> | `-Dcanvas.trimNativeHeap=false` | giving free native memory back to the system |
+> | `-Dio.netty.noUnsafe=true` | fast network buffers |
+> | `taskCoalesceMillis: 0` in the Canvas config | running tasks together that arrive shortly after each other |
+
 ![title](./canvas_title.png)
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)  

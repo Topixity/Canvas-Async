@@ -1,0 +1,384 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:58:33 +0100
+Subject: [PATCH] Async world creation and unloading
+
+CraftServer#createWorldAsync, and the per world configurations can be loaded off the global region.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/main/java/io/papermc/paper/configuration/PaperConfigurations.java b/src/main/java/io/papermc/paper/configuration/PaperConfigurations.java
+index 53ff8437661cfe35729598b8665cbc44d59ae087..7ada318efc0fdbaacaf3c0ca27ab9ad2b02fc184 100644
+--- a/src/main/java/io/papermc/paper/configuration/PaperConfigurations.java
++++ b/src/main/java/io/papermc/paper/configuration/PaperConfigurations.java
+@@ -154,7 +154,7 @@ public class PaperConfigurations extends Configurations<GlobalConfiguration, Wor
+     @VisibleForTesting
+     public static final Supplier<SpigotWorldConfig> SPIGOT_WORLD_DEFAULTS = Suppliers.memoize(() -> new SpigotWorldConfig(RandomStringUtils.randomAlphabetic(255), Key.key(RandomStringUtils.randomAlphabetic(255).toLowerCase(Locale.ROOT))) {
+         @Override // override to ensure "verbose" is false
+-        public void init() {
++        protected void init0() { // Canvas - async world creation
+             SpigotConfig.readConfig(SpigotWorldConfig.class, this);
+         }
+     });
+@@ -321,7 +321,7 @@ public class PaperConfigurations extends Configurations<GlobalConfiguration, Wor
+     @Override
+     public WorldConfiguration createWorldConfig(final ContextMap contextMap) {
+         final String levelKey = contextMap.require(WORLD_KEY).toString();
+-        try {
++        try (final io.canvasmc.canvas.util.ConfigLock.Held _ = io.canvasmc.canvas.util.ConfigLock.acquire()) { // Canvas - async world creation
+             return super.createWorldConfig(contextMap);
+         } catch (IOException exception) {
+             throw new RuntimeException("Could not create world config for " + levelKey, exception);
+@@ -334,7 +334,8 @@ public class PaperConfigurations extends Configurations<GlobalConfiguration, Wor
+     }
+ 
+     public void reloadConfigs(MinecraftServer server) {
+-        try {
++        try (final io.canvasmc.canvas.util.ConfigLock.Held _ = io.canvasmc.canvas.util.ConfigLock.acquire()) { // Canvas - async world creation
++            io.canvasmc.canvas.util.ConfigLock.configurationReloaded(); // Canvas - async world creation
+             this.initializeGlobalConfiguration(server.registryAccess(), reloader(this.globalConfigClass, GlobalConfiguration.get()));
+             this.initializeWorldDefaultsConfiguration(server.registryAccess());
+             for (ServerLevel level : server.getAllLevels()) {
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+index 7d42058c51787cb8a18344b9da0dc9f9901be4fb..f5bf55c5c9c873cf4a7881a4ff14b6a0c337ba01 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -259,7 +259,7 @@ public final class CraftServer implements Server {
+     private final StructureManager structureManager;
+     final DedicatedServer console;
+     private final DedicatedPlayerList playerList;
+-    public final Map<String, World> worlds = new LinkedHashMap<>();
++    public final Map<String, World> worlds = new io.canvasmc.canvas.util.CopyOnWriteLinkedMap<>(); // Canvas - async world creation - read by all regions
+     private YamlConfiguration configuration;
+     private YamlConfiguration commandsConfiguration;
+     private final Yaml yaml = new Yaml(new SafeConstructor(new LoaderOptions()));
+@@ -1190,14 +1190,15 @@ public final class CraftServer implements Server {
+         ChunkGenerator chunkGenerator = creator.generator();
+         BiomeProvider biomeProvider = creator.biomeProvider();
+ 
+-        World world = this.getWorld(name);
+-        World worldByKey = this.getWorld(creator.key());
+-        if (world != null || worldByKey != null) {
+-            if (world == worldByKey) {
+-                return world;
+-            }
+-            throw new IllegalArgumentException("Cannot create a world with key " + creator.key() + " and name " + name + " one (or both) already match a world that exists");
++        // Canvas start - async world creation
++        final World existing = this.canvas$findExistingWorld(creator);
++        if (io.canvasmc.canvas.threadedregions.world.AsyncWorldCreator.getInstance().isCreating(name, CraftNamespacedKey.toResourceKey(Registries.DIMENSION, creator.key()))) {
++            throw new IllegalStateException("World " + name + " is already being created asynchronously");
++        }
++        if (existing != null) {
++            return existing;
+         }
++        // Canvas end - async world creation
+ 
+         if (chunkGenerator == null) {
+             chunkGenerator = this.getGenerator(name);
+@@ -1207,6 +1208,48 @@ public final class CraftServer implements Server {
+             biomeProvider = this.getBiomeProvider(name);
+         }
+ 
++        // Canvas start - async world creation
++        final ServerLevel serverLevel = this.canvas$constructLevel(creator, chunkGenerator, biomeProvider);
++        if (!this.canvas$registerLevel(serverLevel)) {
++            return null;
++        }
++        this.console.initWorld(serverLevel, creator);
++
++        serverLevel.setSpawnSettings(true);
++
++        this.getServer().prepareLevel(serverLevel);
++
++        return serverLevel.getWorld();
++    }
++
++    @Override
++    public java.util.concurrent.CompletableFuture<World> createWorldAsync(final WorldCreator creator) {
++        return io.canvasmc.canvas.threadedregions.world.AsyncWorldCreator.getInstance().create(creator);
++    }
++
++    public @Nullable World canvas$findExistingWorld(final WorldCreator creator) {
++        final World world = this.getWorld(creator.name());
++        final World worldByKey = this.getWorld(creator.key());
++        if (world != worldByKey) {
++            throw new IllegalArgumentException("Cannot create a world with key " + creator.key() + " and name " + creator.name() + " one (or both) already match a world that exists");
++        }
++        return world;
++    }
++
++    // makes the level visible to others, false if a world with the same uuid exists
++    public boolean canvas$registerLevel(final ServerLevel serverLevel) {
++        this.addWorld(serverLevel.getWorld());
++        if (this.worlds.get(serverLevel.getWorld().getName().toLowerCase(Locale.ROOT)) != serverLevel.getWorld()) {
++            return false;
++        }
++        this.console.addLevel(serverLevel);
++        return true;
++    }
++
++    // note: runs off the global tick, nothing in here is allowed to modify state which is shared with other levels
++    public ServerLevel canvas$constructLevel(final WorldCreator creator, final @Nullable ChunkGenerator chunkGenerator, @Nullable BiomeProvider biomeProvider) {
++        final String name = creator.name();
++        // Canvas end - async world creation
+         ResourceKey<LevelStem> actualDimension = switch (creator.environment()) {
+             case NORMAL -> LevelStem.OVERWORLD;
+             case NETHER -> LevelStem.NETHER;
+@@ -1299,7 +1342,7 @@ public final class CraftServer implements Server {
+             new PhantomSpawner(), new PatrolSpawner(), new CatSpawner(), new VillageSiege(), new WanderingTraderSpawner(savedDataStorage)
+         );
+ 
+-        ServerLevel serverLevel = new ServerLevel(
++        return new ServerLevel( // Canvas - async world creation
+             this.console,
+             Util.backgroundExecutor(),
+             this.console.storageSource,
+@@ -1317,32 +1360,9 @@ public final class CraftServer implements Server {
+             savedDataStorage,
+             loadedWorldData
+         );
+-
+-        if (!(this.worlds.containsKey(name.toLowerCase(Locale.ROOT)))) {
+-            return null;
+-        }
+-
+-        this.console.addLevel(serverLevel);
+-        this.console.initWorld(serverLevel, creator);
+-
+-        serverLevel.setSpawnSettings(true);
+-
+-        this.getServer().prepareLevel(serverLevel);
+-
+-        return serverLevel.getWorld();
+     }
+     // Canvas start - region threading
+ 
+-    // note: we need to check these things:
+-    //       - joining players
+-    //       - teleporting players -- we need to check all players in the server, see if their world
+-    //                                points to the unloading world. this is a safer way, since we
+-    //                                can guarentee each player will have the destination world set correctly
+-    //                                for teleporting on same-world regions
+-    //       - portaling players   -- during region unloading, check the pending teleports and if there is a player
+-    //                                then we send them back to their origin pos. this covers cross-dimension
+-    //                                teleportation and also portaling between dimensions
+-
+     @Override
+     public void unloadWorldAsync(@NotNull final String name, final boolean save, final @NotNull Consumer<io.canvasmc.canvas.WorldUnloadResult> callback) {
+         unloadWorldAsync(Preconditions.checkNotNull(this.getWorld(name), "Unknown world with name " + name), save, callback);
+@@ -1350,105 +1370,7 @@ public final class CraftServer implements Server {
+ 
+     @Override
+     public void unloadWorldAsync(@NotNull final World world, final boolean save, final @NotNull Consumer<io.canvasmc.canvas.WorldUnloadResult> callback) {
+-        io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Can only unload worlds on global tick"); // Canvas - region threading
+-        ServerLevel handle = ((CraftWorld) world).getHandle();
+-        try {
+-            handle.canvas$obtainWorldStageLock();
+-
+-            // after obtaining locks, check preconditions required by bukkit
+-            // this includes:
+-            // - not already unloading
+-            // - not overworld
+-            // - isn't in shutdown
+-            // - no players in the world
+-
+-            if (handle.canvas$unloadTicket.isPresent()) {
+-                callback.accept(io.canvasmc.canvas.WorldUnloadResult.FAIL_ALREADY_UNLOADING);
+-                return;
+-            }
+-            if (handle.dimension() == net.minecraft.world.level.Level.OVERWORLD) {
+-                callback.accept(io.canvasmc.canvas.WorldUnloadResult.FAIL_IS_OVERWORLD);
+-                return;
+-            }
+-            if (this.console.hasStartedShutdownThread.get()) {
+-                callback.accept(io.canvasmc.canvas.WorldUnloadResult.FAIL_IS_SHUTDOWN);
+-                return;
+-            }
+-
+-            // kinda a funky one, but we have to ensure no players
+-            // are actively joining into this world, since they can be stuck
+-            // in limbo on login if they are joining an unloading world
+-
+-            if (!handle.canvas$joiningPlayers.isEmpty()) {
+-                callback.accept(io.canvasmc.canvas.WorldUnloadResult.FAIL_PLAYERS_JOINING);
+-                return;
+-            }
+-
+-            // we check every single player here, since if a player is cross-region teleporting
+-            // but in the same world, they get removed from ServerLevel#players, but we don't
+-            // change the level in ServerPlayer, so ServerPlayer is a safe place to check this
+-
+-            for (final net.minecraft.server.level.ServerPlayer player : console.getPlayerList().getPlayers()) {
+-                if (player.level() == handle) {
+-                    callback.accept(io.canvasmc.canvas.WorldUnloadResult.FAIL_PLAYERS_PRESENT);
+-                    return;
+-                }
+-            }
+-
+-            // call unload async event
+-
+-            if (!new io.canvasmc.canvas.event.world.WorldUnloadAsyncEvent(handle.getWorld()).callEvent()) {
+-                callback.accept(io.canvasmc.canvas.WorldUnloadResult.FAIL_UNLOAD_EVENT);
+-                return;
+-            }
+-
+-            // propagate the unload ticket for regions to start descheduling
+-            handle.canvas$unloadTicket.propagate(new io.canvasmc.canvas.threadedregions.ticket.UnloadTicket(callback, save));
+-
+-            final io.canvasmc.canvas.threadedregions.world.WorldShutdownThread worldShutdownThread = new io.canvasmc.canvas.threadedregions.world.WorldShutdownThread(
+-                handle, () -> {
+-                    List<io.papermc.paper.threadedregions.ThreadedRegionizer.ThreadedRegion<io.papermc.paper.threadedregions.TickRegions.TickRegionData, io.papermc.paper.threadedregions.TickRegions.TickRegionSectionData>>
+-                        regions = new ArrayList<>();
+-
+-                    waiter:
+-                    for (;;) {
+-                        java.util.concurrent.locks.LockSupport.parkNanos("waiting on next pass", 1_000_000);
+-                        regions.clear();
+-                        handle.regioniser.computeForAllRegions(regions::add);
+-
+-                        // check for alive regions, if we have one, continue waiting
+-                        boolean hasAliveRegion = false;
+-
+-                        checker:
+-                        for (final io.papermc.paper.threadedregions.ThreadedRegionizer.ThreadedRegion<io.papermc.paper.threadedregions.TickRegions.TickRegionData, io.papermc.paper.threadedregions.TickRegions.TickRegionSectionData> region : regions) {
+-                            if (
+-                                // we check if the region has been marked non schedulable, or if the region is completely dead
+-                                // as to avoid issues with regions being killed by the regionizer, and not our ticket
+-                                !region.getData().getRegionSchedulingHandle().isMarkedAsNonSchedulable()
+-                                && !(region.hasNoAliveSections() && region.isDead())
+-                            ) {
+-                                hasAliveRegion = true;
+-                                break checker;
+-                            }
+-                        }
+-
+-                        if (!hasAliveRegion) {
+-                            break waiter;
+-                        }
+-                    }
+-
+-                    return regions;
+-                }
+-            );
+-
+-            // start shutdown thread
+-            worldShutdownThread.start();
+-        } catch (final Throwable thrown) {
+-            MinecraftServer.LOGGER.error("Failed to prepare unload for world", thrown);
+-            callback.accept(io.canvasmc.canvas.WorldUnloadResult.FAIL_UNKNOWN);
+-        } finally {
+-            handle.canvas$releaseWorldStageLock();
+-        }
++        io.canvasmc.canvas.threadedregions.world.AsyncWorldUnloader.getInstance().unload(((CraftWorld) world).getHandle(), save, callback);
+     }
+ 
+     // Canvas end - region threading
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
+index b2401c5bae7e5efdbad6935aae7286249543db2f..57268d3e68d1897c30cdc0f7566894509d35d7f4 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
+@@ -604,6 +604,20 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+         this.getHandle().fallDistance = distance;
+     }
+ 
++    // Canvas start - async world unloading
++    public void canvas$forgetLevel(final net.minecraft.world.level.Level level) {
++        final EntityDamageEvent event = this.lastDamageEvent;
++        if (event == null) {
++            return;
++        }
++        if ((event.getDamageSource() instanceof org.bukkit.craftbukkit.damage.CraftDamageSource source && source.getHandle().canvas$isFrom(level))
++            || (event instanceof org.bukkit.event.entity.EntityDamageByEntityEvent byEntity && byEntity.getDamager().getWorld() == level.getWorld())
++            || (event instanceof org.bukkit.event.entity.EntityDamageByBlockEvent byBlock && byBlock.getDamager() != null && byBlock.getDamager().getWorld() == level.getWorld())) {
++            this.lastDamageEvent = null;
++        }
++    }
++    // Canvas end - async world unloading
++
+     @Override
+     public void setLastDamageCause(EntityDamageEvent event) {
+         this.lastDamageEvent = event;
+@@ -1222,7 +1236,12 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+                 locationClone.getYaw(), locationClone.getPitch(), net.minecraft.world.phys.Vec3.ZERO,
+                 cause == null ? TeleportCause.UNKNOWN : cause,
+                 Entity.TELEPORT_FLAG_LOAD_CHUNK | Entity.TELEPORT_FLAG_TELEPORT_PASSENGERS, // preserve behavior with old API: dismount the entity so it can teleport
+-                (_) -> ret.complete(Boolean.TRUE)
++                // Canvas start - async world unloading - false if the entity was sent back
++                (final Entity placed) -> {
++                    final net.minecraft.server.level.ServerLevel destination = ((CraftWorld) locationClone.getWorld()).getHandle();
++                    ret.complete(placed.level() == destination || !destination.canvas$unloadTicket.isPresent());
++                }
++                // Canvas end - async world unloading
+             );
+             if (!success) {
+                 ret.complete(Boolean.FALSE);
+diff --git a/src/main/java/org/spigotmc/SpigotCommand.java b/src/main/java/org/spigotmc/SpigotCommand.java
+index 44e546dae8644ef4fade3cd262af93a3438b8bc9..6c362fab8ebc6a4ed4742037bbce8629d1b6c73c 100644
+--- a/src/main/java/org/spigotmc/SpigotCommand.java
++++ b/src/main/java/org/spigotmc/SpigotCommand.java
+@@ -38,6 +38,7 @@ public class SpigotCommand extends Command {
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> { // Folia - region threading
+         MinecraftServer console = MinecraftServer.getServer();
+         org.spigotmc.SpigotConfig.init((File) console.options.valueOf("spigot-settings"));
++        io.canvasmc.canvas.util.ConfigLock.configurationReloaded(); // Canvas - async world creation
+         for (ServerLevel world : console.getAllLevels()) {
+             world.spigotConfig.init();
+         }
+diff --git a/src/main/java/org/spigotmc/SpigotConfig.java b/src/main/java/org/spigotmc/SpigotConfig.java
+index 1b4b8b7a14fc8eec5768e720e481b6855e844304..b27b1202262977b22d9f289e2ac39d70b7f60b7f 100644
+--- a/src/main/java/org/spigotmc/SpigotConfig.java
++++ b/src/main/java/org/spigotmc/SpigotConfig.java
+@@ -51,7 +51,18 @@ public class SpigotConfig {
+     static Map<String, Command> commands;
+     /*========================================================================*/
+ 
++    // Canvas start - async world creation
++    private static String savedContents;
++
+     public static void init(File configFile) {
++        try (final io.canvasmc.canvas.util.ConfigLock.Held _ = io.canvasmc.canvas.util.ConfigLock.acquire()) {
++            savedContents = null;
++            init0(configFile);
++        }
++    }
++
++    private static void init0(File configFile) {
++        // Canvas end - async world creation
+         SpigotConfig.CONFIG_FILE = configFile;
+         SpigotConfig.config = new YamlConfiguration();
+         try {
+@@ -96,7 +107,13 @@ public class SpigotConfig {
+         }
+ 
+         try {
+-            SpigotConfig.config.save(SpigotConfig.CONFIG_FILE);
++            // Canvas start - async world creation - don't write the same file again for every world, and don't undo edits made in the meantime
++            final String contents = SpigotConfig.config.saveToString();
++            if (!contents.equals(savedContents)) {
++                SpigotConfig.config.save(SpigotConfig.CONFIG_FILE);
++                savedContents = contents;
++            }
++            // Canvas end - async world creation
+         } catch (IOException ex) {
+             Bukkit.getLogger().log(Level.SEVERE, "Could not save " + SpigotConfig.CONFIG_FILE, ex);
+         }
+diff --git a/src/main/java/org/spigotmc/SpigotWorldConfig.java b/src/main/java/org/spigotmc/SpigotWorldConfig.java
+index 03b415ddd95772dafcccd4dee24e26f8ff12b3ba..8e6f0e3efd6a3a5b3142db74d02a86579d7dbc53 100644
+--- a/src/main/java/org/spigotmc/SpigotWorldConfig.java
++++ b/src/main/java/org/spigotmc/SpigotWorldConfig.java
+@@ -21,7 +21,15 @@ public class SpigotWorldConfig {
+         this.init();
+     }
+ 
++    // Canvas start - async world creation
+     public void init() {
++        try (final io.canvasmc.canvas.util.ConfigLock.Held _ = io.canvasmc.canvas.util.ConfigLock.acquire()) {
++            this.init0();
++        }
++    }
++
++    protected void init0() {
++        // Canvas end - async world creation
+         this.verbose = this.getBoolean("verbose", false); // Paper
+         if (SpigotConfig.version <= 12) {
+             ConfigurationSection section = this.config.getConfigurationSection("world-settings." + this.legacyWorldName);

@@ -1,0 +1,735 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:20:48 +0100
+Subject: [PATCH] Survive power loss and a full disk
+
+- Region files reuse the space of replaced chunks only after a sync, before that a power loss could destroy the old and the new data
+- Keep a copy of the header in the region file, so that entity data can be restored as well
+- Look for an older version of a chunk when its data is damaged, and compare the checksum
+- Notice when a full disk accepts only a part of the data
+- Keep chunk and player data in memory and try again when writing failed
+- Sync statistics, advancements and external chunk files before they replace the old ones
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
+index 529142a36d56adb50571c592effaf20996d081e0..395958ca1d9ce0abd9804ad781fada285b7c628f 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
+@@ -225,6 +225,64 @@ public final class MoonriseRegionFileIO {
+     }
+     // Canvas end - flush region files off the tick threads
+ 
++    // Canvas start - survive power loss and a full disk
++    private static final java.util.concurrent.Executor RETRY_EXECUTOR = java.util.concurrent.CompletableFuture.delayedExecutor(10L, java.util.concurrent.TimeUnit.SECONDS,
++        task -> {
++            final Thread thread = new Thread(task, "Region File Retry");
++            thread.setDaemon(true);
++            thread.start();
++        });
++
++    private static void canvas$scheduleRetry(final ServerLevel world) {
++        if (world.canvas$writeRetryScheduled.compareAndSet(false, true)) {
++            RETRY_EXECUTOR.execute(() -> {
++                world.canvas$writeRetryScheduled.set(false);
++                canvas$retryFailedWrites(world);
++            });
++        }
++    }
++
++    /**
++     * Writes the data again whose last write failed, for example because the disk was full. Until then it is only in memory.
++     *
++     * @return the number of chunks that still cannot be written
++     */
++    public static int canvas$retryFailedWrites(final ServerLevel world) {
++        final java.util.List<ChunkIOTask> failed = new java.util.ArrayList<>();
++        for (final RegionFileType type : CACHED_REGIONFILE_TYPES) {
++            for (final java.util.Iterator<ChunkIOTask> iterator = getControllerFor(world, type).chunkTasks.valueIterator(); iterator.hasNext();) {
++                final ChunkIOTask task = iterator.next();
++                if (task.failedWrite) {
++                    failed.add(task);
++                }
++            }
++        }
++
++        final java.util.List<ChunkIOTask> retries = new java.util.ArrayList<>();
++        for (final ChunkIOTask task : failed) {
++            final ChunkIOTask retry = task.canvas$retryWrite();
++            if (retry == null) {
++                continue; // there is newer data
++            }
++            retries.add(retry);
++            if (retries.size() == 1 && !retry.canvas$awaitWrite()) {
++                return failed.size(); // do not try all of them while the disk is still full
++            }
++        }
++
++        int stillFailed = 0;
++        for (final ChunkIOTask retry : retries) {
++            if (!retry.canvas$awaitWrite()) {
++                ++stillFailed;
++            }
++        }
++        if (stillFailed == 0 && !retries.isEmpty()) {
++            LOGGER.info("Wrote the data of {} chunks in world '{}' that could not be written before", retries.size(), WorldUtil.getWorldName(world));
++        }
++        return stillFailed;
++    }
++    // Canvas end - survive power loss and a full disk
++
+     public static void partialFlush(final ServerLevel world, final int tasksRemaining) {
+         for (long failures = 1L;;) { // start at 0.13ms
+             long totalTasks = 0L;
+@@ -1004,7 +1062,38 @@ public final class MoonriseRegionFileIO {
+ 
+         private RegionDataController.ReadData readData;
+         private RegionDataController.WriteData writeData;
+-        private boolean failedWrite;
++        private volatile boolean failedWrite; // Canvas - survive power loss and a full disk - volatile
++
++        // Canvas start - survive power loss and a full disk
++        private ChunkIOTask canvas$retryWrite() {
++            final ChunkIOTask retry = new ChunkIOTask(
++                this.world, this.regionDataController, this.chunkX, this.chunkZ, Priority.NORMAL, new ChunkIOTask.InProgressRead()
++            );
++            retry.inProgressWrite = this.inProgressWrite;
++            final ChunkIOTask inMap = this.regionDataController.chunkTasks.compute(CoordinateUtils.getChunkKey(this.chunkX, this.chunkZ),
++                (final long keyInMap, final ChunkIOTask valueInMap) -> valueInMap == ChunkIOTask.this ? retry : valueInMap
++            );
++            if (inMap != retry) {
++                return null;
++            }
++            this.regionDataController.startTask(retry);
++            retry.scheduleWriteCompress();
++            return retry;
++        }
++
++        // false if the write failed
++        private boolean canvas$awaitWrite() {
++            final long chunkKey = CoordinateUtils.getChunkKey(this.chunkX, this.chunkZ);
++            long failures = 1L;
++            while (this.regionDataController.chunkTasks.get(chunkKey) == this) {
++                if (this.failedWrite) {
++                    return false;
++                }
++                failures = ConcurrentUtil.linearLongBackoff(failures, 125_000L, 5_000_000L); // 125us, 5ms
++            }
++            return true;
++        }
++        // Canvas end - survive power loss and a full disk
+ 
+         public ChunkIOTask(final ServerLevel world, final RegionDataController regionDataController,
+                            final int chunkX, final int chunkZ, final Priority priority, final InProgressRead inProgressRead) {
+@@ -1395,6 +1484,7 @@ public final class MoonriseRegionFileIO {
+ 
+             if (done[0]) {
+                 this.regionDataController.endTask(this);
++                if (failedWrite) canvas$scheduleRetry(this.world); // Canvas - survive power loss and a full disk
+                 return true;
+             }
+             return false;
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+index 55c1fc259431d3d432d4bc955ebb27df4e8af5ae..d86fd169a8713ed2422f1d45d4a3dc0c79258990 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+@@ -503,6 +503,12 @@ public final class ChunkHolderManager {
+         }
+         if (last && flush) { // Folia - region threading
+             MoonriseRegionFileIO.flush(this.world);
++            // Canvas start - survive power loss and a full disk
++            final int unwritten = MoonriseRegionFileIO.canvas$retryFailedWrites(this.world);
++            if (unwritten != 0) {
++                LOGGER.error("The data of " + unwritten + " chunks in world '" + WorldUtil.getWorldName(this.world) + "' could not be written, is the disk full?");
++            }
++            // Canvas end - survive power loss and a full disk
+             try {
+                 MoonriseRegionFileIO.flushRegionStorages(this.world);
+             } catch (final IOException ex) {
+diff --git a/net/minecraft/server/PlayerAdvancements.java b/net/minecraft/server/PlayerAdvancements.java
+index edde02d910c976a19f5894a73b678ac18877cf1d..34b97ca4bf531976b0521a3f0924b0bae1ea6eed 100644
+--- a/net/minecraft/server/PlayerAdvancements.java
++++ b/net/minecraft/server/PlayerAdvancements.java
+@@ -187,7 +187,7 @@ public class PlayerAdvancements {
+         WRITER.submit(this.playerSavePath, 256L * snapshot.map().size(), () -> {
+             JsonElement json = this.codec.encodeStart(JsonOps.INSTANCE, snapshot).getOrThrow();
+             return GSON.toJson(json).getBytes(StandardCharsets.UTF_8);
+-        }, content -> io.canvasmc.canvas.storage.OrderedFileWriter.replace(this.playerSavePath, content));
++        }, content -> io.canvasmc.canvas.storage.OrderedFileWriter.replaceSync(this.playerSavePath, content));
+     }
+     // Canvas end - write player files off the tick threads
+ 
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index d98157086e2ca7cad871a266c506c197e312ee0b..0f40f23fc0c215605f0b445f465894829e5eccbe 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -783,6 +783,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+     // incremented by anything that fails to save a part of this level
+     public final java.util.concurrent.atomic.AtomicInteger canvas$saveFailures = new java.util.concurrent.atomic.AtomicInteger();
++    public final java.util.concurrent.atomic.AtomicBoolean canvas$writeRetryScheduled = new java.util.concurrent.atomic.AtomicBoolean(); // Canvas - survive power loss and a full disk
+     public final io.canvasmc.canvas.storage.RegionFileFlusher canvas$regionFileFlusher = new io.canvasmc.canvas.storage.RegionFileFlusher(this); // Canvas - flush region files off the tick threads
+     // Canvas end - async world unloading
+ 
+diff --git a/net/minecraft/stats/ServerStatsCounter.java b/net/minecraft/stats/ServerStatsCounter.java
+index 84bce94ca008ab8f65f78881563c416de7d8d63e..d1fcfb6a58b25d797189b32179f4e4559d085b71 100644
+--- a/net/minecraft/stats/ServerStatsCounter.java
++++ b/net/minecraft/stats/ServerStatsCounter.java
+@@ -134,7 +134,7 @@ public class ServerStatsCounter extends StatsCounter {
+             final java.io.StringWriter json = new java.io.StringWriter();
+             GSON.toJson(toJson(snapshot), json);
+             return json.toString().getBytes(StandardCharsets.UTF_8);
+-        }, content -> io.canvasmc.canvas.storage.OrderedFileWriter.replace(this.file, content));
++        }, content -> io.canvasmc.canvas.storage.OrderedFileWriter.replaceSync(this.file, content));
+     }
+     // Canvas end - write player files off the tick threads
+ 
+diff --git a/net/minecraft/world/level/chunk/storage/RegionFile.java b/net/minecraft/world/level/chunk/storage/RegionFile.java
+index bd4b488cdf7a386bc458fad2ae659b77e60962ad..571f9a8d8e1562a2f85fe977006f5be17b4b97ab 100644
+--- a/net/minecraft/world/level/chunk/storage/RegionFile.java
++++ b/net/minecraft/world/level/chunk/storage/RegionFile.java
+@@ -54,6 +54,204 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+ 
+     private final java.util.concurrent.atomic.AtomicInteger recalculateCount = new java.util.concurrent.atomic.AtomicInteger();
+ 
++    // Canvas start - survive power loss and a full disk
++    // sectors of replaced chunks. the header on the storage device may still point to them, so they are only reused after the next sync
++    private static final int MAX_UNSYNCED_SECTORS = 512;
++    private static final long MAX_UNSYNCED_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(30L);
++    private it.unimi.dsi.fastutil.ints.IntArrayList replacedSectors = new it.unimi.dsi.fastutil.ints.IntArrayList(); // position, size
++    private java.util.List<ChunkPos> replacedExternalFiles = new java.util.ArrayList<>();
++    private int replacedSectorCount;
++    private long replacedSince;
++    private int backupSector; // 0 = none
++    private boolean modifiedSinceBackup;
++    private boolean writable; // the state before the first write is on the storage device
++    private boolean syncRequested;
++    private boolean restored; // from a backup, so that replaced sectors can be in use again
++
++    private record Replaced(it.unimi.dsi.fastutil.ints.IntArrayList sectors, java.util.List<ChunkPos> externalFiles, int recalculateCount) {}
++
++    private void writeFully(final ByteBuffer data, long position) throws IOException {
++        // a disk that runs full accepts a part of the data without an error
++        while (data.hasRemaining()) {
++            position += this.file.write(data, position);
++        }
++    }
++
++    private void freeAfterSync(final int sectorNumber, final int sectorCount) {
++        if (this.replacedSectorCount == 0) {
++            this.replacedSince = System.nanoTime();
++        }
++        this.replacedSectors.add(sectorNumber);
++        this.replacedSectors.add(sectorCount);
++        this.replacedSectorCount += sectorCount;
++    }
++
++    private synchronized Replaced prepareSync(final boolean backup) throws IOException {
++        if (backup && this.modifiedSinceBackup) {
++            final int sector = this.usedSectors.allocate(io.canvasmc.canvas.storage.RegionHeaderBackup.SECTORS);
++            try {
++                this.writeFully(io.canvasmc.canvas.storage.RegionHeaderBackup.encode(this.offsets), sector * 4096L);
++            } catch (final IOException ex) {
++                this.usedSectors.free(sector, io.canvasmc.canvas.storage.RegionHeaderBackup.SECTORS);
++                throw ex;
++            }
++            if (this.backupSector != 0) {
++                this.freeAfterSync(this.backupSector, io.canvasmc.canvas.storage.RegionHeaderBackup.SECTORS);
++            }
++            this.backupSector = sector;
++            this.modifiedSinceBackup = false;
++        }
++        final Replaced ret = new Replaced(this.replacedSectors, this.replacedExternalFiles, this.recalculateCount.get());
++        this.replacedSectors = new it.unimi.dsi.fastutil.ints.IntArrayList();
++        this.replacedExternalFiles = new java.util.ArrayList<>();
++        this.replacedSectorCount = 0;
++        return ret;
++    }
++
++    private synchronized void completeSync(final Replaced replaced, final boolean synced) {
++        if (replaced.recalculateCount() != this.recalculateCount.get()) {
++            return; // everything was allocated again
++        }
++        for (int i = 0; i < replaced.sectors().size(); i += 2) {
++            if (synced) {
++                if (!this.restored || !this.overlaps(replaced.sectors().getInt(i), replaced.sectors().getInt(i + 1), -1)) {
++                    this.usedSectors.free(replaced.sectors().getInt(i), replaced.sectors().getInt(i + 1));
++                }
++            } else {
++                this.freeAfterSync(replaced.sectors().getInt(i), replaced.sectors().getInt(i + 1));
++            }
++        }
++        for (final ChunkPos pos : replaced.externalFiles()) {
++            if (!synced) {
++                this.replacedExternalFiles.add(pos);
++            } else if (!this.isExternal(pos)) {
++                try {
++                    Files.deleteIfExists(this.getExternalChunkPath(pos));
++                } catch (final IOException ex) {
++                    LOGGER.warn("Failed to delete the unused file {}", this.getExternalChunkPath(pos), ex);
++                }
++            }
++        }
++    }
++
++    private boolean overlaps(final int sectorNumber, final int sectorCount, final int ignoredIndex) {
++        for (int i = 0; i < 1024; ++i) {
++            final int other = this.offsets.get(i);
++            if (i != ignoredIndex && other != 0 && getSectorNumber(other) < sectorNumber + sectorCount && sectorNumber < getSectorNumber(other) + getNumSectors(other)) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    private boolean isExternal(final ChunkPos pos) {
++        final int offset = this.getOffset(pos);
++        if (offset == 0) {
++            return false;
++        }
++        final ByteBuffer type = ByteBuffer.allocate(1);
++        try {
++            // keep the file if unsure
++            return this.readFully(type, getSectorNumber(offset) * 4096L + 4L) != 1 || isExternalStreamChunk(type.get(0));
++        } catch (final IOException ex) {
++            return true;
++        }
++    }
++
++    // the lock must not be held if other threads should be able to use the file meanwhile
++    private void sync() throws IOException {
++        Replaced replaced;
++        try {
++            replaced = this.prepareSync(true);
++        } catch (final java.nio.channels.ClosedChannelException ex) {
++            throw ex;
++        } catch (final IOException ex) {
++            // no space for the copy of the header. the header itself can be synced, after that the sectors of the replaced chunks are free
++            synchronized (this) {
++                this.sync(this.prepareSync(false));
++                replaced = this.prepareSync(true);
++            }
++        }
++        this.sync(replaced);
++    }
++
++    private void sync(final Replaced replaced) throws IOException {
++        boolean synced = false;
++        try {
++            this.file.force(true);
++            synced = true;
++        } finally {
++            this.completeSync(replaced, synced);
++        }
++    }
++
++    private void prepareWrite() throws IOException {
++        if (this.writable) {
++            return;
++        }
++        // the sectors that are free now may still be in use according to the header on the storage device
++        for (int i = 0; i < 1024 && !this.modifiedSinceBackup; ++i) {
++            this.modifiedSinceBackup = this.offsets.get(i) != 0;
++        }
++        if (this.modifiedSinceBackup) {
++            this.file.force(true); // the new copy can overwrite the last one, which is needed until then
++            this.sync();
++        }
++        this.writable = true;
++    }
++
++    private void requestSyncIfNeeded() {
++        if (this.syncRequested || this.replacedSectorCount == 0
++            || (this.replacedSectorCount < MAX_UNSYNCED_SECTORS && System.nanoTime() - this.replacedSince < MAX_UNSYNCED_NANOS)) {
++            return;
++        }
++        this.syncRequested = true;
++        io.canvasmc.canvas.storage.RegionHeaderBackup.SYNC_EXECUTOR.execute(() -> {
++            try {
++                this.sync();
++            } catch (final java.nio.channels.ClosedChannelException ex) {
++                // synced when it was closed
++            } catch (final IOException ex) {
++                LOGGER.error("Failed to sync regionfile {}", this.path.toAbsolutePath(), ex);
++            } finally {
++                synchronized (this) {
++                    this.syncRequested = false;
++                }
++            }
++        });
++    }
++
++    /**
++     * Points a chunk whose data is damaged to the data it had when the file was last synced. Only for storage types whose header cannot be recalculated.
++     *
++     * @return whether the header was changed, so that reading again makes sense
++     */
++    public synchronized boolean canvas$restoreFromBackup(final ChunkPos pos) throws IOException {
++        final IntBuffer backup = io.canvasmc.canvas.storage.RegionHeaderBackup.findNewest(this.file);
++        final int index = getOffsetIndex(pos);
++        final int current = this.offsets.get(index);
++        if (backup == null || backup.get(index) == 0 || backup.get(index) == current) {
++            return false;
++        }
++
++        final int sectorNumber = getSectorNumber(backup.get(index));
++        final int sectorCount = getNumSectors(backup.get(index));
++        if (this.overlaps(sectorNumber, sectorCount, index)) {
++            return false;
++        }
++
++        this.restored = true;
++        LOGGER.warn("Data of chunk {} in regionfile {} is damaged, using the data of the last sync", pos, this.path.toAbsolutePath());
++        this.offsets.put(index, backup.get(index));
++        this.timestamps.put(index, getTimestamp());
++        this.usedSectors.force(sectorNumber, sectorCount);
++        this.modifiedSinceBackup = true;
++        this.writeHeader();
++        // the damaged sectors stay allocated until the file is opened again
++        return true;
++    }
++    // Canvas end - survive power loss and a full disk
++
+     private static long roundToSectors(final long bytes) {
+         return (bytes + 4095L) >>> 12;
+     }
+@@ -116,7 +314,11 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+             }
+ 
+             try (final DataInputStream input = new DataInputStream(compression.wrap(createStream(chunkData, chunkData.remaining())))) {
+-                return ca.spottedleaf.moonrise.patches.nbt_rw.FastNBTParser.nbtIoRead(input);
++                // Canvas start - survive power loss and a full disk - the checksum is only compared when the end is reached
++                final net.minecraft.nbt.CompoundTag ret = ca.spottedleaf.moonrise.patches.nbt_rw.FastNBTParser.nbtIoRead(input);
++                input.read();
++                return ret;
++                // Canvas end - survive power loss and a full disk
+             }
+         } catch (final Exception ex) {
+             return null;
+@@ -289,6 +491,7 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+                     final net.minecraft.nbt.CompoundTag read;
+                     try (final DataInputStream input = new DataInputStream(compressionType.wrap(new ByteArrayInputStream(chunkData)))) {
+                         read = ca.spottedleaf.moonrise.patches.nbt_rw.FastNBTParser.nbtIoRead(input);
++                        input.read(); // Canvas - survive power loss and a full disk
+                     } catch (final Exception ex) {
+                         continue;
+                     }
+@@ -372,6 +575,15 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+             }
+ 
+             this.setUsedSectors(newSectorAllocations);
++            // Canvas start - survive power loss and a full disk
++            // the header is synced below, before anything else can be written. syncs that are in progress see the changed count
++            this.replacedSectors = new it.unimi.dsi.fastutil.ints.IntArrayList();
++            this.replacedExternalFiles = new java.util.ArrayList<>();
++            this.replacedSectorCount = 0;
++            this.backupSector = 0;
++            this.modifiedSinceBackup = true;
++            this.writable = false;
++            // Canvas end - survive power loss and a full disk
+ 
+             // print a summary of the chunks that got changed
+ 
+@@ -470,6 +682,7 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+             allocated.set(0, 2); // header
+             boolean needsRecalc = false;
+             boolean hasBackedUp = false;
++            final java.util.List<ChunkPos> removed = new java.util.ArrayList<>(); // Canvas - survive power loss and a full disk
+             // Paper end - rewrite chunk system
+             for (int i = 0; i < 1024; i++) {
+                 int offset = this.offsets.get(i);
+@@ -521,6 +734,7 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+                     }
+                     this.timestamps.put(i, 0); // be consistent, delete the timestamp too
+                     this.offsets.put(i, 0); // delete the entry from header
++                    removed.add(new ChunkPos(i & 31, i >>> 5)); // Canvas - survive power loss and a full disk
+                     // Paper end - rewrite chunk system
+                 }
+             }
+@@ -540,6 +754,15 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+                     throw ex;
+                 }
+             } else if (hasBackedUp) {
++                // Canvas start - survive power loss and a full disk
++                for (final ChunkPos pos : removed) {
++                    try {
++                        this.canvas$restoreFromBackup(pos);
++                    } catch (final IOException ex) {
++                        LOGGER.error("Failed to restore chunk {} in regionfile {}", pos, this.path.toAbsolutePath(), ex);
++                    }
++                }
++                // Canvas end - survive power loss and a full disk
+                 // persist removed entries, otherwise every open of the regionfile would detect and back them up again
+                 try {
+                     this.writeHeader();
+@@ -570,6 +793,11 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+         if (allowRecalc && this.moonrise$recalculateHeader()) {
+             return this.getChunkDataInputStream(pos, false);
+         }
++        // Canvas start - survive power loss and a full disk
++        if (allowRecalc && !this.canRecalcHeader() && this.canvas$restoreFromBackup(pos)) {
++            return this.getChunkDataInputStream(pos, false);
++        }
++        // Canvas end - survive power loss and a full disk
+         return null;
+     }
+     // Paper end - rewrite chunk system
+@@ -761,22 +989,53 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+     }
+ 
+     public void flush() throws IOException {
+-        this.file.force(true);
++        this.sync(); // Canvas - survive power loss and a full disk
+     }
+ 
+     public synchronized void clear(final ChunkPos pos) throws IOException { // Paper - rewrite chunk system; synchronize header modification
+         int offsetIndex = getOffsetIndex(pos);
+         int offset = this.offsets.get(offsetIndex);
+         if (offset != 0) {
++            this.prepareWrite(); // Canvas - survive power loss and a full disk
+             this.offsets.put(offsetIndex, 0);
+             this.timestamps.put(offsetIndex, getTimestamp());
++            // Canvas start - survive power loss and a full disk
++            this.modifiedSinceBackup = true;
+             this.writeHeader();
+-            Files.deleteIfExists(this.getExternalChunkPath(pos));
+-            this.usedSectors.free(getSectorNumber(offset), getNumSectors(offset));
++            this.freeAfterSync(getSectorNumber(offset), getNumSectors(offset));
++            if (Files.exists(this.getExternalChunkPath(pos))) {
++                this.replacedExternalFiles.add(pos);
++            }
++            this.requestSyncIfNeeded();
++            // Canvas end - survive power loss and a full disk
+         }
+     }
+ 
+     protected synchronized void write(final ChunkPos pos, final ByteBuffer data) throws IOException {
++        // Canvas start - survive power loss and a full disk
++        this.prepareWrite();
++        final int start = data.position();
++        try {
++            this.write0(pos, data);
++        } catch (final java.nio.channels.ClosedChannelException ex) {
++            throw ex;
++        } catch (final IOException ex) {
++            if (this.replacedSectorCount == 0) {
++                throw ex;
++            }
++            // the disk may be full, use the space of the replaced chunks
++            try {
++                this.sync();
++            } catch (final IOException suppressed) {
++                ex.addSuppressed(suppressed);
++            }
++            this.write0(pos, data.position(start));
++        }
++        this.requestSyncIfNeeded();
++    }
++
++    private void write0(final ChunkPos pos, final ByteBuffer data) throws IOException {
++        // Canvas end - survive power loss and a full disk
+         int offsetIndex = getOffsetIndex(pos);
+         int offset = this.offsets.get(offsetIndex);
+         int sectorNumber = getSectorNumber(offset);
+@@ -789,24 +1048,42 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+             Path externalChunkPath = this.getExternalChunkPath(pos);
+             LOGGER.warn("Saving oversized chunk {} ({} bytes} to external file {}", pos, dataSize, externalChunkPath);
+             sectorsNeeded = 1;
+-            newSectorNumber = this.usedSectors.allocate(sectorsNeeded);
++            // Canvas start - survive power loss and a full disk
+             commitOp = this.writeToExternalFile(externalChunkPath, data);
+-            ByteBuffer stub = this.createExternalStub();
+-            this.file.write(stub, newSectorNumber * 4096);
++            newSectorNumber = this.usedSectors.allocate(sectorsNeeded);
++            this.writeOrFree(this.createExternalStub(), newSectorNumber, sectorsNeeded);
+         } else {
+             newSectorNumber = this.usedSectors.allocate(sectorsNeeded);
+-            commitOp = () -> Files.deleteIfExists(this.getExternalChunkPath(pos));
+-            this.file.write(data, newSectorNumber * 4096);
++            // the header on the storage device may still refer to the external file
++            commitOp = () -> {
++                if (Files.exists(this.getExternalChunkPath(pos))) {
++                    this.replacedExternalFiles.add(pos);
++                }
++            };
++            this.writeOrFree(data, newSectorNumber, sectorsNeeded);
+         }
++        this.modifiedSinceBackup = true;
++        // Canvas end - survive power loss and a full disk
+ 
+         this.offsets.put(offsetIndex, this.packSectorOffset(newSectorNumber, sectorsNeeded));
+         this.timestamps.put(offsetIndex, getTimestamp());
+         this.writeHeader();
+         commitOp.run();
+         if (sectorNumber != 0) {
+-            this.usedSectors.free(sectorNumber, currentSectorCount);
++            this.freeAfterSync(sectorNumber, currentSectorCount); // Canvas - survive power loss and a full disk
++        }
++    }
++
++    // Canvas start - survive power loss and a full disk
++    private void writeOrFree(final ByteBuffer data, final int sectorNumber, final int sectorCount) throws IOException {
++        try {
++            this.writeFully(data, sectorNumber * 4096L);
++        } catch (final IOException ex) {
++            this.usedSectors.free(sectorNumber, sectorCount);
++            throw ex;
+         }
+     }
++    // Canvas end - survive power loss and a full disk
+ 
+     private ByteBuffer createExternalStub() {
+         ByteBuffer stub = ByteBuffer.allocate(5);
+@@ -821,9 +1098,15 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+ 
+         try (FileChannel extFile = FileChannel.open(tmpPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+             data.position(5);
+-            extFile.write(data);
++            // Canvas start - survive power loss and a full disk
++            while (data.hasRemaining()) {
++                extFile.write(data);
++            }
++            extFile.force(true); // the header will point to it
++            // Canvas end - survive power loss and a full disk
+             // Paper start - ServerExceptionEvent
+         } catch (Throwable throwable) {
++            Files.deleteIfExists(tmpPath); // Canvas - survive power loss and a full disk
+             com.destroystokyo.paper.exception.ServerInternalException.reportInternalException(throwable);
+             throw throwable;
+             // Paper end - ServerExceptionEvent
+@@ -855,7 +1138,7 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+             this.padToFullSector();
+         } finally {
+             try {
+-                this.file.force(true);
++                this.sync(); // Canvas - survive power loss and a full disk
+             } finally {
+                 this.file.close();
+             }
+diff --git a/net/minecraft/world/level/chunk/storage/RegionFileStorage.java b/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
+index e6899a68c987180427b391353432e89585d1550c..91088d20d63a87351336f9f0837dbf566017fb99 100644
+--- a/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
++++ b/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
+@@ -188,11 +188,34 @@ public class RegionFileStorage implements AutoCloseable, ca.spottedleaf.moonrise
+         final CompoundTag ret;
+         try {
+             ret = ca.spottedleaf.moonrise.patches.nbt_rw.FastNBTParser.nbtIoRead(readData.input()); // Paper - Optimize NBT reading/writing
++            readData.input().read(); // Canvas - survive power loss and a full disk - the checksum is only compared when the end is reached
++        // Canvas start - survive power loss and a full disk
++        } catch (final Exception ex) {
++            // internal data was read completely before, so this is not an error of the storage device
++            final boolean damaged = !(readData.input() instanceof ca.spottedleaf.moonrise.patches.chunk_system.util.stream.ExternalChunkStreamMarker)
++                || ex instanceof java.io.EOFException || ex instanceof java.util.zip.ZipException;
++            if (damaged && this.canvas$recover(chunkX, chunkZ, readData.recalculateCount(), ex)) {
++                return null;
++            }
++            throw ex;
++        // Canvas end - survive power loss and a full disk
+         } finally {
+             readData.input().close();
+         }
+ 
+         if (!ca.spottedleaf.moonrise.patches.chunk_system.storage.RegionFileRecovery.isChunkStorage(this.info)) {
++            // Canvas start - survive power loss and a full disk
++            if ("entities".equals(this.info.type())) {
++                final int[] stored = ret.getIntArray("Position").orElse(null);
++                if (stored != null && stored.length == 2 && (stored[0] != chunkX || stored[1] != chunkZ)) {
++                    final IOException ex = new IOException("Entity data at (" + chunkX + "," + chunkZ + ") belongs to (" + stored[0] + "," + stored[1] + ")");
++                    if (this.canvas$recover(chunkX, chunkZ, readData.recalculateCount(), ex)) {
++                        return null;
++                    }
++                    throw ex; // loading them would duplicate the entities of the other chunk
++                }
++            }
++            // Canvas end - survive power loss and a full disk
+             return ret;
+         }
+ 
+@@ -220,6 +243,22 @@ public class RegionFileStorage implements AutoCloseable, ca.spottedleaf.moonrise
+     }
+     // Paper end - rewrite chunk system
+ 
++    // Canvas start - survive power loss and a full disk
++    // true if reading again makes sense
++    private boolean canvas$recover(final int chunkX, final int chunkZ, final int recalculateCount, final Exception reason) throws IOException {
++        final RegionFile regionFile = this.moonrise$getRegionFileIfExists(chunkX, chunkZ);
++        if (regionFile == null) {
++            return false;
++        }
++        LOGGER.error("Damaged data for chunk ({},{}) in regionfile {}, looking for an older version", chunkX, chunkZ, regionFile.getPath().toAbsolutePath(), reason);
++        if (!ca.spottedleaf.moonrise.patches.chunk_system.storage.RegionFileRecovery.isChunkStorage(this.info)) {
++            return regionFile.canvas$restoreFromBackup(new ChunkPos(chunkX, chunkZ));
++        }
++        final Boolean recalculated = ((ca.spottedleaf.moonrise.patches.chunk_system.storage.ChunkSystemRegionFile)regionFile).moonrise$tryRecalcHeader(recalculateCount);
++        return recalculated == null || recalculated;
++    }
++    // Canvas end - survive power loss and a full disk
++
+     public RegionFileStorage(final RegionStorageInfo info, final Path folder, final boolean sync) {
+         this.folder = folder;
+         this.sync = sync;
+diff --git a/net/minecraft/world/level/storage/PlayerDataStorage.java b/net/minecraft/world/level/storage/PlayerDataStorage.java
+index 92663934e3bc8cbf58fdf9671830336617dc04cd..6bb7d889744da9d6882f4742cf715d059799e56c 100644
+--- a/net/minecraft/world/level/storage/PlayerDataStorage.java
++++ b/net/minecraft/world/level/storage/PlayerDataStorage.java
+@@ -69,14 +69,15 @@ public class PlayerDataStorage {
+     }
+ 
+     // Canvas start - write player files off the tick threads
+-    private void canvas$write(final String uuid, final String name, final byte[] data) throws java.nio.channels.ClosedByInterruptException {
++    private void canvas$write(final String uuid, final String name, final byte[] data) throws java.io.IOException {
++        Path tmpFile = null;
+         try {
+             java.io.ByteArrayOutputStream compressed = new java.io.ByteArrayOutputStream(data.length / 4 + 64);
+             try (java.util.zip.GZIPOutputStream gzip = new java.util.zip.GZIPOutputStream(compressed, 8192)) {
+                 gzip.write(data);
+             }
+             Path playerDirPath = this.playerDir.toPath();
+-            Path tmpFile = Files.createTempFile(playerDirPath, uuid + "-", ".dat");
++            tmpFile = Files.createTempFile(playerDirPath, uuid + "-", ".dat");
+             // one write, as every single one waits for the disk
+             try (java.io.OutputStream out = Files.newOutputStream(tmpFile, SYNC_OUTPUT_OPTIONS)) {
+                 out.write(compressed.toByteArray());
+@@ -84,8 +85,14 @@ public class PlayerDataStorage {
+             Path realFile = playerDirPath.resolve(uuid + ".dat");
+             Path oldFile = playerDirPath.resolve(uuid + ".dat_old");
+             Util.safeReplaceFile(realFile, tmpFile, oldFile);
+-        } catch (java.nio.channels.ClosedByInterruptException retried) {
+-            throw retried;
++            if (Files.exists(tmpFile)) {
++                throw new java.io.IOException("Could not replace " + realFile);
++            }
++        } catch (java.io.IOException exception) {
++            if (tmpFile != null) {
++                Files.deleteIfExists(tmpFile);
++            }
++            throw exception; // the writer tries it again
+         } catch (Exception ignored) {
+             LOGGER.warn("Failed to save player data for {}", name, ignored); // Paper - Print exception
+         }
+diff --git a/net/minecraft/world/level/storage/SavedDataStorage.java b/net/minecraft/world/level/storage/SavedDataStorage.java
+index 06c4f802ac2dfbaf0e3a8637770edebf861365bb..fb2b08da64a04bab92496d372973c0c23f2c8b5e 100644
+--- a/net/minecraft/world/level/storage/SavedDataStorage.java
++++ b/net/minecraft/world/level/storage/SavedDataStorage.java
+@@ -264,10 +264,12 @@ public class SavedDataStorage implements AutoCloseable {
+         return this.pendingWriteFuture;
+     }
+ 
++    private final java.util.Set<SavedDataType<?>> canvas$failedTypes = java.util.concurrent.ConcurrentHashMap.newKeySet(); // Canvas - survive power loss and a full disk
++
+     private Map<SavedDataType<?>, CompoundTag> collectDirtyTagsToSave() {
+         Map<SavedDataType<?>, CompoundTag> tagsToSave = new Object2ObjectArrayMap<>();
+         RegistryOps<Tag> ops = this.registries.createSerializationContext(NbtOps.INSTANCE);
+-        this.cache.forEach((type, optional) -> optional.filter(SavedData::isDirty).ifPresent(data -> {
++        this.cache.forEach((type, optional) -> optional.filter(data -> data.isDirty() | this.canvas$failedTypes.remove(type)).ifPresent(data -> {
+             data.setDirty(false); // Folia - region threading - moved up
+             tagsToSave.put(type, this.encodeUnchecked(type, data, ops));
+             // data.setDirty(false); // Folia - region threading - move up
+@@ -297,6 +299,7 @@ public class SavedDataStorage implements AutoCloseable {
+             // Canvas end - never leave a partially written file behind
+         } catch (IOException e) {
+             this.canvas$saveFailures.incrementAndGet(); // Canvas - async world unloading
++            this.canvas$failedTypes.add(type); // Canvas - survive power loss and a full disk
+             LOGGER.error("Could not save data to {}", path.getFileName(), e);
+         }
+     }

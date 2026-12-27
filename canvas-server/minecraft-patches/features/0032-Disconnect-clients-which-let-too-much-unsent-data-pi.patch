@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 13:11:19 +0100
+Subject: [PATCH] Disconnect clients which let too much unsent data pile up
+
+A client which stops reading could fill the memory of the server.
+The limit is 64 MB per connection by default, see
+networking.max-unsent-megabytes-per-connection in the Canvas config.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index 374badfa7bff5d52060c3dd54987e836af02b45b..5adb348c430eff738f116166403858c9bb1c245e 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -742,6 +742,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+                 return;
+             }
+         }
++        this.canvas$disconnectIfTooMuchUnsent(); // Canvas - limit unsent data per connection
+         if (!this.isConnected()) {
+             // disconnected from above
+             this.handleDisconnection();
+@@ -772,6 +773,21 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         }
+     }
+ 
++    // Canvas start - limit unsent data per connection
++    private void canvas$disconnectIfTooMuchUnsent() {
++        final int limit = io.canvasmc.canvas.GlobalConfiguration.getInstance().networking.maxUnsentMegabytesPerConnection;
++        if (limit <= 0 || !this.isConnected()) {
++            return;
++        }
++        // null once the channel is closed. the counter is volatile, so it can be read from any thread
++        final io.netty.channel.ChannelOutboundBuffer unsent = this.channel.unsafe().outboundBuffer();
++        if (unsent != null && unsent.totalPendingWriteBytes() > limit * 1024L * 1024L) {
++            // the client does not read, so a disconnect packet would only wait behind the rest. closing frees all of it
++            this.disconnect(new DisconnectionDetails(Component.literal("Too slow connection: more than " + limit + " MB of unsent data")));
++        }
++    }
++    // Canvas end - limit unsent data per connection
++
+     protected void tickSecond() {
+         this.averageSentPackets = Mth.lerp(0.75F, this.sentPackets, this.averageSentPackets);
+         this.averageReceivedPackets = Mth.lerp(0.75F, this.receivedPackets, this.averageReceivedPackets);

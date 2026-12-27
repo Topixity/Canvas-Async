@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:01 +0100
+Subject: [PATCH] Fix problems found in the second lifecycle review
+
+- Ask for the array of a buffer after it has grown
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/network/FriendlyByteBuf.java b/net/minecraft/network/FriendlyByteBuf.java
+index fdd3fe733f47dfb42c97f1bdad18d62717aa26e5..2d05c7246f719231933e1ff6e293953d507479eb 100644
+--- a/net/minecraft/network/FriendlyByteBuf.java
++++ b/net/minecraft/network/FriendlyByteBuf.java
+@@ -268,13 +268,15 @@ public class FriendlyByteBuf extends ByteBuf {
+ 
+     public static void writeFixedSizeLongArray(final ByteBuf output, final long[] longs) {
+         // Canvas start - write long arrays at once
+-        if (longs.length >= 16 && output.hasArray()) {
++        if (longs.length >= 16) {
+             final int length = longs.length * Long.BYTES;
+-            output.ensureWritable(length);
+-            final int index = output.writerIndex();
+-            java.nio.ByteBuffer.wrap(output.array(), output.arrayOffset() + index, length).asLongBuffer().put(longs);
+-            output.writerIndex(index + length);
+-            return;
++            output.ensureWritable(length); // first, a composite buffer may not have one array any more after it has grown
++            if (output.hasArray()) {
++                final int index = output.writerIndex();
++                java.nio.ByteBuffer.wrap(output.array(), output.arrayOffset() + index, length).asLongBuffer().put(longs);
++                output.writerIndex(index + length);
++                return;
++            }
+         }
+         // Canvas end - write long arrays at once
+         for (long l : longs) {

@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:53:01 +0100
+Subject: [PATCH] Fix problems found in the second item and data review
+
+- Do not spawn mobs without a spawn state
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index 61537c16838f5ad7aa7010c7c9776b7f9822c267..d2f9c97606f6785c4d1cb866cc5341ac8bdced7b 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -536,7 +536,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+         NaturalSpawner.SpawnState spawnCookie;
+         // Canvas start - do not count mobs when nothing can spawn
+         if (!(this.spawnFriendlies || this.spawnEnemies) || !this.level.getGameRules().get(GameRules.SPAWN_MOBS) || regionizedWorldData.getLocalPlayers().isEmpty()) {
+-            spawnCookie = null; // same condition as below
++            spawnCookie = null;
+         } else
+         // Canvas end - do not count mobs when nothing can spawn
+         if ((this.spawnFriendlies || this.spawnEnemies) && this.level.paperConfig().entities.spawning.perPlayerMobSpawns) { // don't count mobs when animals and monsters are disabled
+@@ -563,7 +563,8 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+         boolean doMobSpawning = this.level.getGameRules().get(GameRules.SPAWN_MOBS) && !regionizedWorldData.getLocalPlayers().isEmpty(); // CraftBukkit // Folia & Canvas - region threading
+         int tickSpeed = this.level.getGameRules().get(GameRules.RANDOM_TICK_SPEED);
+         List<MobCategory> spawningCategories;
+-        if (doMobSpawning && (this.spawnEnemies || this.spawnFriendlies)) { // Paper
++        // Canvas - do not count mobs when nothing can spawn - the game rule and the spawn settings are changed by another thread, they may be different now
++        if (spawnCookie != null && doMobSpawning && (this.spawnEnemies || this.spawnFriendlies)) { // Paper
+             // Paper start - PlayerNaturallySpawnCreaturesEvent
+             for (ServerPlayer player : regionizedWorldData.getLocalPlayers()) { // Folia & Canvas - region threading
+                 int chunkRange = Math.min(level.spigotConfig.mobSpawnRange, player.getBukkitEntity().getViewDistance());
