@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Topixity <Topixity@users.noreply.github.com>
-Date: Sun, 27 Dec 2026 01:14:24 +0100
+Date: Sun, 27 Dec 2026 02:33:28 +0100
 Subject: [PATCH] Fix what the reviews of this round found, create less garbage
 
 Everything that came after the changes above were put together.
@@ -56,6 +56,11 @@ Everything that came after the changes above were put together.
 - Do not lose chunks to damaged data or a moment without memory
 - End the process if the server cannot start
 - Number the command tree without comparing whole subtrees
+- Keep the item methods which older plugins look up by name
+- Do not fail the world statistics of spark when a world is unloaded meanwhile
+- Give the version the form of a release
+- Build the commands packet off the region thread
+- Register a level in its constructor again
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 
@@ -1077,6 +1082,29 @@ index 0289277b46c8c85fd3578f0d990e722f9cd2db9f..124387876a69c18ee6e9468aea17ec19
  
      public record TriggerInstance(
          @Override Optional<Holder<LootItemCondition>> player, Optional<HolderSet<Block>> block, Optional<StatePropertiesPredicate> state
+diff --git a/net/minecraft/commands/Commands.java b/net/minecraft/commands/Commands.java
+index bfafbd4e145c4c3e4645ca93a4e19147f4f12448..f08ce02ef22ec714acba1feab478353acba2fd8f 100644
+--- a/net/minecraft/commands/Commands.java
++++ b/net/minecraft/commands/Commands.java
+@@ -543,7 +543,17 @@ public class Commands {
+             }
+         }
+         // CraftBukkit end
+-        player.connection.send(new ClientboundCommandsPacket(root, COMMAND_NODE_INSPECTOR));
++        // Canvas start - build the commands packet off the region thread
++        final int request = ++player.canvas$commandsRequest;
++        COMMAND_SENDING_POOL.execute(() -> {
++            final ClientboundCommandsPacket packet = new ClientboundCommandsPacket(root, COMMAND_NODE_INSPECTOR);
++            player.getBukkitEntity().taskScheduler.schedule((ServerPlayer updatedPlayer) -> {
++                if (updatedPlayer.canvas$commandsRequest == request) { // otherwise a newer list was requested, and it may have been sent already
++                    updatedPlayer.connection.send(packet);
++                }
++            }, null, 1L);
++        });
++        // Canvas end - build the commands packet off the region thread
+     }
+ 
+     private static <S> void fillUsableCommands(
 diff --git a/net/minecraft/core/MappedRegistry.java b/net/minecraft/core/MappedRegistry.java
 index 6405c8c92795232fd2ac3a4d7e2fb5e460c18d02..816a0dfee8b09f4bb5df164378f767551fc4edc4 100644
 --- a/net/minecraft/core/MappedRegistry.java
@@ -2032,10 +2060,18 @@ index 4f9ab530030f0d010b8d70065c0ec22dc75603b6..07199ea68756146e137d432d73805d21
          }
      }
 diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
-index 0df590de9c1d81c65e4126edbf52c4269d51c923..8d0ad600b58e2753a65e374c0e78cf1011ca5371 100644
+index 0df590de9c1d81c65e4126edbf52c4269d51c923..2fb12fce4192974d5ac4ab5522d20a355bfd6e34 100644
 --- a/net/minecraft/server/MinecraftServer.java
 +++ b/net/minecraft/server/MinecraftServer.java
-@@ -1421,6 +1421,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -745,7 +745,6 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 loading.data()
+             );
+         }
+-        this.server.addWorld(serverLevel.getWorld()); // Canvas - async world creation - moved from the ServerLevel constructor
+         this.addLevel(serverLevel);
+         this.initWorld(serverLevel, null);
+     }
+@@ -1421,6 +1420,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
              }
  
              this.onServerCrash(report);
@@ -2043,11 +2079,36 @@ index 0df590de9c1d81c65e4126edbf52c4269d51c923..8d0ad600b58e2753a65e374c0e78cf10
          } if (false) { // Canvas - region threading
              try {
                  this.stopped = true;
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 26e7a0ce5be3030655265232c28e11fa4cc97647..0e83a60d5b2a19ec7ae924dfe5bc859fd1d341ee 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -707,7 +707,11 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         this.poiDataController = new ca.spottedleaf.moonrise.patches.chunk_system.io.datacontroller.PoiDataController((ServerLevel)(Object)this, this.chunkTaskScheduler);
+         this.chunkDataController = new ca.spottedleaf.moonrise.patches.chunk_system.io.datacontroller.ChunkDataController((ServerLevel)(Object)this, this.chunkTaskScheduler);
+         // Paper end - rewrite chunk system
+-        // Canvas - async world creation - moved to CraftServer#canvas$registerLevel, the level might be constructed off the global tick
++        // Canvas start - async world creation - CraftServer#canvas$constructLevel registers its levels later, it might run off the global tick
++        if (!org.bukkit.craftbukkit.CraftServer.canvas$registersLevelLater()) {
++            this.getCraftServer().addWorld(this.getWorld()); // CraftBukkit
++        }
++        // Canvas end - async world creation
+         this.updateTickData(); // Folia - region threading - make sure it is initialised before ticked
+         // Canvas start - per world distance
+         int viewDistance = this.serverLevelData.canvas$distanceConfig.viewDistanceOrDefault();
 diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
-index 1ae12771a6c762c695215c6ff972838b10fceb04..98658e3effaa8a61c27dcaefb77c11c89d78cfdb 100644
+index 1ae12771a6c762c695215c6ff972838b10fceb04..8175c4c3965617a4bc0475746fa5650da4447d63 100644
 --- a/net/minecraft/server/level/ServerPlayer.java
 +++ b/net/minecraft/server/level/ServerPlayer.java
-@@ -277,6 +277,18 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -237,6 +237,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     public final ServerPlayerGameMode gameMode;
+     private final PlayerAdvancements advancements;
+     private final ServerStatsCounter stats;
++    public int canvas$commandsRequest; // Canvas - build the commands packet off the region thread - only used by the thread which owns the player
+     private float lastRecordedHealthAndAbsorption = Float.MIN_VALUE;
+     private int lastRecordedFoodLevel = Integer.MIN_VALUE;
+     private int lastRecordedAirLevel = Integer.MIN_VALUE;
+@@ -277,6 +278,18 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
      private @Nullable BlockPos raidOmenPosition;
      private Vec3 lastKnownClientMovement = Vec3.ZERO;
      private Input lastClientInput = Input.EMPTY;
@@ -2066,7 +2127,7 @@ index 1ae12771a6c762c695215c6ff972838b10fceb04..98658e3effaa8a61c27dcaefb77c11c8
      // Canvas start - region threading
      /**
       * @deprecated always empty, only here for binary compatibility. See {@link #canvas$waypoints}.
-@@ -978,6 +990,8 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -978,6 +991,8 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
          this.connection.send(new ClientboundPlayerCombatEndPacket(this.getCombatTracker()));
      }
  
@@ -2075,7 +2136,7 @@ index 1ae12771a6c762c695215c6ff972838b10fceb04..98658e3effaa8a61c27dcaefb77c11c8
      @Override
      public void onInsideBlock(final BlockState state) {
          CriteriaTriggers.ENTER_BLOCK.trigger(this, state);
-@@ -3921,6 +3935,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -3921,6 +3936,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
      }
  
      public Set<DebugSubscription<?>> debugSubscriptions() {

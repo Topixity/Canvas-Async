@@ -55,7 +55,8 @@ rootDir.listFiles()
 gradle.lifecycle.beforeProject {
     val mcVersion = providers.gradleProperty("mcVersion").get().trim()
     val canvasChannel = providers.gradleProperty("channel").get().trim()
-    val canvasBuildNumber = providers.environmentVariable("BUILD_NUMBER").orNull?.trim()?.toInt()
+    // plugins read the Minecraft version from this and expect the form of a release, so a build without a number uses the one of the Canvas build it is based on
+    val canvasBuildNumber = (providers.environmentVariable("BUILD_NUMBER").orNull ?: providers.gradleProperty("canvasBuild").orNull)?.trim()?.toInt()
     val versionString = if (canvasBuildNumber == null) {
         "$mcVersion.local-SNAPSHOT"
     } else {

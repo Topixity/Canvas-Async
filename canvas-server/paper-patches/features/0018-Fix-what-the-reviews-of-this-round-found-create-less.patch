@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 02:33:28 +0100
+Subject: [PATCH] Fix what the reviews of this round found, create less garbage
+
+Everything that came after the changes above were put together.
+
+- Give foreign packet handlers their own copy of shared chunk packets
+- Shift the keys of a ticket set when tickets expire
+- Never write to the shared empty list of ticking blocks
+- Give every block flag its own bit
+- Keep only one lookup of the single biome of a section
+- Log the work of the chunk data packer in the self check mode
+- Trim the maps of small registries
+- Recognise packed chunk data when comparing with sent packets
+- Skip the inside block traversal of players if no criterion can match
+- Encode sounds, block changes and waypoints for many players once
+- Remember the sent chunks of the whole tracking range
+- Compile the loops of the buffered surface step on their own
+- Create less garbage for move packets
+- Create less garbage in the player tick
+- Use the block position of the player for location criteria
+- Only follow the synched values of the set the entity uses
+- Do not let removed entities remember a chunk
+- Create less garbage when entities move
+- Do not create a lambda for each looked up path type
+- Do not create boxes to find out that there is no fluid or reacting block
+- Export the ticks left of chunk tickets, not their expiry time
+- Restore the check for teleports in the move event
+- Save chunks with zlib if the native compression fails
+- Never pack block data whose array was handed out
+- Go on packing the other chunks after an error
+- Do not search shared light data for uniform values again
+- Compile the loops of the buffered noise step on their own
+- Put a comment back to its field
+- Keep the data of a chunk if there was no memory to write it
+- Only create the suffocation box if a block can suffocate
+- Create the sections of the packet log only when they are needed
+- Only reuse the bytes of a packet within one finished tick
+- Handle a single packet of another thread like before if the region has sent nothing
+- Keep the place of what a handler sends while it is given a packet
+- Add switches for the shared chunk packets and the text encoder
+- Pack the block data of newly generated chunks, too
+- Spread the global tick steps of world unloads over multiple ticks
+- Let go of unloaded worlds that players remember an explosion from
+- Do not let one unwritable chunk hold up the retry of the others
+- Send at once what the event loop sends, and look at the pipeline again
+- Pack unused chunk data sooner
+- Keep an answer next to its cause when the event loop has something waiting
+- Keep an answer next to its cause while the event loop writes the queue, too
+- Apply a changed waypoint receive range at once
+- Run what waits in the queue of a connection when it is its turn
+- Limit how long a plain save waits for the disk
+- Give unused native memory back during the whole run
+- Order the copies of a region header independently of the clock
+- Do not lose chunks to damaged data or a moment without memory
+- End the process if the server cannot start
+- Number the command tree without comparing whole subtrees
+- Keep the item methods which older plugins look up by name
+- Do not fail the world statistics of spark when a world is unloaded meanwhile
+- Give the version the form of a release
+- Build the commands packet off the region thread
+- Register a level in its constructor again
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+index 23c4ee5c12ba1a755c21aec51722b0f7d22b53ef..450767191fee61b119527976e9da2a5d24c6c264 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -1246,6 +1246,13 @@ public final class CraftServer implements Server {
+         return true;
+     }
+ 
++    // set while canvas$constructLevel constructs a level; everybody else, plugins too, expects the constructor to register it
++    private static final ThreadLocal<Boolean> CANVAS$REGISTERS_LATER = new ThreadLocal<>();
++
++    public static boolean canvas$registersLevelLater() {
++        return CANVAS$REGISTERS_LATER.get() != null;
++    }
++
+     // note: runs off the global tick, nothing in here is allowed to modify state which is shared with other levels
+     public ServerLevel canvas$constructLevel(final WorldCreator creator, final @Nullable ChunkGenerator chunkGenerator, @Nullable BiomeProvider biomeProvider) {
+         final String name = creator.name();
+@@ -1342,6 +1349,8 @@ public final class CraftServer implements Server {
+             new PhantomSpawner(), new PatrolSpawner(), new CatSpawner(), new VillageSiege(), new WanderingTraderSpawner(savedDataStorage)
+         );
+ 
++        CANVAS$REGISTERS_LATER.set(Boolean.TRUE); // Canvas - async world creation
++        try { // Canvas - async world creation
+         return new ServerLevel( // Canvas - async world creation
+             this.console,
+             Util.backgroundExecutor(),
+@@ -1360,6 +1369,7 @@ public final class CraftServer implements Server {
+             savedDataStorage,
+             loadedWorldData
+         );
++        } finally { CANVAS$REGISTERS_LATER.remove(); } // Canvas - async world creation
+     }
+     // Canvas start - region threading
+ 
+diff --git a/src/main/java/org/bukkit/craftbukkit/inventory/CraftItemStack.java b/src/main/java/org/bukkit/craftbukkit/inventory/CraftItemStack.java
+index 41a1b8f90dda3b6fb1e11e18c9ec97d0ab2af1c6..8ccdaeb3363446a302df4866cd2a27e9120525ff 100644
+--- a/src/main/java/org/bukkit/craftbukkit/inventory/CraftItemStack.java
++++ b/src/main/java/org/bukkit/craftbukkit/inventory/CraftItemStack.java
+@@ -165,6 +165,50 @@ public final class CraftItemStack extends ItemStack {
+         return new CraftItemStack((original == null || original.isEmpty()) ? null : original);
+     }
+ 
++    // Canvas start - plugins which were made for 26.2 and older look these methods up by their names
++    /** @deprecated use {@link #asBukkitCopy(ItemInstance)} */
++    @Deprecated
++    public static ItemStack asBukkitCopy(net.minecraft.world.item.ItemStack original) {
++        return asBukkitMirror(original.copy());
++    }
++
++    /** @deprecated use {@link #asBukkitCopy(ItemInstance)} */
++    @Deprecated
++    public static ItemStack asBukkitCopy(ItemStackTemplate original) {
++        return asBukkitMirror(original.create());
++    }
++
++    /** @deprecated use {@link #asBukkitMirror(net.minecraft.world.item.ItemStack)} */
++    @Deprecated
++    public static CraftItemStack asCraftMirror(net.minecraft.world.item.ItemStack original) {
++        return (CraftItemStack) asBukkitMirror(original);
++    }
++
++    /** @deprecated use {@link #asNMSCopy(ItemStack)} and {@link #asBukkitMirror(net.minecraft.world.item.ItemStack)} */
++    @Deprecated
++    public static CraftItemStack asCraftCopy(ItemStack original) {
++        return (CraftItemStack) asBukkitMirror(asNMSCopy(original));
++    }
++
++    /** @deprecated use {@link #asBukkitMirror(net.minecraft.world.item.ItemStack)} */
++    @Deprecated
++    public static CraftItemStack asNewCraftStack(net.minecraft.world.item.Item item) {
++        return asNewCraftStack(item, 1);
++    }
++
++    /** @deprecated use {@link #asBukkitMirror(net.minecraft.world.item.ItemStack)} */
++    @Deprecated
++    public static CraftItemStack asNewCraftStack(net.minecraft.world.item.Item item, int amount) {
++        return (CraftItemStack) asBukkitMirror(new net.minecraft.world.item.ItemStack(item, amount));
++    }
++
++    /** @deprecated use {@link net.minecraft.world.item.ItemStack#copyWithCount(int)} */
++    @Deprecated
++    public static net.minecraft.world.item.ItemStack copyNMSStack(net.minecraft.world.item.ItemStack original, int amount) {
++        return original.copyWithCount(amount);
++    }
++    // Canvas end - plugins which were made for 26.2 and older look these methods up by their names
++
+     public static ItemPredicate asCriterionConditionItem(ItemStack key) {
+         net.minecraft.world.item.ItemStack item = CraftItemStack.unwrap(key);
+ 

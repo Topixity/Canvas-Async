@@ -231,6 +231,7 @@ public class FoliaWorldInfoProvider implements WorldInfoProvider {
 
     public static final class FoliaChunkInfo extends AbstractFoliaChunkInfo<EntityType> {
         private final CompletableFuture<CountMap<EntityType>> entityCounts;
+        private final World world;
 
         FoliaChunkInfo(final Chunk chunk, final World world) {
             this(chunk, world, resolveRegionCenter(
@@ -243,6 +244,7 @@ public class FoliaWorldInfoProvider implements WorldInfoProvider {
 
         FoliaChunkInfo(final Chunk chunk, final World world, final ChunkRegionCenter center) {
             super(chunk.getX(), chunk.getZ(), center);
+            this.world = world;
             this.entityCounts = CompletableFuture.supplyAsync(
                 () -> calculate(chunk),
                 task -> RegionizedServer.getInstance().taskQueue.queueOrExecuteTickTask(
@@ -265,15 +267,24 @@ public class FoliaWorldInfoProvider implements WorldInfoProvider {
 
         @Override
         public CountMap<EntityType> getEntityCounts() {
-            try {
-                return this.entityCounts.get(5, TimeUnit.SECONDS);
-            } catch (final InterruptedException ie) {
-                Thread.currentThread().interrupt();
-                throw new RuntimeException("Interrupted when trying to get entity counts", ie);
-            } catch (final ExecutionException ee) {
-                throw new RuntimeException("Exception reading statistics for chunk " + getX() + ", " + getZ(), ee);
-            } catch (final TimeoutException te) {
-                throw new RuntimeException("Timed out waiting for statistics for chunk " + getX() + ", " + getZ(), te);
+            for (int waits = 1; ; ++waits) {
+                // the regions of a world which was unloaded meanwhile do not run tasks any more, it has nothing to count then
+                if (!this.entityCounts.isDone() && Bukkit.getWorld(this.world.getUID()) != this.world) {
+                    return new CountMap.EnumKeyed<>(EntityType.class);
+                }
+                try {
+                    return this.entityCounts.get(100, TimeUnit.MILLISECONDS);
+                } catch (final InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException("Interrupted when trying to get entity counts", ie);
+                } catch (final ExecutionException ee) {
+                    throw new RuntimeException("Exception reading statistics for chunk " + getX() + ", " + getZ(), ee);
+                } catch (final TimeoutException te) {
+                    // 5 seconds in total
+                    if (waits >= 50) {
+                        throw new RuntimeException("Timed out waiting for statistics for chunk " + getX() + ", " + getZ(), te);
+                    }
+                }
             }
         }
 
