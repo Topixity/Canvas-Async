@@ -28,13 +28,13 @@ public final class LoginData {
     private PlayerAdvancements.@Nullable Data advancements;
     private @Nullable Map<Stat<?>, Integer> stats;
 
-    private LoginData(final MinecraftServer server, final NameAndId player) {
+    private LoginData(final MinecraftServer server, final NameAndId player, final boolean withData) {
         final OrderedFileWriter writer = OrderedFileWriter.PLAYER_DATA;
         final String fileName = player.id() + ".json";
         this.player = player;
         // the stamps have to be older than the content
-        this.dataStamp = server.getPlayerList().playerIo.canvas$stamp(player);
-        this.data = server.getPlayerList().loadPlayerData(player);
+        this.dataStamp = withData ? server.getPlayerList().playerIo.canvas$stamp(player) : player;
+        this.data = withData ? server.getPlayerList().loadPlayerData(player) : null;
         this.advancementsFile = server.getWorldPath(LevelResource.PLAYER_ADVANCEMENTS_DIR).resolve(fileName);
         this.advancementsStamp = writer.stamp(this.advancementsFile);
         this.advancements = PlayerAdvancements.canvas$preload(server.getFixerUpper(), this.advancementsFile);
@@ -47,7 +47,15 @@ public final class LoginData {
      * Reads from the disk, not to be called on a tick thread.
      */
     public static LoginData load(final MinecraftServer server, final NameAndId player) {
-        return new LoginData(server, player);
+        return new LoginData(server, player, true);
+    }
+
+    /**
+     * Only the advancements and statistics. The player of the legacy login event is created before its data is loaded.
+     * Reads from the disk, not to be called on a tick thread.
+     */
+    public static LoginData loadWithoutData(final MinecraftServer server, final NameAndId player) {
+        return new LoginData(server, player, false);
     }
 
     /**

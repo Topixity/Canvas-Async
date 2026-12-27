@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Topixity <Topixity@users.noreply.github.com>
-Date: Sun, 27 Dec 2026 02:58:34 +0100
+Date: Sun, 27 Dec 2026 12:31:10 +0100
 Subject: [PATCH] Fix what the reviews of this round found, create less garbage
 
 Everything that came after the changes above were put together.
@@ -63,9 +63,28 @@ Everything that came after the changes above were put together.
 - Register a level in its constructor again
 - Submit packets alone if ProtocolLib has to show them to a tick thread
 - Let only a tick thread submit the packets which ProtocolLib has to show to one
+- Read the files of joining players ahead for the legacy login event too
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 
+diff --git a/src/main/java/io/papermc/paper/connection/HorriblePlayerLoginEventHack.java b/src/main/java/io/papermc/paper/connection/HorriblePlayerLoginEventHack.java
+index e1215b7403fb90a51b810036ccc38faaa81d29b1..fc812f0d6826b944f1ff8a2591d7aa0757f2089d 100644
+--- a/src/main/java/io/papermc/paper/connection/HorriblePlayerLoginEventHack.java
++++ b/src/main/java/io/papermc/paper/connection/HorriblePlayerLoginEventHack.java
+@@ -80,7 +80,12 @@ public class HorriblePlayerLoginEventHack {
+         if (connection.savedPlayerForLegacyEvents != null) {
+             player = connection.savedPlayerForLegacyEvents;
+         } else {
+-            ServerPlayer serverPlayer = new ServerPlayer(server, server.overworld(), profile, ClientInformation.createDefault());
++            // Canvas start - load player files off the tick threads
++            final io.canvasmc.canvas.storage.LoginData loginData = connection.canvas$legacyLoginData;
++            connection.canvas$legacyLoginData = null;
++            final java.util.function.Supplier<ServerPlayer> constructor = () -> new ServerPlayer(server, server.overworld(), profile, ClientInformation.createDefault());
++            ServerPlayer serverPlayer = loginData == null ? constructor.get() : server.getPlayerList().canvas$createPlayer(profile.id(), loginData, constructor);
++            // Canvas end - load player files off the tick threads
+             connection.savedPlayerForLegacyEvents = serverPlayer;
+             player = serverPlayer;
+         }
 diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
 index 23c4ee5c12ba1a755c21aec51722b0f7d22b53ef..450767191fee61b119527976e9da2a5d24c6c264 100644
 --- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
