@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Topixity <Topixity@users.noreply.github.com>
-Date: Sat, 26 Dec 2026 23:56:40 +0100
+Date: Sun, 27 Dec 2026 01:14:24 +0100
 Subject: [PATCH] Fix what the reviews of this round found, create less garbage
 
 Everything that came after the changes above were put together.
@@ -55,6 +55,7 @@ Everything that came after the changes above were put together.
 - Order the copies of a region header independently of the clock
 - Do not lose chunks to damaged data or a moment without memory
 - End the process if the server cannot start
+- Number the command tree without comparing whole subtrees
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 
@@ -1558,6 +1559,144 @@ index 838b1e38ae2d84576014a00ac293867f75b943e3..b9ef462b648f3d2e484a3c526487b27f
      public static final StreamCodec<RegistryFriendlyByteBuf, ClientboundBlockUpdatePacket> STREAM_CODEC = StreamCodec.composite(
          BlockPos.STREAM_CODEC,
          ClientboundBlockUpdatePacket::getPos,
+diff --git a/net/minecraft/network/protocol/game/ClientboundCommandsPacket.java b/net/minecraft/network/protocol/game/ClientboundCommandsPacket.java
+index d2585a69b978e00cf3b9e8829807d63128fc0b55..d877224f672518db4ca31d4027b9b66997730bda 100644
+--- a/net/minecraft/network/protocol/game/ClientboundCommandsPacket.java
++++ b/net/minecraft/network/protocol/game/ClientboundCommandsPacket.java
+@@ -10,7 +10,6 @@ import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
+ import it.unimi.dsi.fastutil.ints.IntSet;
+ import it.unimi.dsi.fastutil.ints.IntSets;
+ import it.unimi.dsi.fastutil.objects.Object2IntMap;
+-import it.unimi.dsi.fastutil.objects.Object2IntMaps;
+ import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
+ import it.unimi.dsi.fastutil.objects.ObjectArrayList;
+ import java.util.ArrayDeque;
+@@ -48,9 +47,11 @@ public class ClientboundCommandsPacket implements Packet<ClientGamePacketListene
+     private final List<ClientboundCommandsPacket.Entry> entries;
+ 
+     public <S> ClientboundCommandsPacket(final RootCommandNode<S> root, final ClientboundCommandsPacket.NodeInspector<S> inspector) {
+-        Object2IntMap<CommandNode<S>> nodeToId = enumerateNodes(root);
++        // Canvas start - don't hash and compare whole command subtrees
++        NodeIds<S> nodeToId = enumerateNodes(root);
+         this.entries = createEntries(nodeToId, inspector);
+         this.rootIndex = nodeToId.getInt(root);
++        // Canvas end - don't hash and compare whole command subtrees
+     }
+ 
+     private ClientboundCommandsPacket(final List<ClientboundCommandsPacket.Entry> entries, final int rootIndex) {
+@@ -77,16 +78,75 @@ public class ClientboundCommandsPacket implements Packet<ClientGamePacketListene
+         validateEntries(entries, ClientboundCommandsPacket.Entry::canResolve);
+     }
+ 
+-    private static <S> Object2IntMap<CommandNode<S>> enumerateNodes(final RootCommandNode<S> root) {
+-        Object2IntMap<CommandNode<S>> nodeToId = new Object2IntOpenHashMap<>();
++    // Canvas start - don't hash and compare whole command subtrees
++    // CommandNode#hashCode and CommandNode#equals walk all nodes below the node, for every lookup in a map. Here every node
++    // is looked at once: nodes which are equal by CommandNode#equals get the same class, and children are compared by their class.
++    // The ids are the same as with a map of the nodes.
++    private static final class NodeIds<S> {
++        private record NodeKey(int type, String name, @Nullable ArgumentType<?> argumentType, com.mojang.brigadier.@Nullable Command<?> command, IntSet children) {}
++
++        private final it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap<CommandNode<S>> classes = new it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap<>();
++        private final Object2IntMap<NodeKey> classByKey = new Object2IntOpenHashMap<>();
++        private final it.unimi.dsi.fastutil.ints.IntArrayList classToId = new it.unimi.dsi.fastutil.ints.IntArrayList();
++        private final List<CommandNode<S>> nodes = new ObjectArrayList<>(); // by id
++
++        private NodeIds() {
++            this.classes.defaultReturnValue(-1);
++            this.classByKey.defaultReturnValue(-1);
++        }
++
++        private int classOf(final CommandNode<S> node) {
++            int nodeClass = this.classes.getInt(node);
++            if (nodeClass != -1) {
++                return nodeClass;
++            }
++
++            IntSet children = new IntOpenHashSet(node.getChildren().size());
++            for (CommandNode<S> child : node.getChildren()) {
++                children.add(this.classOf(child));
++            }
++
++            NodeKey key = switch (node) {
++                case RootCommandNode<S> ignored -> new NodeKey(TYPE_ROOT, "", null, node.getCommand(), children);
++                case ArgumentCommandNode<S, ?> argument -> new NodeKey(TYPE_ARGUMENT, argument.getName(), argument.getType(), node.getCommand(), children);
++                case LiteralCommandNode<S> literal -> new NodeKey(TYPE_LITERAL, literal.getLiteral(), null, node.getCommand(), children);
++                default -> throw new UnsupportedOperationException("Unknown node type " + node);
++            };
++            nodeClass = this.classByKey.getInt(key);
++            if (nodeClass == -1) {
++                nodeClass = this.classToId.size();
++                this.classByKey.put(key, nodeClass);
++                this.classToId.add(-1);
++            }
++
++            this.classes.put(node, nodeClass);
++            return nodeClass;
++        }
++
++        private boolean add(final CommandNode<S> node) {
++            int nodeClass = this.classOf(node);
++            if (this.classToId.getInt(nodeClass) != -1) {
++                return false;
++            }
++
++            this.classToId.set(nodeClass, this.nodes.size());
++            this.nodes.add(node);
++            return true;
++        }
++
++        private int getInt(final CommandNode<S> node) {
++            return this.classToId.getInt(this.classOf(node));
++        }
++    }
++
++    private static <S> NodeIds<S> enumerateNodes(final RootCommandNode<S> root) {
++        NodeIds<S> nodeToId = new NodeIds<>();
+         Queue<CommandNode<S>> queue = new ArrayDeque<>();
+         queue.add(root);
+ 
+         CommandNode<S> node;
+         while ((node = queue.poll()) != null) {
+-            if (!nodeToId.containsKey(node)) {
+-                int id = nodeToId.size();
+-                nodeToId.put(node, id);
++            if (nodeToId.add(node)) {
+                 queue.addAll(node.getChildren());
+                 if (node.getRedirect() != null) {
+                     queue.add(node.getRedirect());
+@@ -98,17 +158,17 @@ public class ClientboundCommandsPacket implements Packet<ClientGamePacketListene
+     }
+ 
+     private static <S> List<ClientboundCommandsPacket.Entry> createEntries(
+-        final Object2IntMap<CommandNode<S>> nodeToId, final ClientboundCommandsPacket.NodeInspector<S> inspector
++        final NodeIds<S> nodeToId, final ClientboundCommandsPacket.NodeInspector<S> inspector
+     ) {
+-        ObjectArrayList<ClientboundCommandsPacket.Entry> result = new ObjectArrayList<>(nodeToId.size());
+-        result.size(nodeToId.size());
++        List<ClientboundCommandsPacket.Entry> result = new ObjectArrayList<>(nodeToId.nodes.size());
+ 
+-        for (Object2IntMap.Entry<CommandNode<S>> entry : Object2IntMaps.fastIterable(nodeToId)) {
+-            result.set(entry.getIntValue(), createEntry(entry.getKey(), inspector, nodeToId));
++        for (CommandNode<S> node : nodeToId.nodes) {
++            result.add(createEntry(node, inspector, nodeToId));
+         }
+ 
+         return result;
+     }
++    // Canvas end - don't hash and compare whole command subtrees
+ 
+     private static ClientboundCommandsPacket.Entry readNode(final FriendlyByteBuf input) {
+         byte flags = input.readByte();
+@@ -140,7 +200,7 @@ public class ClientboundCommandsPacket implements Packet<ClientGamePacketListene
+     }
+ 
+     private static <S> ClientboundCommandsPacket.Entry createEntry(
+-        final CommandNode<S> node, final ClientboundCommandsPacket.NodeInspector<S> inspector, final Object2IntMap<CommandNode<S>> ids
++        final CommandNode<S> node, final ClientboundCommandsPacket.NodeInspector<S> inspector, final NodeIds<S> ids // Canvas - don't hash and compare whole command subtrees
+     ) {
+         int flags = TYPE_ROOT;
+         int redirect;
 diff --git a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
 index 86f6ac6365d3be6eb70f48f90b9fec042627f44f..819e465f936035a69c13b817061d56e81b09f6aa 100644
 --- a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
