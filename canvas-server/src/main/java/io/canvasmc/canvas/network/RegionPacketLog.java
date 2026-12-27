@@ -200,7 +200,7 @@ public final class RegionPacketLog {
         }
         final RegionizedWorldData region = TickRegionScheduler.getCurrentRegionizedWorldData();
         final RegionPacketLog log = region == null || region.world != level ? null : region.canvas$packetLog;
-        if (log == null || !isWithoutHooks(packet)) {
+        if (log == null || !isWithoutHooks(packet) || SenderThreadPackets.contains(packet)) {
             return false;
         }
         log.broadcast(players, packet);

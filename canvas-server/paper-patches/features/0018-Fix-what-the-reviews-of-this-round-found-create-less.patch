@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Topixity <Topixity@users.noreply.github.com>
-Date: Sun, 27 Dec 2026 02:33:28 +0100
+Date: Sun, 27 Dec 2026 02:58:34 +0100
 Subject: [PATCH] Fix what the reviews of this round found, create less garbage
 
 Everything that came after the changes above were put together.
@@ -61,6 +61,8 @@ Everything that came after the changes above were put together.
 - Give the version the form of a release
 - Build the commands packet off the region thread
 - Register a level in its constructor again
+- Submit packets alone if ProtocolLib has to show them to a tick thread
+- Let only a tick thread submit the packets which ProtocolLib has to show to one
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 

@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Topixity <Topixity@users.noreply.github.com>
-Date: Sun, 27 Dec 2026 02:33:28 +0100
+Date: Sun, 27 Dec 2026 02:58:34 +0100
 Subject: [PATCH] Fix what the reviews of this round found, create less garbage
 
 Everything that came after the changes above were put together.
@@ -61,6 +61,8 @@ Everything that came after the changes above were put together.
 - Give the version the form of a release
 - Build the commands packet off the region thread
 - Register a level in its constructor again
+- Submit packets alone if ProtocolLib has to show them to a tick thread
+- Let only a tick thread submit the packets which ProtocolLib has to show to one
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 
@@ -1157,7 +1159,7 @@ index 6405c8c92795232fd2ac3a4d7e2fb5e460c18d02..816a0dfee8b09f4bb5df164378f76755
      public Holder.Reference<T> createIntrusiveHolder(final T value) {
          if (this.unregisteredIntrusiveHolders == null) {
 diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
-index 5dd8b441ca18ca49221e4c770546053f745b0a41..29cdbe8d19e6bbd8487ca9eba518a9eb52cb101c 100644
+index 5dd8b441ca18ca49221e4c770546053f745b0a41..4e8885cd42bf29be45faf7adf85938bc9ab1a5b9 100644
 --- a/net/minecraft/network/Connection.java
 +++ b/net/minecraft/network/Connection.java
 @@ -153,9 +153,14 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
@@ -1176,7 +1178,63 @@ index 5dd8b441ca18ca49221e4c770546053f745b0a41..29cdbe8d19e6bbd8487ca9eba518a9eb
      public boolean canvas$attach(final io.canvasmc.canvas.network.RegionPacketLog log, final int slot) {
          if (this.canvas$eventLoop == null || this.canvas$outbox != null || !this.isConnected()) {
              return false;
-@@ -247,7 +252,12 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -191,6 +196,46 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         this.flushQueue();
+     }
+ 
++    /**
++     * Whether a plugin that wrapped the channel has to see the packet on this thread, it must not be written together with others then.
++     */
++    private boolean canvas$isForSenderThread(final Packet<?> packet) {
++        final Channel channel = this.channel;
++        final io.netty.channel.EventLoop eventLoop = this.canvas$eventLoop; // null: a plugin made up this connection
++        return channel != null && channel != this.canvas$channel && eventLoop != null && !eventLoop.inEventLoop()
++            && io.canvasmc.canvas.network.SenderThreadPackets.contains(channel, packet);
++    }
++
++    private PacketSendAction canvas$prepare(final PacketSendAction action) {
++        action.alone = this.canvas$isForSenderThread(action.packet);
++        action.tickThread = action.alone && ca.spottedleaf.moonrise.common.util.TickThread.isTickThread();
++        return this.canvas$own(action);
++    }
++
++    private volatile @Nullable Thread canvas$flusher; // who holds flushingQueue
++
++    /**
++     * Another thread that is writing the queue leaves this one to a tick thread, so it has to be written by this thread as soon as the other one is done.
++     */
++    private void canvas$flushUntil(final PacketSendAction action) {
++        this.flushQueue();
++        if (action.taken || this.canvas$flusher == Thread.currentThread()) {
++            return; // or sent by a listener, this thread writes it when that is done
++        }
++        final long deadline = System.nanoTime() + 5_000_000L;
++        while (!action.taken && this.isConnected() && this.canWritePackets()) {
++            if (System.nanoTime() - deadline > 0L) {
++                action.tickThread = false; // late is better than never
++            } else {
++                Thread.onSpinWait();
++            }
++            this.flushQueue();
++            if (!action.tickThread) {
++                return;
++            }
++        }
++    }
++
+     /**
+      * Only for the thread that flushes the outbox later.
+      *
+@@ -198,7 +243,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+      */
+     public boolean canvas$sendToOutbox(final Packet<?> packet) {
+         final io.canvasmc.canvas.network.Outbox outbox = this.canvas$outbox;
+-        if (outbox == null || outbox.isClosed()) {
++        if (outbox == null || outbox.isClosed() || this.canvas$isForSenderThread(packet)) {
+             return false;
+         }
+         final boolean withoutHooks = io.canvasmc.canvas.network.RegionPacketLog.isWithoutHooks(packet);
+@@ -247,7 +292,12 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
       */
      public void canvas$writeAndFlush(final io.canvasmc.canvas.network.Outbox outbox) throws Exception {
          if (this.isConnected()) {
@@ -1190,7 +1248,7 @@ index 5dd8b441ca18ca49221e4c770546053f745b0a41..29cdbe8d19e6bbd8487ca9eba518a9eb
          }
      }
  
-@@ -259,10 +269,18 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -259,10 +309,18 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
      }
  
      /**
@@ -1211,7 +1269,7 @@ index 5dd8b441ca18ca49221e4c770546053f745b0a41..29cdbe8d19e6bbd8487ca9eba518a9eb
      }
  
      /**
-@@ -621,17 +639,28 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -621,23 +679,39 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
              // Write the packets to the queue, then flush - antixray hooks there already
              final java.util.List<Packet<?>> extraPackets = InnerUtil.buildExtraPackets(packet);
              final boolean hasExtraPackets = extraPackets != null && !extraPackets.isEmpty();
@@ -1226,24 +1284,36 @@ index 5dd8b441ca18ca49221e4c770546053f745b0a41..29cdbe8d19e6bbd8487ca9eba518a9eb
 +                return;
 +            }
 +            // Canvas end - keep the order of packets on the event loop
++            PacketSendAction last; // Canvas - region packet log
              if (!hasExtraPackets) {
 -                this.pendingActions.add(new PacketSendAction(packet, listener, flush, this.canvas$barrier())); // Canvas - region packet log
-+                this.pendingActions.add(this.canvas$own(new PacketSendAction(packet, listener, flush, this.canvas$barrier()))); // Canvas - region packet log // Canvas - keep the order of packets on the event loop
++                this.pendingActions.add(last = this.canvas$prepare(new PacketSendAction(packet, listener, flush, this.canvas$barrier()))); // Canvas - region packet log // Canvas - keep the order of packets on the event loop
              } else {
                  final java.util.List<PacketSendAction> actions = new java.util.ArrayList<>(1 + extraPackets.size());
                  final io.canvasmc.canvas.network.Outbox.Barrier barrier = this.canvas$barrier(); // Canvas - region packet log
 -                actions.add(new PacketSendAction(packet, null, false, barrier)); // Delay the future listener until the end of the extra packets
-+                actions.add(this.canvas$own(new PacketSendAction(packet, null, false, barrier))); // Delay the future listener until the end of the extra packets // Canvas - keep the order of packets on the event loop
++                actions.add(last = this.canvas$prepare(new PacketSendAction(packet, null, false, barrier))); // Delay the future listener until the end of the extra packets // Canvas - keep the order of packets on the event loop
  
                  for (int i = 0, len = extraPackets.size(); i < len;) {
                      final Packet<?> extraPacket = extraPackets.get(i);
                      final boolean end = ++i == len;
 -                    actions.add(new PacketSendAction(extraPacket, end ? listener : null, end, barrier)); // Append listener to the end
-+                    actions.add(this.canvas$own(new PacketSendAction(extraPacket, end ? listener : null, end, barrier))); // Append listener to the end // Canvas - keep the order of packets on the event loop
++                    actions.add(last = this.canvas$prepare(new PacketSendAction(extraPacket, end ? listener : null, end, barrier))); // Append listener to the end // Canvas - keep the order of packets on the event loop
                  }
  
                  this.pendingActions.addAll(actions);
-@@ -647,7 +676,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+             }
+ 
+-            if (!deferProcessing) this.flushQueue(); // Canvas - batch connection packet writes - defer queue processing while suspended
++            // Canvas start - region packet log
++            if (last.tickThread) {
++                this.canvas$flushUntil(last);
++            } else if (!deferProcessing || last.alone) this.flushQueue(); // Canvas - batch connection packet writes - defer queue processing while suspended
++            // Canvas end - region packet log
+             // Paper end - Optimize network
+         }
+     }
+@@ -647,7 +721,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
              this.flushQueue();
              action.accept(this);
          } else {
@@ -1252,7 +1322,7 @@ index 5dd8b441ca18ca49221e4c770546053f745b0a41..29cdbe8d19e6bbd8487ca9eba518a9eb
              this.flushQueue(); // Folia - region threading - connection fixes
          }
      }
-@@ -670,7 +699,15 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -670,7 +744,15 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
          if (false && connected && this.pendingActions.isEmpty()) { // Folia - region threading - connection fixes
              this.channel.eventLoop().execute(task);
          } else {
@@ -1269,7 +1339,36 @@ index 5dd8b441ca18ca49221e4c770546053f745b0a41..29cdbe8d19e6bbd8487ca9eba518a9eb
              this.flushQueue();
          }
      }
-@@ -733,8 +770,10 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -708,16 +790,24 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+                 return;
+             }
+             // a plugin wrapped the channel. it can look for the packet in the task and drop the task
+-            try {
+-                this.channel.eventLoop().execute(() -> this.doSendPacket(packet, listener, flush));
+-            } finally {
+-                this.canvas$countWrites();
++            if (packet instanceof final net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket chunkPacket && chunkPacket.canvas$isShared()) {
++                this.canvas$submitAlone(chunkPacket.canvas$privateCopy(), listener, flush); // it may change the packet
++            } else {
++                this.canvas$submitAlone(packet, listener, flush);
+             }
+             // Canvas end - keep the order of packets on the event loop
+         }
+     }
+ 
+     // Canvas start - keep the order of packets on the event loop
++    private void canvas$submitAlone(final Packet<?> packet, final @Nullable ChannelFutureListener listener, final boolean flush) {
++        try {
++            this.channel.eventLoop().execute(() -> this.doSendPacket(packet, listener, flush));
++        } finally {
++            this.canvas$countWrites();
++        }
++    }
++
+     /**
+      * Tasks that write packets of this connection and wait in the event loop. The event loop also handles the queue of packets sometimes, for
+      * example when it answers a ping. It must not write anything directly then if packets which were sent earlier are still waiting.
+@@ -733,8 +823,10 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
          }
      }
  
@@ -1281,7 +1380,7 @@ index 5dd8b441ca18ca49221e4c770546053f745b0a41..29cdbe8d19e6bbd8487ca9eba518a9eb
      }
  
      private void canvas$submitWrite(final Runnable write) {
-@@ -745,6 +784,88 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -745,6 +837,88 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
          });
      }
  
@@ -1370,7 +1469,7 @@ index 5dd8b441ca18ca49221e4c770546053f745b0a41..29cdbe8d19e6bbd8487ca9eba518a9eb
      public java.util.concurrent.atomic.AtomicInteger canvas$submittedWrites() {
          return this.canvas$submittedWrites;
      }
-@@ -759,11 +880,31 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -759,11 +933,31 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
      }
  
      private void canvas$writeNow(final io.canvasmc.canvas.network.Outbox.Barrier barrier) {
@@ -1403,7 +1502,7 @@ index 5dd8b441ca18ca49221e4c770546053f745b0a41..29cdbe8d19e6bbd8487ca9eba518a9eb
          // Paper start - Optimize network
          final net.minecraft.server.level.ServerPlayer player = this.getPlayer();
          if (!this.isConnected()) {
-@@ -772,15 +913,24 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -772,15 +966,24 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
          }
          try {
          final ChannelFuture future;
@@ -1429,7 +1528,7 @@ index 5dd8b441ca18ca49221e4c770546053f745b0a41..29cdbe8d19e6bbd8487ca9eba518a9eb
  
          // Paper start - Optimize network
          if (packet.hasFinishListener()) {
-@@ -796,7 +946,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -796,7 +999,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
      }
  
      public void flushChannel() {
@@ -1438,7 +1537,25 @@ index 5dd8b441ca18ca49221e4c770546053f745b0a41..29cdbe8d19e6bbd8487ca9eba518a9eb
              this.flush();
          } else {
              this.pendingActions.add(new FlushAction(this.canvas$barrier())); // Paper - Optimize network // Canvas - batch connection packet writes
-@@ -858,6 +1008,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -823,7 +1026,8 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     private final java.util.concurrent.atomic.AtomicBoolean flushingQueue = new java.util.concurrent.atomic.AtomicBoolean();
+ 
+     private static boolean canWrite(final WrappedConsumer queued) {
+-        return queued != null && (!(queued instanceof PacketSendAction packet) || packet.packet.isReady());
++        return queued != null && (!(queued instanceof PacketSendAction packet) || packet.packet.isReady()
++            && (!packet.tickThread || ca.spottedleaf.moonrise.common.util.TickThread.isTickThread())); // Canvas - region packet log
+     }
+ 
+     private boolean canWritePackets() {
+@@ -844,6 +1048,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+                     // we didn't acquire the lock, break
+                     return false;
+                 }
++                this.canvas$flusher = Thread.currentThread(); // Canvas - region packet log
+ 
+                 final ca.spottedleaf.concurrentutil.collection.MultiThreadedQueue<WrappedConsumer>
+                     queue = (ca.spottedleaf.concurrentutil.collection.MultiThreadedQueue<WrappedConsumer>)this.pendingActions;
+@@ -858,6 +1063,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
  
                  final boolean inEventLoop = this.canvas$canWriteDirectly(); // Canvas - keep the order of packets on the event loop
                  it.unimi.dsi.fastutil.objects.ObjectArrayList<WrappedConsumer> batch = null;
@@ -1446,7 +1563,16 @@ index 5dd8b441ca18ca49221e4c770546053f745b0a41..29cdbe8d19e6bbd8487ca9eba518a9eb
                  try {
                      WrappedConsumer holder;
                      for (;;) {
-@@ -883,10 +1034,18 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -865,7 +1071,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+                         synchronized (queue) {
+                             // take all consecutive send and flush actions at once if not in event loop
+                             while ((holder = queue.pollIf(Connection::canWrite)) != null
+-                                && !inEventLoop && (holder instanceof PacketSendAction || holder instanceof FlushAction)) {
++                                && !inEventLoop && (holder instanceof final PacketSendAction action ? !action.alone : holder instanceof FlushAction)) { // Canvas - region packet log
+                                 if (batch == null) {
+                                     batch = new it.unimi.dsi.fastutil.objects.ObjectArrayList<>();
+                                 }
+@@ -883,10 +1089,19 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
                              batch = null;
                          }
  
@@ -1460,13 +1586,22 @@ index 5dd8b441ca18ca49221e4c770546053f745b0a41..29cdbe8d19e6bbd8487ca9eba518a9eb
                          if (holder.barrier != null) this.canvas$writeUpTo(holder.barrier); // Canvas - region packet log
 -                        holder.accept(this);
 +                        this.canvas$run(holder); // Canvas - keep the order of packets on the event loop
++                        if (holder instanceof final PacketSendAction action) action.taken = true; // Canvas - region packet log
                      }
                  } finally {
 +                    if (inEventLoop) this.canvas$writesQueue = false; // Canvas - keep the order of packets on the event loop
                      if (batch != null) {
                          // gotta submit this before we release the flushing lock
                          this.submitBatch(batch);
-@@ -906,8 +1065,35 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -896,6 +1111,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+ 
+             } finally {
+                 if (set) {
++                    this.canvas$flusher = null; // Canvas - region packet log
+                     this.flushingQueue.set(false);
+                 }
+             }
+@@ -906,8 +1122,35 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
      }
      // Canvas start - batch queued packet writes
  
@@ -1503,7 +1638,7 @@ index 5dd8b441ca18ca49221e4c770546053f745b0a41..29cdbe8d19e6bbd8487ca9eba518a9eb
  
              // sendPacket and flush actions schedule onto the event loop
              // themselves, so no point in scheduling here
-@@ -921,11 +1107,19 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -921,11 +1164,19 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
  
          this.canvas$submitWrite(() -> { // Canvas - keep the order of packets on the event loop
              for (final WrappedConsumer wrappedConsumer : batch) {
@@ -1525,7 +1660,7 @@ index 5dd8b441ca18ca49221e4c770546053f745b0a41..29cdbe8d19e6bbd8487ca9eba518a9eb
      // Canvas end - batch queued packet writes
      // Paper end - Optimize network
  
-@@ -1390,6 +1584,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -1390,6 +1641,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
  
      private static class WrappedConsumer implements Consumer<Connection> {
          private final @Nullable Consumer<Connection> delegate; // Canvas - batch queued packet writes - null if accept is overridden
@@ -1533,6 +1668,18 @@ index 5dd8b441ca18ca49221e4c770546053f745b0a41..29cdbe8d19e6bbd8487ca9eba518a9eb
  
          // Canvas start - region packet log
          private final io.canvasmc.canvas.network.Outbox.@Nullable Barrier barrier; // what has to be written first
+@@ -1419,6 +1671,11 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         // Canvas start - batch queued packet writes - one object per packet
+         private final @Nullable ChannelFutureListener listener;
+         private final boolean flush;
++        // Canvas start - region packet log
++        private boolean alone; // a plugin looks for it in the task, so it must not be written together with others
++        private volatile boolean tickThread; // and only a tick thread may submit it
++        private volatile boolean taken;
++        // Canvas end - region packet log
+ 
+         private PacketSendAction(final Packet<?> packet, @Nullable final ChannelFutureListener channelFutureListener, final boolean flush, final io.canvasmc.canvas.network.Outbox.@Nullable Barrier barrier) { // Canvas - region packet log
+             super(null, barrier); // Canvas - region packet log
 diff --git a/net/minecraft/network/protocol/game/ClientboundBlockDestructionPacket.java b/net/minecraft/network/protocol/game/ClientboundBlockDestructionPacket.java
 index 005f0c705e52a8b8afa282a0cf835a42e4c0fb69..90305e4b43bf5e197482b11073e9e08e65d0bd38 100644
 --- a/net/minecraft/network/protocol/game/ClientboundBlockDestructionPacket.java
