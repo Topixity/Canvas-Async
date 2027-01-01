@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 07:45:00 +0100
+Subject: [PATCH] Wait for running writes if there is nothing new to save
+
+saveSpecific returned a completed future if nothing was dirty, even if an earlier
+write was still running, so a synchronous save did not wait for it (MC-314624).
+Taken from CraftCanvasMC/Canvas 407ff555.
+
+diff --git a/net/minecraft/world/level/storage/SavedDataStorage.java b/net/minecraft/world/level/storage/SavedDataStorage.java
+index fb2b08da64a04bab92496d372973c0c23f2c8b5e..04370fe1c38f3c51c5fa8be2b5a4f41c3f16cfd2 100644
+--- a/net/minecraft/world/level/storage/SavedDataStorage.java
++++ b/net/minecraft/world/level/storage/SavedDataStorage.java
+@@ -174,7 +174,7 @@ public class SavedDataStorage implements AutoCloseable {
+     public final CompletableFuture<?> saveSpecific(final java.util.function.Supplier<List<Class<? extends SavedData>>> classTypesSupplier) {
+         final List<Class<? extends SavedData>> classTypes = classTypesSupplier.get();
+         if (classTypes.isEmpty()) {
+-            return CompletableFuture.completedFuture(null);
++            return this.pendingWriteFuture; // Canvas - MC-314624 - wait for the writes which are still running
+         }
+     // Canvas end - region threading
+         Map<SavedDataType<?>, CompoundTag> savedData = new HashMap<>();
+@@ -209,7 +209,7 @@ public class SavedDataStorage implements AutoCloseable {
+         }
+ 
+         if (savedData.isEmpty()) {
+-            return CompletableFuture.completedFuture(null);
++            return this.pendingWriteFuture; // Canvas - MC-314624 - wait for the writes which are still running
+         } else {
+             this.pendingWriteFuture = this.pendingWriteFuture
+                 .thenCompose(
