@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topixity <Topixity@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 07:33:29 +0100
+Subject: [PATCH] Take over the gameplay fixes of Canvas, Folia and Paper from
+ 2027-01-02
+
+- the book of a lectern can not be clicked out of its slot, only the take button (and its event) gives it out (Paper 27da48d2)
+- entities hidden from a player can not be attacked, used, picked or spectated by that player (Paper 0deb91bd)
+- recipe book clicks of dead players do not move items (Paper 0deb91bd)
+- shift-clicking a cartography result without space does not create a map every time (Paper 61348f4a)
+- ender pearls only return an owner which the region of the pearl owns (Canvas 546114fe)
+- sculk shriekers ignore players of other regions, wardens ignore removed entities (Canvas 546114fe)
+
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index 25e74c90b923ce32e3a6b4f3d34240fb64b450ec..94b4f0559a294d546479ac2798e389025ede11ee 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -1181,6 +1181,7 @@ public class ServerGamePacketListenerImpl
+         ServerLevel level = this.player.level();
+         PacketUtils.ensureRunningOnSameThread(packet, this, level);
+         Entity entity = level.getEntityOrPart(packet.id());
++        if (entity != null && !this.player.getBukkitEntity().canSee(entity.getBukkitEntity())) return; // Paper - ignore hidden entities
+         if (entity != null && this.player.isWithinEntityInteractionRange(entity, 3.0)) {
+             ItemStack itemStack = entity.getPickResult();
+             if (itemStack != null && !itemStack.isEmpty()) {
+@@ -3153,6 +3154,7 @@ public class ServerGamePacketListenerImpl
+             }
+             // Spigot end
+             this.player.resetLastActionTime();
++            if (target != null && !this.player.getBukkitEntity().canSee(target.getBukkitEntity())) return; // Paper - ignore hidden entities
+             if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(target) && target != null && level.getWorldBorder().isWithinBounds(target.blockPosition())) { // Folia - region threading - do not allow interaction of entities outside the current region
+                 AABB targetBounds = target.getBoundingBox();
+                 ItemStack mainHandItem = this.player.getMainHandItem();
+@@ -3196,6 +3198,7 @@ public class ServerGamePacketListenerImpl
+             // Spigot end
+             this.player.resetLastActionTime();
+             this.player.setShiftKeyDown(packet.usingSecondaryAction());
++            if (target != null && !this.player.getBukkitEntity().canSee(target.getBukkitEntity())) return; // Paper - ignore hidden entities
+             if (target != null && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(target) && level.getWorldBorder().isWithinBounds(target.blockPosition())) { // Folia - region threading
+                 AABB targetBounds = target.getBoundingBox();
+                 if (this.player.isWithinEntityInteractionRange(targetBounds, io.papermc.paper.configuration.GlobalConfiguration.get().misc.clientInteractionLeniencyDistance.or(3.0))) { // Paper - configurable lenience value for interact range
+@@ -3282,6 +3285,7 @@ public class ServerGamePacketListenerImpl
+             if (packet.spectateEntityId().isPresent()) {
+                 ServerLevel level = this.player.level();
+                 Entity target = level.getEntityOrPart(packet.spectateEntityId().getAsInt());
++                if (target != null && !this.player.getBukkitEntity().canSee(target.getBukkitEntity())) return; // Paper - ignore hidden entities
+                 if (target != null && level.getWorldBorder().isWithinBounds(target.blockPosition())) {
+                     if (this.player.isWithinEntityInteractionRange(target.getBoundingBox(), io.papermc.paper.configuration.GlobalConfiguration.get().misc.clientInteractionLeniencyDistance.or(3.0))) { // Paper - configurable lenience
+                         if (target.isPickable()) {
+@@ -3732,6 +3736,7 @@ public class ServerGamePacketListenerImpl
+         }
+         // Paper end - auto recipe limit
+         PacketUtils.ensureRunningOnSameThread(packet, this, this.player.level());
++        if (this.player.isImmobile()) return; // Paper - don't move items after death
+         this.player.resetLastActionTime();
+         if (!this.player.isSpectator() && this.player.containerMenu.containerId == packet.containerId()) {
+             if (!this.player.containerMenu.stillValid(this.player)) {
+diff --git a/net/minecraft/world/entity/monster/warden/Warden.java b/net/minecraft/world/entity/monster/warden/Warden.java
+index 3f9a39447adf0a6f647b695333f676baaeacae9c..c2310226b3d41ddf970094b11dae0fc296b4f068 100644
+--- a/net/minecraft/world/entity/monster/warden/Warden.java
++++ b/net/minecraft/world/entity/monster/warden/Warden.java
+@@ -392,7 +392,7 @@ public class Warden extends Monster implements VibrationSystem {
+     @Contract("null->false")
+     public boolean canTargetEntity(final @Nullable Entity entity) {
+         return entity instanceof LivingEntity livingEntity
+-            && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(entity) // Canvas - region threading
++            && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(entity) && !entity.isRemoved() // Canvas - region threading
+             && EntitySelector.NO_CREATIVE_OR_SPECTATOR.test(entity)
+             && !this.isAlliedTo(entity)
+             && !livingEntity.is(EntityTypes.ARMOR_STAND)
+diff --git a/net/minecraft/world/entity/projectile/throwableitemprojectile/ThrownEnderpearl.java b/net/minecraft/world/entity/projectile/throwableitemprojectile/ThrownEnderpearl.java
+index 1dd0ffd15eec51f621c9c4f7b1632131cf2f7a51..c9fa98545ea75450c938b313e0a5a08fc0aa26e6 100644
+--- a/net/minecraft/world/entity/projectile/throwableitemprojectile/ThrownEnderpearl.java
++++ b/net/minecraft/world/entity/projectile/throwableitemprojectile/ThrownEnderpearl.java
+@@ -54,22 +54,28 @@ public class ThrownEnderpearl extends ThrowableItemProjectile {
+     }
+ 
+     private void deregisterFromCurrentOwner() {
+-        if (this.getOwner() instanceof ServerPlayer serverPlayer) {
++        if (this.canvas$getOwnerUnchecked() instanceof ServerPlayer serverPlayer) { // Canvas - region threading
+             serverPlayer.deregisterEnderPearl(this);
+         }
+     }
+ 
+     private void registerToCurrentOwner() {
+-        if (this.getOwner() instanceof ServerPlayer serverPlayer) {
++        if (this.canvas$getOwnerUnchecked() instanceof ServerPlayer serverPlayer) { // Canvas - region threading
+             serverPlayer.registerEnderPearl(this);
+         }
+     }
+ 
+     @Override
+     public @Nullable Entity getOwner() {
+-        return this.owner != null && this.level() instanceof ServerLevel serverLevel ? this.owner.getEntity(serverLevel, Entity.class) : super.getOwner();
++        return super.getOwner(); // Folia & Canvas - region threading - only return owners which this region owns
+     }
+ 
++    // Canvas start - region threading - only to keep the (concurrent) pearl set of the owner up to date, may be called while a world unloads
++    private @Nullable Entity canvas$getOwnerUnchecked() {
++        return net.minecraft.world.entity.EntityReference.getEntity(this.owner, this.level());
++    }
++    // Canvas end - region threading
++
+     private static @Nullable Entity findOwnerIncludingDeadPlayer(final ServerLevel serverLevel, final UUID uuid) {
+         Entity owner = serverLevel.getEntityInAnyDimension(uuid);
+         return owner != null ? owner : serverLevel.getServer().getPlayerList().getPlayer(uuid);
+diff --git a/net/minecraft/world/inventory/CartographyTableMenu.java b/net/minecraft/world/inventory/CartographyTableMenu.java
+index 1e9fda6d0437b0e4e209b9c7dc115e55b166f7aa..f9556ce6e29720db2c0089cbd137f04a520f8a44 100644
+--- a/net/minecraft/world/inventory/CartographyTableMenu.java
++++ b/net/minecraft/world/inventory/CartographyTableMenu.java
+@@ -188,6 +188,11 @@ public class CartographyTableMenu extends AbstractContainerMenu {
+             ItemStack stack = slot.getItem();
+             clicked = stack.copy();
+             if (slotIndex == 2) {
++                // Paper start - check move status first
++                if (!this.moveItemStackTo(stack, 3, 39, true, true)) {
++                    return ItemStack.EMPTY;
++                }
++                // Paper end - check move status first
+                 stack.getItem().onCraftedBy(stack, player);
+                 if (!this.moveItemStackTo(stack, 3, 39, true)) {
+                     return ItemStack.EMPTY;
+diff --git a/net/minecraft/world/inventory/LecternMenu.java b/net/minecraft/world/inventory/LecternMenu.java
+index 109b14553a87ff867e3a774b7df26ab35a004cea..555f0742b17f81ec10984ac8466508fd5213eb7e 100644
+--- a/net/minecraft/world/inventory/LecternMenu.java
++++ b/net/minecraft/world/inventory/LecternMenu.java
+@@ -49,6 +49,18 @@ public class LecternMenu extends AbstractContainerMenu {
+                 super.setChanged();
+                 LecternMenu.this.slotsChanged(this.container);
+             }
++
++            // Paper start - the book is only taken through the take button
++            @Override
++            public boolean mayPickup(final Player player) {
++                return false;
++            }
++
++            @Override
++            public boolean mayPlace(final ItemStack itemStack) {
++                return false;
++            }
++            // Paper end - the book is only taken through the take button
+         });
+         this.addDataSlots(lecternData);
+         this.player = (org.bukkit.entity.Player) inventory.player.getBukkitEntity(); // CraftBukkit
+diff --git a/net/minecraft/world/level/block/entity/SculkShriekerBlockEntity.java b/net/minecraft/world/level/block/entity/SculkShriekerBlockEntity.java
+index 3adfffd3f0a7e6b4867248f6483a36ca9f5f1ee3..457abbe403f588ea91f25f42f04bc895eb2ed591 100644
+--- a/net/minecraft/world/level/block/entity/SculkShriekerBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/SculkShriekerBlockEntity.java
+@@ -90,7 +90,7 @@ public class SculkShriekerBlockEntity extends BlockEntity implements GameEventLi
+     public static @Nullable ServerPlayer tryGetPlayer(final @Nullable Entity sourceEntity) {
+     // Paper start - check global player list where appropriate; ensure level is the same for sculk events
+         final ServerPlayer player = tryGetPlayer0(sourceEntity);
+-        return player != null && sourceEntity != null && player.level() == sourceEntity.level() ? player : null;
++        return player != null && sourceEntity != null && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player) && player.level() == sourceEntity.level() ? player : null; // Folia & Canvas - region threading
+     }
+     @Nullable
+     private static ServerPlayer tryGetPlayer0(final @Nullable Entity sourceEntity) {
